@@ -85,7 +85,93 @@
  *   3  超过 --max-steps
  *
  * ----------------------------------------------------------------------------
- * 五、已知限制
+ * 五、磁带快照（--snapshot-every / --snapshot-dir）
+ * ----------------------------------------------------------------------------
+ *   每执行 N 个「磁带写入操作」就把当前磁带拍一张快照，按时间顺序写进一个
+ *   文件夹，用来观察程序运行过程中内存是怎么一步步长出来的。
+ *
+ *   一个「磁带写入操作」= 一次执行到的 `+` / `-` / `,` **字符**（与步数同一
+ *   套口径，见第二节）：`+++` 记 3 个写操作，折叠成 1 个操作也一样记 3 个。
+ *   因此快照节奏与 `--no-fold` 完全无关，这是刻意的 —— 快照点必须是程序的
+ *   性质，而不是解释器优化的产物。
+ *
+ *   N 必须 >= 1000（--snapshot-every 1000 是最细的粒度）。太细的间隔会让
+ *   磁盘 IO 淹没执行本身，也几乎不会有人要每 10 次写就存一份几 MB 的磁带。
+ *
+ *   快照点与折叠**完全无关**：一个折叠操作（例如 `+` × 3000）跨过若干个 N 的
+ *   整数倍时，会被**按边界切开**，逐段写入，每到一个整数倍就拍一张。因此在
+ *   `--snapshot-every 1000` 下，`+`×3000 与 `--no-fold` 的 3000 个单步 `+` 都
+ *   给出完全相同的 3 张快照（分别在 write_ops = 1000 / 2000 / 3000 处）。
+ *   分裂只发生在跨边界的那一个操作上，其余操作仍走原来的整块快路径。
+ *
+ *   文件夹内容：
+ *     snapshot_00000001.bin  第 1 张快照，**裸磁带字节**，范围
+ *                            [min_addr .. max_addr]（= 已被触及的区间）
+ *     index.tsv              索引，每行一张：
+ *                            seq  steps  write_ops  min_addr  max_addr  bytes  file
+ *   文件名用 8 位零填充补足，因此按文件名字典序排就是时间顺序。裸字节格式与
+ *   `--dump-tape` 完全一致，两边的解析代码可以复用。
+ *   索引边写边 flush，所以即使运行被中途杀掉，已经落盘的快照仍然可读。
+ *
+ *   与 `--dump-tape` 的区别：后者只在退出时拍**一张**（区间为整次运行的
+ *   min..max，含中间的 0 填充），是终态；快照是过程中的多张，每张的区间是
+ *   **当时**已经触及的范围。
+ *
+ *   快照会关掉短搬运循环的快速路径（transfer_loop），因为它把整个循环折叠
+ *   成一次派发、没有可插入快照的中间状态。开着快照时不走这条路径既保证
+ *   快照点精确，也让「拍不拍快照」不影响磁盘上看到的磁带演化序列。
+ *
+ *   快照写失败（磁盘满、目录不可写等）视为致命错误：退出码 1，并在 stderr
+ *   说明是哪一张、哪个路径。诊断数据静默缺失比直接失败更难查。
+ *
+ * ----------------------------------------------------------------------------
+ * 六、像素视图（--pixel / --pixel-window / --pixel-bmp）
+ * ----------------------------------------------------------------------------
+ *   把磁带当成一块**标准 24 位 BMP 的像素数据区**来看：一个像素占三个连续
+ *   字节，依次是 B、G、R（BMP 文件里就是这个顺序），所以
+ *       `--pixel 64x32`
+ *   表示 64 列 × 32 行 = 2048 个像素，消耗 2048 × 3 = 6144 个磁带单元，
+ *   正好是 BMP 的像素数组大小，**不含那 54 字节文件头**（头部由本工具生成）。
+ *   像素按行优先排列：像素 (col,row) = 地址 base + (row*cols + col)*3。
+ *
+ *   这是**彩色**视图，不是灰度：磁带里三个字节直接决定一个像素的蓝、绿、红，
+ *   画面上看到的就是数据本身的样子，没有被映射或压缩过。
+ *
+ *   两种看法可以任意组合，两者渲染的是同一幅图：
+ *     --pixel-window     Windows 下开一个独立窗口实时显示（可放大、可拖动缩放）
+ *     --pixel-bmp FILE   退出时把当前状态写成标准 24 位 BMP，用看图软件看
+ *
+ *   `--pixel-every N` 控制刷新间隔（磁带写操作数，默认 1000000）。
+ *
+ *   关于「性能可能会很差」：确实。每一帧都要重新扫一遍磁带并重绘，所以刷新
+ *   越密、窗口越大越慢。成本来自两处：窗口消息泵与位图缩放。默认 100 万写
+ *   操作刷新一次，是「看得见变化」与「跑得动」之间的折中。
+ *
+ *   与快照（第五节）的关键差别：**像素视图允许跳帧**。快照是诊断数据，必须
+ *   严格落在 N 的整数倍上；而一个折叠操作（例如 `+`×5000000）会跨过几千个
+ *   刷新点，若每帧都真渲染，程序基本就停在画图上了。所以这里每个操作最多
+ *   刷新一次，然后把目标推到当前计数之后 —— 中间那些帧被有意丢掉。
+ *
+ *   地址映射：像素 0 对应磁带地址 `--pixel-base`（默认 0），行优先递增。
+ *   落在磁带分配区之外的字节按 0 处理（对应颜色分量全灭），所以「还没长出来
+ *   的内存」和「值为 0 的内存」都是黑 —— 这是数据本身的样貌，不是 bug。
+ *
+ *   窗口是**可放大、可拖动缩放**的：位图数据始终是原始 W x H，显示时按整数倍
+ *   最近邻放大（1 个磁带像素 = scale x scale 个屏幕方格），所以放大后是干净的
+ *   色块，不会因插值把相邻单元的颜色搅在一起。拖动窗口边框会自动重新铺满；
+ *   滚轮或 +/- 手动调倍数，F 回到自动铺满。默认打开时就会自动选一个让画面
+ *   足够大的倍数 —— 磁带像素往往只有几十乘几十，1:1 显示根本看不清。
+ *
+ *   **等输入时窗口不会假死**。`,` 的阻塞读在主线程上会让消息循环停摆，几秒后
+ *   窗口就被系统判定「未响应」而刷白。所以开窗口时读操作被挪到后台线程：主
+ *   线程发请求后用 MsgWaitForMultipleObjects 等结果，等的过程里照常处理消息、
+ *   重绘、响应缩放。程序卡在等输入时窗口依然是活的（EOF 时照样写入 0 并继续）。
+ *
+ *   BMP 用最兼容的布局：24 位、自底向上（正 biHeight）、行按 4 字节对齐。
+ *   终端逐字符渲染已移除：颜色在多数控制台里不可靠，且分辨率太低，实际没法看。
+ *
+ * ----------------------------------------------------------------------------
+ * 七、已知限制
  * ----------------------------------------------------------------------------
  *   - 折叠操作计数与跳转目标用 int32 表示，因此要求折叠后操作数 < 2^31，
  *     且单个 run 长度 ≤ 2^31-1（超出会拆成多个操作，步数仍然正确）；
@@ -96,12 +182,13 @@
  *   - 仅做 run-length 折叠，不识别 `[-]` 清零等语义模式（那会改变步数口径）。
  *
  * ----------------------------------------------------------------------------
- * 六、构建与用法
+ * 七、构建与用法
  * ----------------------------------------------------------------------------
  *   gcc -std=c99 -O2 -Wall -Wextra -o bf_run stage0/bf_run.c
  *   bf_run hello.bf
  *   bf_run --max-steps 1000000 --stats-json big.bf input.bin
  *   bf_run --check huge.bf          # 只解析校验，不执行
+ *   bf_run --snapshot-every 100000 --snapshot-dir snaps prog.bf
  * ========================================================================== */
 
 #ifndef _WIN32
@@ -114,6 +201,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <time.h>
 
 #ifdef _WIN32
@@ -122,13 +211,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX 1
 #endif
+#include <direct.h>
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
@@ -795,21 +884,1199 @@ static int ib_getc(FILE *in)
 }
 
 /* ==========================================================================
- * 7. 运行期统计
+ * 7. 磁带快照（--snapshot-every / --snapshot-dir）
+ * ========================================================================== */
+
+/* 最细快照间隔。再密就只是在给磁盘做压力测试，而不是观察程序行为。 */
+#define SNAP_MIN_INTERVAL 1000u
+
+typedef struct {
+    const char *dir;  /* 输出目录 */
+    uint64_t every;   /* 每多少个磁带写操作拍一张（>= SNAP_MIN_INTERVAL） */
+    uint64_t next_at; /* 触发下一张的 write_ops 阈值 */
+    uint64_t count;   /* 已写出的快照张数 */
+    FILE *index;      /* dir/index.tsv */
+} Snapper;
+
+/* 目录分隔符：路径已以分隔符结尾时返回空串，避免拼出 "dir//file" */
+static const char *dir_sep_tail(const char *dir)
+{
+    size_t n = strlen(dir);
+    if (n > 0) {
+        if (dir[n - 1] == '/') {
+            return "";
+        }
+#ifdef _WIN32
+        if (dir[n - 1] == '\\') {
+            return "";
+        }
+#endif
+    }
+    return "/";
+}
+
+/* 判断路径是否已是已存在目录 */
+static int is_dir(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return 0;
+    }
+#ifdef _WIN32
+    return (st.st_mode & _S_IFMT) == _S_IFDIR;
+#else
+    return S_ISDIR(st.st_mode);
+#endif
+}
+
+/* 创建单个目录；已存在返回 0 */
+static int make_one_dir(const char *path)
+{
+#ifdef _WIN32
+    if (_mkdir(path) == 0) {
+        return 0;
+    }
+#else
+    if (mkdir(path, 0777) == 0) {
+        return 0;
+    }
+#endif
+    return (errno == EEXIST) ? 0 : -1;
+}
+
+/* 递归创建目录（近似 mkdir -p）；'/' 与 '\\' 都当分隔符处理 */
+static int mkdir_p(const char *path)
+{
+    char *buf;
+    size_t n;
+    size_t i;
+
+    if (path == NULL || path[0] == '\0') {
+        return -1;
+    }
+    if (is_dir(path)) {
+        return 0; /* 已经存在，直接复用（不清理旧文件） */
+    }
+    n = strlen(path);
+    buf = (char *)xmalloc(n + 1);
+    memcpy(buf, path, n + 1);
+
+    for (i = 1; i < n; i++) {
+        int sep;
+#ifdef _WIN32
+        sep = (buf[i] == '/' || buf[i] == '\\');
+#else
+        sep = (buf[i] == '/');
+#endif
+        if (!sep) {
+            continue;
+        }
+        if (buf[i - 1] == '\0') {
+            continue; /* 连续分隔符，上一个已经处理过 */
+        }
+        buf[i] = '\0';
+        if (make_one_dir(buf) != 0) {
+            free(buf);
+            return -1;
+        }
+        buf[i] = '/'; /* 回写统一分隔符，Windows 同样接受 */
+    }
+    if (make_one_dir(buf) != 0) {
+        free(buf);
+        return -1;
+    }
+    free(buf);
+    return 0;
+}
+
+/* 建立输出目录并写索引表头；0 成功，-1 失败（已打印原因） */
+static int snap_open(Snapper *s)
+{
+    char *path;
+    size_t n;
+
+    s->count = 0;
+    s->next_at = s->every;
+    s->index = NULL;
+
+    if (mkdir_p(s->dir) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot create --snapshot-dir '%s': %s\n",
+                s->dir, strerror(errno));
+        return -1;
+    }
+
+    n = strlen(s->dir) + strlen(dir_sep_tail(s->dir)) + sizeof("index.tsv") + 1;
+    path = (char *)xmalloc(n);
+    snprintf(path, n, "%s%sindex.tsv", s->dir, dir_sep_tail(s->dir));
+
+    s->index = fopen(path, "wb");
+    if (s->index == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot create snapshot index '%s': %s\n", path,
+                strerror(errno));
+        free(path);
+        return -1;
+    }
+    free(path);
+
+    if (fprintf(s->index,
+                "seq\tsteps\twrite_ops\tmin_addr\tmax_addr\tbytes\tfile\n") < 0 ||
+        fflush(s->index) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot write snapshot index\n");
+        fclose(s->index);
+        s->index = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * 拍一张快照：把当前已触及区间 [a0, a1] 的磁带裸字节写进
+ * dir/snapshot_NNNNNNNN.bin，并往 index.tsv 追加一行。
+ *
+ * 区间按 [lo, lo+cap) 夹紧 —— run_program 的热循环用局部变量维护磁带，
+ * 快照必须读那份实时状态，而不是可能落后的 Tape 结构体。
+ *
+ * 返回 0 成功，-1 失败（已打印具体路径）。失败是致命的：诊断数据静默
+ * 缺失比直接报错更难查。
+ */
+static int snap_take(Snapper *s, const unsigned char *mem, size_t cap, int64_t lo,
+                     int64_t amin, int64_t amax, uint64_t steps, uint64_t wops)
+{
+    int64_t a0 = amin;
+    int64_t a1 = amax;
+    int64_t last = lo + (int64_t)cap - 1;
+    uint64_t bytes;
+    char name[64];
+    char *path;
+    size_t plen;
+    FILE *f;
+    size_t done = 0;
+
+    if (a0 < lo) {
+        a0 = lo;
+    }
+    if (a1 > last) {
+        a1 = last;
+    }
+    bytes = (a1 >= a0) ? (uint64_t)(a1 - a0 + 1) : 0;
+
+    snprintf(name, sizeof(name), "snapshot_%08llu.bin",
+             (unsigned long long)(s->count + 1));
+    plen = strlen(s->dir) + strlen(dir_sep_tail(s->dir)) + strlen(name) + 1;
+    path = (char *)xmalloc(plen);
+    snprintf(path, plen, "%s%s%s", s->dir, dir_sep_tail(s->dir), name);
+
+    f = fopen(path, "wb");
+    if (f == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot create snapshot '%s': %s\n", path,
+                strerror(errno));
+        free(path);
+        return -1;
+    }
+    while (done < (size_t)bytes) {
+        size_t chunk = (size_t)bytes - done;
+        if (chunk > (1u << 20)) {
+            chunk = (1u << 20);
+        }
+        if (fwrite(mem + (size_t)(a0 - lo) + done, 1, chunk, f) != chunk) {
+            fprintf(stderr, "[bf_run] error: write failed for snapshot '%s'\n", path);
+            fclose(f);
+            free(path);
+            return -1;
+        }
+        done += chunk;
+    }
+    if (fclose(f) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot close snapshot '%s'\n", path);
+        free(path);
+        return -1;
+    }
+
+    s->count++;
+    if (fprintf(s->index, "%llu\t%llu\t%llu\t%lld\t%lld\t%llu\t%s\n",
+                (unsigned long long)s->count, (unsigned long long)steps,
+                (unsigned long long)wops, (long long)a0, (long long)a1,
+                (unsigned long long)bytes, name) < 0 ||
+        fflush(s->index) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot append to snapshot index\n");
+        free(path);
+        return -1;
+    }
+    free(path);
+
+    /*
+     * 下一个快照点：本次拍完后 next_at 前进一个间隔。
+     *
+     * 调用方保证只在 wops 恰好等于 next_at 时调用（OP_ADD 按边界切段、
+     * OP_IN 每次只写 1 个操作），所以这里直接 +every 即可，不会跳过
+     * 任何一个整数倍。
+     */
+    if (s->next_at > UINT64_MAX - s->every) {
+        s->next_at = UINT64_MAX; /* 已到计数上限：不再触发 */
+    } else {
+        s->next_at += s->every;
+    }
+    return 0;
+}
+
+/* 关闭索引文件；可重复调用 */
+static void snap_close(Snapper *s)
+{
+    if (s->index != NULL) {
+        fclose(s->index);
+        s->index = NULL;
+    }
+}
+
+/* ==========================================================================
+ * 8. 像素视图（--pixel / --pixel-window / --pixel-bmp）
+ * ========================================================================== */
+
+/* 默认刷新间隔：100 万个磁带写操作。密了只会把时间花在绘图上。 */
+#define PIXEL_DEFAULT_EVERY 1000000ull
+
+/* 窗口里一个磁带像素的最小/最大放大倍数。放大是整数倍最近邻缩放：
+   位图数据保持原始 WxH 不动，只是让它铺满客户区，磁带的 1 个像素
+   变成屏幕上的 scale x scale 个方格 —— 不插值，颜色不会被搅浑。 */
+#define PIXEL_MIN_SCALE 1
+#define PIXEL_MAX_SCALE 64
+
+typedef struct {
+    int cols;       /* 宽（像素） */
+    int rows;       /* 高（像素） */
+    int64_t base;   /* 像素 0 对应的磁带地址 */
+    const char *bmp_path; /* 非 NULL 时退出时写 BMP */
+    uint64_t every;       /* 刷新间隔（磁带写操作数） */
+    uint64_t next_at;     /* 下一次刷新阈值 */
+    uint64_t frames;      /* 已渲染帧数 */
+    int window;           /* 开窗口 */
+    unsigned char *prev;  /* 上一帧的像素值，用来跳过没有变化的帧 */
+#ifdef _WIN32
+    HWND hwnd;      /* 窗口句柄；NULL 表示还没建 */
+    HDC hdc;        /* 窗口 DC */
+    HBITMAP dib;    /* DIB 位图（原始 cols x rows，不缩放） */
+    void *dib_bits; /* DIB 像素地址（32bpp，自顶向下） */
+    int scale;      /* 当前整数放大倍数（滚轮 / +/- 调整） */
+    int fit;        /* 1 = 自动铺满窗口（拖动改变大小时跟随） */
+    int span_w;     /* 最近一次绘制的源区域宽（像素），供鼠标定位用 */
+    int span_h;     /* 最近一次绘制的源区域高 */
+    int off_x;      /* 源区域在客户区中的左上角偏移 */
+    int off_y;
+    int pressed_quit; /* 用户关窗口 */
+    /*
+     * 输入线程：`,` 的阻塞读在这里做。
+     *
+     * 主线程如果直接 fgetc 就会被挂住，消息循环随之停摆，窗口几秒后就被系统
+     * 判定「未响应」并刷成白屏。所以把读操作挪到后台线程，主线程用
+     * MsgWaitForMultipleObjects 等它 —— 等的同时继续抽消息、照常重绘。
+     *
+     * 每次请求只读一个字节：线程保持存活，用事件对象做双向握手。
+     */
+    HANDLE in_thread;    /* 读线程句柄；NULL 表示未启动 */
+    HANDLE in_req;       /* 主线程 -> 读线程：该读了 */
+    HANDLE in_done;      /* 读线程 -> 主线程：读完了 */
+    int in_result;       /* 读到的字节，或 -1 = EOF/错误 */
+    int in_stop;         /* 通知线程退出 */
+    FILE *in_file;       /* 从哪个流读（只给线程用） */
+#endif
+} PixelView;
+
+/* 解析 "WxH"（也接受大写 X）。成功返回 0，并把尺寸写进 pw/ph。 */
+static int parse_pixel_geometry(const char *s, int *pw, int *ph)
+{
+    long w = 0;
+    long h = 0;
+    char sep = 0;
+
+    /* %n 不可靠（C99 里允许实现不支持），手工解析更稳 */
+    if (sscanf(s, "%ld%c%ld", &w, &sep, &h) != 3) {
+        return -1;
+    }
+    if (sep != 'x' && sep != 'X' && sep != '*') {
+        return -1;
+    }
+    if (w < 1 || h < 1) {
+        return -1;
+    }
+    if (w > 100000 || h > 100000) {
+        return -1;
+    }
+    *pw = (int)w;
+    *ph = (int)h;
+    return 0;
+}
+
+/*
+ * 取 (col,row) 这个像素的 BGR 三原色。
+ *
+ * 按标准 24 位 BMP 的语义读磁带：一个像素占**三个连续字节**，顺序是
+ * B、G、R（BMP 文件里就是这个顺序），所以像素 i 对应磁带地址
+ *     base + i*3 + 0 → B
+ *     base + i*3 + 1 → G
+ *     base + i*3 + 2 → R
+ * 像素按行优先排列（i = row*cols + col），于是整块磁带就是一张
+ * 宽 cols、高 rows 的彩色位图 —— 正是 BMP 像素数据区的样子。
+ *
+ * 落在磁带分配区之外的字节一律当 0（对应颜色分量为 0）。
+ */
+static void pixel_rgb(const PixelView *pv, const unsigned char *mem, size_t cap,
+                      int64_t lo, int col, int row, unsigned char *b,
+                      unsigned char *g, unsigned char *r)
+{
+    int64_t idx = (int64_t)row * (int64_t)pv->cols + (int64_t)col;
+    int64_t addr = pv->base + idx * 3;
+
+    *b = 0;
+    *g = 0;
+    *r = 0;
+    if (addr + 2 < lo) {
+        return;
+    }
+    if (addr >= lo + (int64_t)cap) {
+        return;
+    }
+    /* 逐字节判边界：区间边缘可能只覆盖到三元组的一部分 */
+    if (addr >= lo && addr < lo + (int64_t)cap) {
+        *b = mem[(size_t)(addr - lo)];
+    }
+    if (addr + 1 >= lo && addr + 1 < lo + (int64_t)cap) {
+        *g = mem[(size_t)(addr + 1 - lo)];
+    }
+    if (addr + 2 >= lo && addr + 2 < lo + (int64_t)cap) {
+        *r = mem[(size_t)(addr + 2 - lo)];
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * BMP 输出：标准 24 位、自底向上、行 4 字节对齐
+ * -------------------------------------------------------------------------- */
+
+/* 写 BMP 头（54 字节）；成功 0，失败 -1 */
+static int bmp_write_header(FILE *f, int w, int h)
+{
+    unsigned char hd[54];
+    uint32_t row_bytes = (uint32_t)((w * 3 + 3) & ~3);
+    uint32_t img_bytes = row_bytes * (uint32_t)h;
+    uint32_t file_bytes = 54u + img_bytes;
+    int i;
+
+    memset(hd, 0, sizeof(hd));
+    hd[0] = 'B';
+    hd[1] = 'M';
+    /* 小端写入 */
+    for (i = 0; i < 4; i++) {
+        hd[2 + i] = (unsigned char)((file_bytes >> (8 * i)) & 0xFF);
+    }
+    /* 保留字段 6..9 为 0；像素数据偏移 54 */
+    hd[10] = 54;
+    hd[14] = 40; /* biSize = 40 (BITMAPINFOHEADER) */
+    hd[18] = (unsigned char)(w & 0xFF);
+    hd[19] = (unsigned char)((w >> 8) & 0xFF);
+    hd[20] = (unsigned char)((w >> 16) & 0xFF);
+    hd[21] = (unsigned char)((w >> 24) & 0xFF);
+    hd[22] = (unsigned char)(h & 0xFF);
+    hd[23] = (unsigned char)((h >> 8) & 0xFF);
+    hd[24] = (unsigned char)((h >> 16) & 0xFF);
+    hd[25] = (unsigned char)((h >> 24) & 0xFF);
+    hd[26] = 1;  /* biPlanes */
+    hd[28] = 24; /* biBitCount */
+    /* 压缩方式 0 = BI_RGB */
+    for (i = 0; i < 4; i++) {
+        hd[34 + i] = (unsigned char)((img_bytes >> (8 * i)) & 0xFF);
+    }
+    /* biXPelsPerMeter / biYPelsPerMeter / biClrUsed / biClrImportant 全 0 */
+
+    return fwrite(hd, 1, sizeof(hd), f) == sizeof(hd) ? 0 : -1;
+}
+
+/*
+ * 把当前磁带写成一个 24 位 BMP。
+ *
+ * 像素 (col,row) 的三个颜色分量直接来自磁带上的三个连续字节（B、G、R），
+ * 见 pixel_rgb。也就是说磁带就是 BMP 的像素数据区，本函数只负责补上
+ * 文件头和 BMP 的排布约定（自底向上、行按 4 字节对齐）。
+ *
+ * 返回 0 成功；-1 失败（已打印原因）。
+ */
+static int pixel_write_bmp(const PixelView *pv, const unsigned char *mem, size_t cap,
+                           int64_t lo, const char *path)
+{
+    size_t row_bytes = ((size_t)pv->cols * 3 + 3) & ~(size_t)3;
+    unsigned char *row;
+    FILE *f;
+    int r;
+
+    f = fopen(path, "wb");
+    if (f == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot open --pixel-bmp file '%s': %s\n", path,
+                strerror(errno));
+        return -1;
+    }
+    if (bmp_write_header(f, pv->cols, pv->rows) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot write BMP header to '%s'\n", path);
+        fclose(f);
+        return -1;
+    }
+
+    row = (unsigned char *)xmalloc(row_bytes);
+    for (r = pv->rows - 1; r >= 0; r--) { /* BMP 自底向上：倒序写行 */
+        int c;
+        /* 行尾补齐字节必须清零，否则某些解码器会画出彩边 */
+        memset(row, 0, row_bytes);
+        for (c = 0; c < pv->cols; c++) {
+            unsigned char b;
+            unsigned char g;
+            unsigned char rr;
+            pixel_rgb(pv, mem, cap, lo, c, r, &b, &g, &rr);
+            /* 24 位 BMP 本身就是 BGR 顺序，直接放 */
+            row[c * 3 + 0] = b;
+            row[c * 3 + 1] = g;
+            row[c * 3 + 2] = rr;
+        }
+        if (fwrite(row, 1, row_bytes, f) != row_bytes) {
+            fprintf(stderr, "[bf_run] error: cannot write BMP pixels to '%s'\n", path);
+            free(row);
+            fclose(f);
+            return -1;
+        }
+    }
+    free(row);
+
+    if (fclose(f) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot close --pixel-bmp file '%s'\n", path);
+        return -1;
+    }
+    return 0;
+}
+
+
+/* --------------------------------------------------------------------------
+ * Windows 窗口
+ * -------------------------------------------------------------------------- */
+
+#ifdef _WIN32
+
+/*
+ * GDI 函数用**运行时动态加载**，不靠 -lgdi32 链接。
+ *
+ * 原因：本项目对 bf_run.c 的构建约定是「一条 gcc 命令、零额外链接参数」
+ * （见文件头第七节，测试和 compiler.py 都照此调用）。MinGW 默认只链接
+ * user32，不链接 gdi32，直接调用会让 `gcc bf_run.c` 链接失败。既然窗口
+ * 只是可选诊断功能，就不该让它成为整个工具的链接负担 —— 从 gdi32.dll
+ * 现取现用，彻底避免改构建命令。
+ */
+typedef struct {
+    HDC(WINAPI *CreateCompatibleDC)(HDC);
+    HGDIOBJ(WINAPI *SelectObject)(HDC, HGDIOBJ);
+    BOOL(WINAPI *BitBlt)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    BOOL(WINAPI *StretchBlt)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD);
+    int(WINAPI *SetStretchBltMode)(HDC, int);
+    int(WINAPI *FillRect)(HDC, const RECT *, HBRUSH);
+    BOOL(WINAPI *DeleteDC)(HDC);
+    BOOL(WINAPI *DeleteObject)(HGDIOBJ);
+    HGDIOBJ(WINAPI *GetStockObject)(int);
+    HBITMAP(WINAPI *CreateDIBSection)(HDC, const BITMAPINFO *, UINT, void **, HANDLE,
+                                      DWORD);
+    int loaded;
+} GdiApi;
+
+static GdiApi g_gdi;
+
+/*
+ * 把 FARPROC 转成目标函数指针。
+ *
+ * 直接用「FARPROC → 目标类型」的强制转换会触发 -Wcast-function-type
+ * （两种函数类型不兼容），而经 void* 中转是 Windows 上公认的做法：
+ * 先转成对象指针再转成函数指针，绕开“函数类型不兼容”这个诊断。
+ */
+#define GDI_BIND(field, name)                                                     \
+    do {                                                                          \
+        void *raw_ = (void *)GetProcAddress(lib, name);                           \
+        *(void **)(&g_gdi.field) = raw_;                                          \
+    } while (0)
+
+/* 按需加载 gdi32.dll；成功 0，失败 -1（已打印原因） */
+static int gdi_load(void)
+{
+    HMODULE lib;
+
+    if (g_gdi.loaded) {
+        return 0;
+    }
+    lib = LoadLibraryA("gdi32.dll");
+    if (lib == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot load gdi32.dll for --pixel-window\n");
+        return -1;
+    }
+    GDI_BIND(CreateCompatibleDC, "CreateCompatibleDC");
+    GDI_BIND(SelectObject, "SelectObject");
+    GDI_BIND(BitBlt, "BitBlt");
+    GDI_BIND(StretchBlt, "StretchBlt");
+    GDI_BIND(SetStretchBltMode, "SetStretchBltMode");
+    GDI_BIND(DeleteDC, "DeleteDC");
+    GDI_BIND(DeleteObject, "DeleteObject");
+    GDI_BIND(GetStockObject, "GetStockObject");
+    GDI_BIND(CreateDIBSection, "CreateDIBSection");
+
+    /* FillRect 在 user32.dll，不在 gdi32 —— 单独取一次 */
+    {
+        HMODULE u = LoadLibraryA("user32.dll");
+        void *raw_;
+        if (u == NULL) {
+            fprintf(stderr, "[bf_run] error: cannot load user32.dll\n");
+            return -1;
+        }
+        raw_ = (void *)GetProcAddress(u, "FillRect");
+        *(void **)(&g_gdi.FillRect) = raw_;
+    }
+
+    if (g_gdi.CreateCompatibleDC == NULL || g_gdi.SelectObject == NULL ||
+        g_gdi.BitBlt == NULL || g_gdi.StretchBlt == NULL ||
+        g_gdi.SetStretchBltMode == NULL || g_gdi.FillRect == NULL ||
+        g_gdi.DeleteDC == NULL || g_gdi.DeleteObject == NULL ||
+        g_gdi.GetStockObject == NULL || g_gdi.CreateDIBSection == NULL) {
+        fprintf(stderr, "[bf_run] error: gdi32.dll is missing required entry points\n");
+        return -1;
+    }
+    g_gdi.loaded = 1;
+    return 0;
+}
+
+/*
+ * 计算怎么把 cols x rows 的位图铺进客户区。
+ *
+ * 放大用**整数倍最近邻**：磁带的 1 个像素变成屏幕上 scale x scale 个方格，
+ * 不做插值 —— 位图数据只有 cols x rows 这么点，放大后每个方格就是一种颜色，
+ * 这正是「看清内存长什么样」想要的效果；插值反而会把相邻单元的颜色搅在一起。
+ *
+ * fit=1 时取「能整块放下且不留边」的最大倍数（随拖动窗口自动跟随）；
+ * fit=0 时用用户指定的 scale。两种情况下画面都居中。
+ */
+static void pixel_layout(const PixelView *pv, int cw, int ch, int *scale, int *off_x,
+                         int *off_y, int *span_w, int *span_h)
+{
+    int s;
+
+    if (cw < 1) {
+        cw = 1;
+    }
+    if (ch < 1) {
+        ch = 1;
+    }
+
+    if (pv->fit) {
+        int sx = cw / (pv->cols > 0 ? pv->cols : 1);
+        int sy = ch / (pv->rows > 0 ? pv->rows : 1);
+        s = (sx < sy) ? sx : sy;
+        if (s < PIXEL_MIN_SCALE) {
+            s = PIXEL_MIN_SCALE;
+        }
+    } else {
+        s = pv->scale;
+        if (s < PIXEL_MIN_SCALE) {
+            s = PIXEL_MIN_SCALE;
+        }
+    }
+    if (s > PIXEL_MAX_SCALE) {
+        s = PIXEL_MAX_SCALE;
+    }
+
+    *scale = s;
+    *span_w = pv->cols * s;
+    *span_h = pv->rows * s;
+    /* 放不下时贴左上角，避免把内容推到看不见的地方 */
+    *off_x = (*span_w < cw) ? (cw - *span_w) / 2 : 0;
+    *off_y = (*span_h < ch) ? (ch - *span_h) / 2 : 0;
+}
+
+/* 把位图按整数倍放大贴到窗口上，并按客户区大小居中 */
+static void pixel_window_paint(PixelView *pv)
+{
+    RECT rc;
+    HDC memdc;
+    HGDIOBJ old;
+    int cw;
+    int ch;
+    int scale;
+    int off_x;
+    int off_y;
+    int span_w;
+    int span_h;
+    HBRUSH bg;
+    RECT clear;
+
+    if (pv->hwnd == NULL || pv->hdc == NULL || pv->dib == NULL) {
+        return;
+    }
+    GetClientRect(pv->hwnd, &rc);
+    cw = rc.right - rc.left;
+    ch = rc.bottom - rc.top;
+
+    pixel_layout(pv, cw, ch, &scale, &off_x, &off_y, &span_w, &span_h);
+    pv->span_w = span_w;
+    pv->span_h = span_h;
+    pv->off_x = off_x;
+    pv->off_y = off_y;
+
+    /* 先铺黑底：位图放不满时四周是黑边，不会留下上一帧的残影 */
+    bg = (HBRUSH)g_gdi.GetStockObject(BLACK_BRUSH);
+    clear.left = 0;
+    clear.top = 0;
+    clear.right = cw;
+    clear.bottom = ch;
+    FillRect(pv->hdc, &clear, bg);
+
+    memdc = g_gdi.CreateCompatibleDC(pv->hdc);
+    if (memdc != NULL) {
+        old = g_gdi.SelectObject(memdc, pv->dib);
+        /* COLORONCOLOR = 最近邻，放大后是干净的方格而不是模糊的插值 */
+        g_gdi.SetStretchBltMode(pv->hdc, COLORONCOLOR);
+        g_gdi.StretchBlt(pv->hdc, off_x, off_y, span_w, span_h, memdc, 0, 0, pv->cols,
+                         pv->rows, SRCCOPY);
+        g_gdi.SelectObject(memdc, old);
+        g_gdi.DeleteDC(memdc);
+    }
+
+    /* 把当前倍数和位置写在标题栏，方便确认看到的是哪一块 */
+    {
+        char title[256];
+        snprintf(title, sizeof(title),
+                 "bf_run tape  %dx%d px  zoom %dx%s  base=%lld  "
+                 "(wheel or +/- zoom, F fit, drag to resize)",
+                 pv->cols, pv->rows, scale, pv->fit ? " (fit)" : "",
+                 (long long)pv->base);
+        SetWindowTextA(pv->hwnd, title);
+    }
+}
+
+/*
+ * 窗口过程：处理关窗、滚轮缩放、键盘缩放、拖动改变大小后的重绘。
+ *
+ * 这里只改状态（scale/fit），真正的重绘由 pixel_window_paint 完成并在
+ * 下一帧或消息循环里发生 —— 避免在窗口过程里递归重绘。
+ */
+static LRESULT CALLBACK pixel_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    PixelView *pv = (PixelView *)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+
+    switch (msg) {
+    case WM_CLOSE:
+        /* 关窗不等于中止运行：只是不再显示（用户可能还想让它跑完） */
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+    case WM_DESTROY:
+        return 0;
+    case WM_ERASEBKGND:
+        return 1; /* 背景由 paint 统一铺，避免闪烁 */
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        BeginPaint(hwnd, &ps);
+        if (pv != NULL) {
+            pixel_window_paint(pv);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_SIZE:
+        /* 拖动改变窗口大小：让画面跟着重新排布 */
+        if (pv != NULL) {
+            pv->fit = 1; /* 手动改过大小就回到自动铺满 */
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (pv != NULL) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
+            int s = pv->scale + delta;
+            if (s < PIXEL_MIN_SCALE) {
+                s = PIXEL_MIN_SCALE;
+            }
+            if (s > PIXEL_MAX_SCALE) {
+                s = PIXEL_MAX_SCALE;
+            }
+            pv->scale = s;
+            pv->fit = 0; /* 手动缩放后不再自动铺满 */
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (pv != NULL) {
+            if (wp == VK_ESCAPE) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            if (wp == VK_ADD || wp == VK_OEM_PLUS || wp == VK_UP ||
+                wp == VK_RIGHT) {
+                if (pv->scale < PIXEL_MAX_SCALE) {
+                    pv->scale++;
+                }
+                pv->fit = 0;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (wp == VK_SUBTRACT || wp == VK_OEM_MINUS || wp == VK_DOWN ||
+                wp == VK_LEFT) {
+                if (pv->scale > PIXEL_MIN_SCALE) {
+                    pv->scale--;
+                }
+                pv->fit = 0;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            if (wp == 'F' || wp == VK_HOME) {
+                pv->fit = 1;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+        }
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+/* 建窗口 + DIB；成功 0，失败 -1（已打印原因） */
+static int pixel_window_open(PixelView *pv)
+{
+    static const char kClass[] = "bf_run_pixel_view";
+    WNDCLASSA wc;
+    RECT rc;
+    BITMAPINFO bi;
+    HINSTANCE inst = GetModuleHandleA(NULL);
+    int scale;
+    int off_x;
+    int off_y;
+    int span_w;
+    int span_h;
+
+    if (gdi_load() != 0) {
+        return -1;
+    }
+
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = pixel_wndproc;
+    wc.hInstance = inst;
+    wc.lpszClassName = kClass;
+    wc.hCursor = LoadCursorA(NULL, (LPCSTR)IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)g_gdi.GetStockObject(BLACK_BRUSH);
+    if (RegisterClassA(&wc) == 0) {
+        /* 已经注册过是正常的（多次运行/多视图），其它错误才报 */
+        if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            fprintf(stderr, "[bf_run] error: cannot register pixel window class\n");
+            return -1;
+        }
+    }
+
+    /*
+     * 初始窗口大小：按默认倍数把整幅图铺开，但别超过屏幕的舒适尺寸。
+     *
+     * 磁带像素常常很小（几十 x 几十），1:1 显示会小到看不清，所以默认就
+     * 放大到「刚好塞进一个合理窗口」的整数倍 —— 这就是「把像素放大一些」。
+     */
+    pv->fit = 0;
+    pv->scale = 1;
+    {
+        int want_w = pv->cols;
+        int want_h = pv->rows;
+        int target = 900; /* 目标客户区边长上限 */
+        while (want_w * (pv->scale + 1) <= target && want_h * (pv->scale + 1) <= target &&
+               pv->scale < PIXEL_MAX_SCALE) {
+            pv->scale++;
+        }
+        /* 图本身比目标还大时退回 1 倍，窗口按原尺寸给 */
+        if (want_w * pv->scale > target || want_h * pv->scale > target) {
+            pv->scale = 1;
+        }
+        pixel_layout(pv, want_w * pv->scale, want_h * pv->scale, &scale, &off_x, &off_y,
+                     &span_w, &span_h);
+    }
+
+    rc.left = 0;
+    rc.top = 0;
+    rc.right = span_w;
+    rc.bottom = span_h;
+    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+
+    pv->hwnd = CreateWindowA(kClass, "bf_run tape", WS_OVERLAPPEDWINDOW,
+                             CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
+                             rc.bottom - rc.top, NULL, NULL, inst, NULL);
+    if (pv->hwnd == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot create pixel window\n");
+        return -1;
+    }
+    /* 把 PixelView 挂到窗口上，窗口过程才能拿到 scale/fit */
+    SetWindowLongPtrA(pv->hwnd, GWLP_USERDATA, (LONG_PTR)pv);
+
+    pv->hdc = GetDC(pv->hwnd);
+    if (pv->hdc == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot get window DC\n");
+        DestroyWindow(pv->hwnd);
+        pv->hwnd = NULL;
+        return -1;
+    }
+
+    /* 32bpp 自顶向下 DIB：写入顺序直接就是显示顺序，省一次翻转。
+       注意位图始终是**原始 cols x rows**，放大只在 StretchBlt 时做。 */
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = pv->cols;
+    bi.bmiHeader.biHeight = -pv->rows; /* 负高度 = 自顶向下 */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    pv->dib = g_gdi.CreateDIBSection(pv->hdc, &bi, DIB_RGB_COLORS, &pv->dib_bits, NULL,
+                                     0);
+    if (pv->dib == NULL || pv->dib_bits == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot create DIB section\n");
+        ReleaseDC(pv->hwnd, pv->hdc);
+        DestroyWindow(pv->hwnd);
+        pv->hwnd = NULL;
+        pv->hdc = NULL;
+        pv->dib = NULL;
+        return -1;
+    }
+
+    ShowWindow(pv->hwnd, SW_SHOW);
+    UpdateWindow(pv->hwnd);
+    return 0;
+}
+
+/* 抽一次待处理的消息。窗口在长跑期间不抽消息会变成「无响应」。 */
+static void pixel_pump(void)
+{
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+}
+
+/* 把磁带写进 DIB，再缩放贴到窗口上。颜色来自 B、G、R 三个字节。 */
+static void pixel_window_draw(PixelView *pv, const unsigned char *mem, size_t cap,
+                              int64_t lo)
+{
+    unsigned char *bits = (unsigned char *)pv->dib_bits;
+    int r;
+
+    if (pv->hwnd == NULL || pv->dib_bits == NULL || bits == NULL) {
+        return;
+    }
+
+    for (r = 0; r < pv->rows; r++) {
+        unsigned char *dst = bits + (size_t)r * (size_t)pv->cols * 4;
+        int c;
+        for (c = 0; c < pv->cols; c++) {
+            unsigned char b;
+            unsigned char g;
+            unsigned char rr;
+            pixel_rgb(pv, mem, cap, lo, c, r, &b, &g, &rr);
+            /* DIB 是 32bpp BGRA，顺序与磁带里的 B、G、R 一致 */
+            dst[c * 4 + 0] = b;
+            dst[c * 4 + 1] = g;
+            dst[c * 4 + 2] = rr;
+            dst[c * 4 + 3] = 0xFF;
+        }
+    }
+
+    pixel_window_paint(pv);
+    pixel_pump();
+}
+
+/*
+ * 输入线程主体：收到 in_req 就读一个字节，把结果放进 in_result 再置 in_done。
+ *
+ * 这里用 fgetc 而不是原始 ReadFile：`-i` 指定的文件和 stdin 都走 stdio，
+ * 保持与不显示窗口时完全一致的行为（包括 EOF 语义）。
+ * 线程不做任何绘图，只碰 in_* 这几个字段，所以不需要额外加锁。
+ */
+static DWORD WINAPI pixel_in_thread_main(LPVOID param)
+{
+    PixelView *pv = (PixelView *)param;
+
+    for (;;) {
+        DWORD w = WaitForSingleObject(pv->in_req, INFINITE);
+        if (w != WAIT_OBJECT_0 || pv->in_stop) {
+            break;
+        }
+        {
+            int c = fgetc(pv->in_file);
+            pv->in_result = (c == EOF) ? -1 : c;
+        }
+        SetEvent(pv->in_done);
+    }
+    return 0;
+}
+
+/* 启动读线程；成功 0，失败 -1 */
+static int pixel_in_start(PixelView *pv, FILE *in)
+{
+    pv->in_file = in;
+    pv->in_result = -1;
+    pv->in_stop = 0;
+    pv->in_req = CreateEventA(NULL, FALSE, FALSE, NULL);  /* 自动重置 */
+    pv->in_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (pv->in_req == NULL || pv->in_done == NULL) {
+        if (pv->in_req != NULL) {
+            CloseHandle(pv->in_req);
+            pv->in_req = NULL;
+        }
+        if (pv->in_done != NULL) {
+            CloseHandle(pv->in_done);
+            pv->in_done = NULL;
+        }
+        return -1;
+    }
+    pv->in_thread = CreateThread(NULL, 0, pixel_in_thread_main, pv, 0, NULL);
+    if (pv->in_thread == NULL) {
+        CloseHandle(pv->in_req);
+        CloseHandle(pv->in_done);
+        pv->in_req = NULL;
+        pv->in_done = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * 读一个字节，等待期间持续抽消息。
+ *
+ * 没有窗口/读线程时退回普通 fgetc（此时没有窗口会假死，没必要多线程）。
+ * 有读线程时：发请求 -> 用 MsgWaitForMultipleObjects 等结果（顺带处理消息）
+ * -> 取回字节。于是「程序卡在等输入」时窗口依然是活的：可以拖动、缩放、
+ * 甚至把它藏起来。
+ */
+static int pixel_getc(PixelView *pv, FILE *in)
+{
+    if (pv == NULL || !pv->window || pv->in_thread == NULL) {
+        return ib_getc(in);
+    }
+
+    SetEvent(pv->in_req);
+    for (;;) {
+        DWORD w = MsgWaitForMultipleObjects(1, &pv->in_done, FALSE, 100, QS_ALLINPUT);
+        if (w == WAIT_OBJECT_0) {
+            break; /* 读完了 */
+        }
+        if (w == WAIT_OBJECT_0 + 1) {
+            pixel_pump(); /* 有窗口消息：处理掉，继续等 */
+            continue;
+        }
+        if (w == WAIT_TIMEOUT) {
+            pixel_pump(); /* 定期抽一下，保证窗口及时重绘 */
+            continue;
+        }
+        break; /* WAIT_FAILED 等：别死循环 */
+    }
+    return pv->in_result;
+}
+
+/* 停掉读线程并释放句柄；可重复调用 */
+static void pixel_in_stop(PixelView *pv)
+{
+    if (pv->in_thread != NULL) {
+        pv->in_stop = 1;
+        SetEvent(pv->in_req); /* 唤醒线程让它看到 in_stop */
+        WaitForSingleObject(pv->in_thread, 5000);
+        CloseHandle(pv->in_thread);
+        pv->in_thread = NULL;
+    }
+    if (pv->in_req != NULL) {
+        CloseHandle(pv->in_req);
+        pv->in_req = NULL;
+    }
+    if (pv->in_done != NULL) {
+        CloseHandle(pv->in_done);
+        pv->in_done = NULL;
+    }
+}
+
+/* 关闭窗口并释放 GDI 资源；可重复调用 */
+static void pixel_window_close(PixelView *pv)
+{
+    if (pv->dib != NULL && g_gdi.loaded) {
+        g_gdi.DeleteObject(pv->dib);
+        pv->dib = NULL;
+    }
+    pv->dib_bits = NULL;
+    if (pv->hdc != NULL) {
+        ReleaseDC(pv->hwnd, pv->hdc);
+        pv->hdc = NULL;
+    }
+    if (pv->hwnd != NULL) {
+        DestroyWindow(pv->hwnd);
+        pv->hwnd = NULL;
+    }
+}
+
+#endif /* _WIN32 */
+
+/* --------------------------------------------------------------------------
+ * 对外接口
+ * -------------------------------------------------------------------------- */
+
+/*
+ * 初始化像素视图。尺寸和输出目标由调用方在调用前填好（cols/rows/base/
+ * every/bmp_path/window），这里只准备内部状态。
+ *
+ * 注意不要 memset 整个结构体 —— 调用方的输入字段会被一并清掉。
+ * 返回 0 成功；-1 失败（已打印原因）。
+ */
+static int pixel_open(PixelView *pv, FILE *in)
+{
+    size_t n;
+    double cells;
+
+    pv->next_at = pv->every;
+    pv->frames = 0;
+    pv->prev = NULL;
+#ifdef _WIN32
+    pv->scale = 1;
+    pv->fit = 0;
+    pv->span_w = 0;
+    pv->span_h = 0;
+    pv->off_x = 0;
+    pv->off_y = 0;
+    pv->in_thread = NULL;
+    pv->in_req = NULL;
+    pv->in_done = NULL;
+    pv->in_file = NULL;
+#endif
+
+    /* 一个像素吃 3 个磁带字节（B/G/R），上限按像素数算就够 */
+    cells = (double)pv->cols * (double)pv->rows;
+    if (cells > (double)((size_t)1 << 28)) {
+        fprintf(stderr,
+                "[bf_run] error: --pixel %dx%d is too large (%llu pixels; "
+                "limit 268435456)\n",
+                pv->cols, pv->rows, (unsigned long long)cells);
+        return -1;
+    }
+
+    if (pv->window) {
+#ifdef _WIN32
+        if (pixel_window_open(pv) != 0) {
+            return -1;
+        }
+        /*
+         * 窗口建好后立刻挂上后台读线程：`,` 的阻塞读从此不在主线程上，
+         * 等待输入期间窗口仍然可以拖动、缩放、重绘。
+         * 线程建不起来不算致命 —— 退回主线程直接读，只是可能假死。
+         */
+        if (pixel_in_start(pv, in) != 0) {
+            fprintf(stderr,
+                    "[bf_run] warning: cannot start input thread; "
+                    "the window may freeze while waiting for ',' input\n");
+        }
+#else
+        fprintf(stderr,
+                "[bf_run] error: --pixel-window is only supported on Windows; "
+                "use --pixel-bmp instead\n");
+        return -1;
+#endif
+    }
+
+    /* 上一帧快照：每像素 3 字节（B/G/R），用来跳过「画面没变」的帧 */
+    n = (size_t)pv->cols * (size_t)pv->rows * 3u;
+    pv->prev = (unsigned char *)xmalloc(n);
+    memset(pv->prev, 0, n); /* 磁带初始全 0，整幅画面也是黑的 */
+    return 0;
+}
+
+/*
+ * 渲染一帧。
+ *
+ * force=0 时先比上一帧，画面没变就整帧跳过 —— 长跑程序里绝大多数刷新点其实
+ * 什么都没改，这一步能把绘图成本直接归零。比较的是三个颜色分量（prev 按
+ * 像素存 B、G、R 三个字节），所以只改某一原色也能触发重绘。
+ * force=1 用于收尾的最后一帧：必须画出来，否则终端/窗口会停在某个中间态上。
+ * 计数的 frames 只统计真正画出去的帧，所以它反映的是实际绘图开销。
+ */
+static void pixel_render(PixelView *pv, const unsigned char *mem, size_t cap, int64_t lo,
+                         int force)
+{
+    int changed = force;
+    int r;
+
+    if (!changed) {
+        size_t i = 0;
+        for (r = 0; r < pv->rows && !changed; r++) {
+            int c;
+            for (c = 0; c < pv->cols; c++, i += 3) {
+                unsigned char b;
+                unsigned char g;
+                unsigned char rr;
+                pixel_rgb(pv, mem, cap, lo, c, r, &b, &g, &rr);
+                if (pv->prev[i] != b || pv->prev[i + 1] != g ||
+                    pv->prev[i + 2] != rr) {
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+        if (!changed) {
+            return;
+        }
+    }
+
+    /* 更新 prev（每像素 3 字节，B/G/R） */
+    {
+        size_t i = 0;
+        for (r = 0; r < pv->rows; r++) {
+            int c;
+            for (c = 0; c < pv->cols; c++, i += 3) {
+                pixel_rgb(pv, mem, cap, lo, c, r, &pv->prev[i], &pv->prev[i + 1],
+                          &pv->prev[i + 2]);
+            }
+        }
+    }
+
+    if (pv->window) {
+#ifdef _WIN32
+        if (pv->hwnd != NULL && pv->dib_bits != NULL) {
+            pixel_window_draw(pv, mem, cap, lo);
+        }
+#endif
+    }
+    pv->frames++;
+}
+
+/* 关闭所有视图资源；可重复调用 */
+static void pixel_close(PixelView *pv)
+{
+#ifdef _WIN32
+    /* 先停读线程，再拆窗口：线程可能正阻塞在 fgetc 上，而窗口过程还要用它 */
+    if (pv->window) {
+        pixel_in_stop(pv);
+        pixel_window_close(pv);
+    }
+#endif
+    if (pv->prev != NULL) {
+        free(pv->prev);
+        pv->prev = NULL;
+    }
+}
+
+/* ==========================================================================
+ * 9. 运行期统计
  * ========================================================================== */
 
 typedef enum {
     STOP_NORMAL = 0,
     STOP_LIMIT, /* 超过 --max-steps → 退出码 3 */
     STOP_TAPE,  /* 磁带越界 / 分配失败 → 退出码 1 */
-    STOP_IO     /* 输入输出错误 → 退出码 1 */
+    STOP_IO,    /* 输入输出错误 → 退出码 1 */
+    STOP_SNAP   /* 快照写盘失败 → 退出码 1 */
 } StopReason;
 
 typedef struct {
-    uint64_t steps;      /* 步数（逐字符语义，与折叠无关） */
-    uint64_t dispatched; /* 实际派发的折叠操作数 */
-    int64_t min_addr;    /* 到达过的最小地址 */
-    int64_t max_addr;    /* 到达过的最大地址 */
+    uint64_t steps;        /* 步数（逐字符语义，与折叠无关） */
+    uint64_t dispatched;   /* 实际派发的折叠操作数 */
+    uint64_t snapshots;    /* 已写出的磁带快照张数 */
+    uint64_t pixel_frames; /* 已渲染的像素帧数 */
+    int64_t min_addr;      /* 到达过的最小地址 */
+    int64_t max_addr;      /* 到达过的最大地址 */
     StopReason stop;
     double run_seconds;
 } RunStats;
@@ -829,7 +2096,7 @@ static void fmt_rate(char *buf, size_t n, double rate)
 }
 
 /* ==========================================================================
- * 8. 配置与命令行
+ * 10. 配置与命令行
  * ========================================================================== */
 
 typedef struct {
@@ -837,14 +2104,23 @@ typedef struct {
     const char *input_path;
     const char *output_path;
     const char *dump_path;
-    uint64_t prog_bytes; /* 程序文件字节数（统计用） */
-    uint64_t max_steps;  /* 0 = 无限 */
-    size_t max_tape;     /* 0 = 不限制 */
-    int fold;            /* 1 = 折叠（默认） */
+    const char *snapshot_dir;  /* NULL = 不快照 */
+    const char *pixel_bmp;     /* NULL = 不写 BMP */
+    uint64_t prog_bytes;       /* 程序文件字节数（统计用） */
+    uint64_t max_steps;        /* 0 = 无限 */
+    uint64_t snapshot_every;   /* 每多少个磁带写操作拍一张；0 = 关闭 */
+    uint64_t pixel_every;      /* 每多少个磁带写操作刷新一次 */
+    int64_t pixel_base;        /* 像素 0 对应的磁带地址 */
+    size_t max_tape;           /* 0 = 不限制 */
+    int fold;                  /* 1 = 折叠（默认） */
     int quiet;
     int stats_json;
     int check_only;
     int allow_negative;
+    int pixel;                 /* 1 = 启用像素视图 */
+    int pixel_window;
+    int pixel_cols;
+    int pixel_rows;
 } Config;
 
 static void usage(FILE *f)
@@ -867,6 +2143,21 @@ static void usage(FILE *f)
         "      --allow-negative  let the data pointer go below address 0 (tape grows left)\n"
         "      --no-fold         disable run-length folding of + - > < (same steps, slower)\n"
         "      --dump-tape FILE  at exit write tape cells [min..max] as raw bytes to FILE\n"
+        "      --snapshot-every N\n"
+        "                        every N tape-write ops (executed + - , characters,\n"
+        "                        min 1000) save one tape snapshot to --snapshot-dir\n"
+        "      --snapshot-dir DIR\n"
+        "                        directory for snapshots (created if missing);\n"
+        "                        receives snapshot_NNNNNNNN.bin + index.tsv\n"
+        "      --pixel WxH       view the tape as a 24-bit BMP pixel array of W x H\n"
+        "                        pixels; each pixel = 3 tape bytes (B,G,R), so it\n"
+        "                        consumes W*H*3 cells (BMP header NOT included)\n"
+        "      --pixel-window    show the pixel view in a window (Windows); the image\n"
+        "                        is auto-enlarged, resize the window to rescale,\n"
+        "                        wheel or +/- to zoom, F to fit again\n"
+        "      --pixel-bmp FILE  write the pixel view to FILE as a 24-bit BMP on exit\n"
+        "      --pixel-base N    tape address of the first byte shown (default 0)\n"
+        "      --pixel-every N   refresh every N tape-write ops (default 1000000)\n"
         "      --stats-json      print run statistics as JSON on stderr\n"
         "      --quiet           suppress human-readable statistics (--stats-json\n"
         "                        still emits its JSON line when explicitly given)\n"
@@ -887,6 +2178,13 @@ static void usage(FILE *f)
         "  before the check; the reported step count is then CLAMPED to exactly\n"
         "  the limit, so folded and --no-fold runs report the same number.\n"
         "\n"
+        "Tape-write op (for --snapshot-every):\n"
+        "  One write op = one executed '+' '-' ',' character, counted the same\n"
+        "  way as steps. Snapshot points therefore do not depend on folding.\n"
+        "  Snapshots are taken at exact multiples of N: a folded op that leaps\n"
+        "  over several multiples is split at each boundary, so folded and\n"
+        "  --no-fold runs produce the SAME snapshot sequence.\n"
+        "\n"
         "Exit codes:\n"
         "  0 ok, 1 runtime/IO/allocation error, 2 parse error (bad brackets),\n"
         "  3 --max-steps exceeded\n"
@@ -895,7 +2193,9 @@ static void usage(FILE *f)
         "  bf_run hello.bf\n"
         "  bf_run --stats-json --max-steps 2000000 big.bf input.bin\n"
         "  bf_run --check huge_program.bf\n"
-        "  bf_run --no-fold --quiet prog.bf\n",
+        "  bf_run --no-fold --quiet prog.bf\n"
+        "  bf_run --pixel 64x32 --pixel-window --pixel-every 500000 prog.bf\n"
+        "  bf_run --pixel 128x64 --pixel-window --pixel-bmp mem.bmp prog.bf\n",
         f);
 }
 
@@ -952,6 +2252,8 @@ static void parse_args(int argc, char **argv, Config *cfg)
     cfg->max_steps = 0;
     cfg->max_tape = (size_t)1 << 26; /* 默认 64 MiB 跨度上限 */
     cfg->fold = 1;
+    cfg->pixel_every = PIXEL_DEFAULT_EVERY;
+    cfg->pixel_base = 0;
 
     for (i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -980,6 +2282,49 @@ static void parse_args(int argc, char **argv, Config *cfg)
             cfg->allow_negative = 1;
             continue;
         }
+        if (strcmp(arg, "--pixel-window") == 0) {
+            cfg->pixel = 1;
+            cfg->pixel_window = 1;
+            continue;
+        }
+        if ((v = opt_value(arg, "--pixel", argc, argv, &i)) != NULL) {
+            int pw = 0;
+            int ph = 0;
+            if (parse_pixel_geometry(v, &pw, &ph) != 0) {
+                die(1, "invalid --pixel geometry '%s' (expected WxH, e.g. 64x32)", v);
+            }
+            cfg->pixel = 1;
+            cfg->pixel_cols = pw;
+            cfg->pixel_rows = ph;
+            continue;
+        }
+        if ((v = opt_value(arg, "--pixel-bmp", argc, argv, &i)) != NULL) {
+            cfg->pixel = 1;
+            cfg->pixel_bmp = v;
+            continue;
+        }
+        if ((v = opt_value(arg, "--pixel-base", argc, argv, &i)) != NULL) {
+            /* 允许负地址：磁带本来就能向负方向增长 */
+            char *end = NULL;
+            long long n;
+            errno = 0;
+            n = strtoll(v, &end, 0);
+            if (errno != 0 || end == v || end == NULL || *end != '\0') {
+                die(1, "invalid value for --pixel-base: '%s'", v);
+            }
+            cfg->pixel_base = (int64_t)n;
+            cfg->pixel = 1;
+            continue;
+        }
+        if ((v = opt_value(arg, "--pixel-every", argc, argv, &i)) != NULL) {
+            uint64_t n = parse_u64(v, "--pixel-every");
+            if (n == 0) {
+                die(1, "--pixel-every must be >= 1");
+            }
+            cfg->pixel_every = n;
+            cfg->pixel = 1;
+            continue;
+        }
         if ((v = opt_value(arg, "-o", argc, argv, &i)) != NULL ||
             (v = opt_value(arg, "--output", argc, argv, &i)) != NULL) {
             cfg->output_path = v;
@@ -1006,6 +2351,23 @@ static void parse_args(int argc, char **argv, Config *cfg)
             cfg->dump_path = v;
             continue;
         }
+        if ((v = opt_value(arg, "--snapshot-every", argc, argv, &i)) != NULL) {
+            uint64_t n = parse_u64(v, "--snapshot-every");
+            if (n < (uint64_t)SNAP_MIN_INTERVAL) {
+                /* 太密的间隔只会让磁盘 IO 盖住程序本身的行为；直接拒绝，
+                   而不是悄悄夹到 1000 —— 静默改用户的参数比报错更坑。 */
+                die(1,
+                    "--snapshot-every must be >= %u (got %llu); "
+                    "one snapshot every few writes is not useful",
+                    (unsigned)SNAP_MIN_INTERVAL, (unsigned long long)n);
+            }
+            cfg->snapshot_every = n;
+            continue;
+        }
+        if ((v = opt_value(arg, "--snapshot-dir", argc, argv, &i)) != NULL) {
+            cfg->snapshot_dir = v;
+            continue;
+        }
         if (is_option(arg)) {
             die(1, "unknown option '%s' (try --help)", arg);
         }
@@ -1026,6 +2388,33 @@ static void parse_args(int argc, char **argv, Config *cfg)
             die(1, "input file given twice ('%s' and '%s')", cfg->input_path, pos[1]);
         }
         cfg->input_path = pos[1];
+    }
+
+    /* 快照的两个选项必须同时给出：只有频率没有目录无处可写，只有目录没有
+       频率则永远不触发。与其猜一个默认值，不如要求调用方把话说清楚。 */
+    if (cfg->snapshot_every != 0 && cfg->snapshot_dir == NULL) {
+        die(1, "--snapshot-every requires --snapshot-dir DIR");
+    }
+    if (cfg->snapshot_dir != NULL && cfg->snapshot_every == 0) {
+        die(1, "--snapshot-dir requires --snapshot-every N");
+    }
+    if (cfg->snapshot_dir != NULL && cfg->snapshot_dir[0] == '\0') {
+        die(1, "--snapshot-dir must not be empty");
+    }
+
+    /* 像素视图：尺寸和「往哪儿看」都必须明确 */
+    if (cfg->pixel) {
+        if (cfg->pixel_cols <= 0 || cfg->pixel_rows <= 0) {
+            die(1,
+                "--pixel-window / --pixel-bmp need a geometry: "
+                "pass --pixel WxH (e.g. --pixel 64x32)");
+        }
+        if (!cfg->pixel_window && cfg->pixel_bmp == NULL) {
+            die(1, "--pixel needs an output: add --pixel-window or --pixel-bmp FILE");
+        }
+        if (cfg->pixel_bmp != NULL && cfg->pixel_bmp[0] == '\0') {
+            die(1, "--pixel-bmp must not be empty");
+        }
     }
 }
 
@@ -1077,7 +2466,8 @@ static uint64_t transfer_loop(const Op *ip, size_t count, unsigned char *cell,
 }
 
 static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tape,
-                       OutBuf *ob, FILE *in, RunStats *st)
+                       OutBuf *ob, FILE *in, RunStats *st, Snapper *snap,
+                       PixelView *pix)
 {
     double t0;
     size_t pc = 0;
@@ -1090,6 +2480,7 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
     int64_t amax = 0;
     uint64_t steps = 0;
     uint64_t dispatched = 0;
+    uint64_t wops = 0; /* 已执行的磁带写操作（+ - , 的字符数） */
     uint64_t max_steps = (cfg->max_steps == 0) ? UINT64_MAX : cfg->max_steps;
     int rc = 0;
 
@@ -1114,20 +2505,102 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
 
     t0 = now_seconds();
 
+    /*
+     * 快照触发点：磁带写操作计数到达 snap->next_at 时拍一张。
+     *
+     * 对单个写操作（','）够用；对折叠的 + / - 不够 —— 一个 `+`×3000 是原子
+     * 计数的，只在操作结束后检查就会一步跨过 3 个阈值，只留下 1 张快照，
+     * 与 --no-fold 的 3 张不一致。因此 OP_ADD 自己按边界切段（见下），
+     * 这里只服务 OP_IN。
+     */
+#define SNAP_CHECK()                                                              \
+    do {                                                                          \
+        if (snap != NULL && snap->every != 0 && wops >= snap->next_at) {           \
+            if (snap_take(snap, mem, cap, lo, amin, amax, steps, wops) != 0) {     \
+                st->stop = STOP_SNAP;                                             \
+                goto stop_loop;                                                   \
+            }                                                                     \
+        }                                                                         \
+    } while (0)
+
+    /*
+     * 像素刷新。与快照不同，这里**允许跳帧**：一个折叠操作跨过多个刷新点时
+     * 只画最后那一帧，然后把目标推到当前计数之后。否则 `+`×5000000 会让程序
+     * 停在画图上一动不动 —— 而画图本来就已经是最慢的部分了。
+     */
+#define PIX_CHECK()                                                               \
+    do {                                                                          \
+        if (pix != NULL && pix->every != 0 && wops >= pix->next_at) {              \
+            pixel_render(pix, mem, cap, lo, 0);                              \
+            if (wops > UINT64_MAX - pix->every) {                                  \
+                pix->next_at = UINT64_MAX;                                         \
+            } else {                                                               \
+                pix->next_at = wops + pix->every;                                  \
+            }                                                                      \
+        }                                                                         \
+    } while (0)
+
     while (pc < n_ops) {
         const Op *ip = &ops[pc];
         switch ((int)ip->op) {
         case OP_ADD: {
             unsigned char *cp = mem + off;
             uint64_t cnt = (uint64_t)(ip->v < 0 ? -(int64_t)ip->v : (int64_t)ip->v);
-            *cp = (unsigned char)((unsigned)*cp + (unsigned)ip->v);
-            steps += cnt;
+            /*
+             * 注意用 `cnt >= next_at - wops` 而不是 `wops + cnt >= next_at`：
+             * 后者在 wops 接近 UINT64_MAX 时会回绕成错误的「未越界」。
+             * 这里依赖不变量 wops <= next_at（每次拍完才推进 next_at），
+             * 所以减法不会下溢。
+             */
+            if (snap != NULL && snap->every != 0 && cnt >= snap->next_at - wops) {
+                /*
+                 * 跨过快照边界：按边界切段累加。
+                 *
+                 * 每段结束后磁带恰好等于「朴素解释器执行到该字符」的状态，
+                 * 于是快照内容与折叠方式无关。段的步数 == 段的写操作数
+                 * （每个 + / - 字符既是 1 步也是 1 次写），所以 steps 与
+                 * wops 同步推进，无需额外换算。
+                 *
+                 * --max-steps 的粒度仍然是**整个折叠操作**（见文件头第二节），
+                 * 所以这里不中途检查，等整段加完再由下面的统一检查处理 ——
+                 * 否则「拍不拍快照」会改变中止点上的磁带内容。
+                 */
+                int64_t dir = (ip->v < 0) ? -1 : 1;
+                uint64_t remain = cnt;
+                while (remain > 0) {
+                    uint64_t room = snap->next_at - wops; /* 恒 >= 1 */
+                    uint64_t chunk = (remain < room) ? remain : room;
+                    *cp = (unsigned char)((unsigned)*cp +
+                                          (unsigned)(dir * (int64_t)chunk));
+                    steps += chunk;
+                    wops += chunk;
+                    remain -= chunk;
+                    if (wops == snap->next_at) {
+                        /*
+                         * 已经越过 --max-steps 的话就别拍了：中止后的步数会被
+                         * 夹紧到上限，而这张快照标注的 steps 会大于上限，索引
+                         * 自相矛盾。跳过它，保证磁盘上的快照都落在预算之内。
+                         */
+                        if (steps <= max_steps &&
+                            snap_take(snap, mem, cap, lo, amin, amax, steps, wops) !=
+                                0) {
+                            st->stop = STOP_SNAP;
+                            goto stop_loop;
+                        }
+                    }
+                }
+            } else {
+                *cp = (unsigned char)((unsigned)*cp + (unsigned)ip->v);
+                steps += cnt;
+                wops += cnt;
+            }
             dispatched++;
             pc++;
             if (steps > max_steps) {
                 st->stop = STOP_LIMIT;
                 goto stop_loop;
             }
+            PIX_CHECK();
             break;
         }
         case OP_MOVE: {
@@ -1190,19 +2663,29 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
             }
             break;
         case OP_IN: {
-            int ch = ib_getc(in);
+            /*
+             * 用 pixel_getc 而不是 ib_getc：开窗口时它会走后台读线程，
+             * 等输入期间继续泵消息，窗口不会变成「未响应」。
+             * 没开窗口时它内部直接退回 ib_getc，行为完全不变。
+             */
+            int ch = pixel_getc(pix, in);
             mem[off] = (unsigned char)((ch < 0) ? 0 : ch);
             steps++;
             dispatched++;
+            wops++; /* ',' 写当前单元，算一个磁带写操作 */
             pc++;
             if (steps > max_steps) {
                 st->stop = STOP_LIMIT;
                 goto stop_loop;
             }
+            SNAP_CHECK();
+            PIX_CHECK();
             break;
         }
         case OP_JZ:
-            if (cfg->fold && mem[off] > 1) {
+            /* 像素视图必须逐操作执行：transfer_loop 把整个循环折叠成一次
+               派发，跳过了中间的磁带状态，画面上就看不到循环内部的演化。 */
+            if (cfg->fold && snap == NULL && pix == NULL && mem[off] > 1) {
                 uint64_t cost = transfer_loop(ip, (size_t)ip->v - pc, mem + off,
                                               amin - a, amax - a, max_steps - steps);
                 if (cost) {
@@ -1271,6 +2754,8 @@ stop_loop:
     st->dispatched = dispatched;
     st->min_addr = amin;
     st->max_addr = amax;
+    st->snapshots = (snap != NULL) ? snap->count : 0;
+    st->pixel_frames = (pix != NULL) ? pix->frames : 0;
     tape->mem = mem;
     tape->cap = cap;
     tape->lo = lo;
@@ -1282,6 +2767,12 @@ stop_loop:
         rc = 3;
     } else if (st->stop == STOP_IO) {
         fprintf(stderr, "[bf_run] error: I/O failure while writing output\n");
+        rc = 1;
+    } else if (st->stop == STOP_SNAP) {
+        fprintf(stderr,
+                "[bf_run] error: tape snapshot failed after %llu snapshot(s) "
+                "(--snapshot-dir '%s')\n",
+                (unsigned long long)snap->count, snap->dir);
         rc = 1;
     } else if (st->stop == STOP_TAPE) {
         rc = 1;
@@ -1379,7 +2870,8 @@ static void print_stats(const Config *cfg, const ParseInfo *pi, const RunStats *
                 "{\"steps\":%llu,\"dispatched_ops\":%llu,\"program_ops\":%llu,"
                 "\"program_commands\":%llu,\"program_bytes\":%llu,"
                 "\"min_addr\":%lld,\"max_addr\":%lld,\"tape_span\":%llu,"
-                "\"tape_capacity\":%llu,\"output_bytes\":%llu,"
+                "\"tape_capacity\":%llu,\"output_bytes\":%llu,\"snapshots\":%llu,"
+                "\"pixel_frames\":%llu,"
                 "\"load_seconds\":%.6f,\"parse_seconds\":%.6f,\"run_seconds\":%.6f,"
                 "\"wall_seconds\":%.6f,"
                 "\"steps_per_second\":%.0f,\"stop\":\"%s\"}\n",
@@ -1389,11 +2881,16 @@ static void print_stats(const Config *cfg, const ParseInfo *pi, const RunStats *
                 (long long)st->max_addr,
                 (unsigned long long)(st->max_addr - st->min_addr + 1),
                 (unsigned long long)tape->cap, (unsigned long long)out_bytes,
-                load_seconds, parse_seconds, st->run_seconds, wall, rate,
+                (unsigned long long)st->snapshots,
+                (unsigned long long)st->pixel_frames, load_seconds, parse_seconds,
+                st->run_seconds, wall, rate,
                 st->stop == STOP_NORMAL
                     ? "normal"
-                    : (st->stop == STOP_LIMIT ? "max_steps"
-                                              : (st->stop == STOP_TAPE ? "tape" : "io")));
+                    : (st->stop == STOP_LIMIT
+                           ? "max_steps"
+                           : (st->stop == STOP_TAPE
+                                  ? "tape"
+                                  : (st->stop == STOP_SNAP ? "snapshot" : "io"))));
         return;
     }
 
@@ -1407,6 +2904,19 @@ static void print_stats(const Config *cfg, const ParseInfo *pi, const RunStats *
             (unsigned long long)(st->max_addr - st->min_addr + 1),
             (unsigned long long)tape->cap);
     fprintf(stderr, "[bf_run] output    : %llu bytes\n", (unsigned long long)out_bytes);
+    if (cfg->snapshot_dir != NULL) {
+        fprintf(stderr, "[bf_run] snapshots : %llu files in '%s' (every %llu write ops)\n",
+                (unsigned long long)st->snapshots, cfg->snapshot_dir,
+                (unsigned long long)cfg->snapshot_every);
+    }
+    if (cfg->pixel) {
+        fprintf(stderr,
+                "[bf_run] pixel     : %dx%d base=%lld, %llu frames rendered "
+                "(every %llu write ops)\n",
+                cfg->pixel_cols, cfg->pixel_rows, (long long)cfg->pixel_base,
+                (unsigned long long)st->pixel_frames,
+                (unsigned long long)cfg->pixel_every);
+    }
     fprintf(stderr,
             "[bf_run] time      : load=%.3f s parse=%.3f s run=%.3f s total=%.3f s\n",
             load_seconds, parse_seconds, st->run_seconds, wall);
@@ -1470,6 +2980,10 @@ int main(int argc, char **argv)
     Tape tape;
     OutBuf ob;
     RunStats st;
+    Snapper snap;
+    Snapper *snap_p = NULL;
+    PixelView pix;
+    PixelView *pix_p = NULL;
     FILE *outf = stdout;
     FILE *inf = stdin;
     double t_load0;
@@ -1561,8 +3075,54 @@ int main(int argc, char **argv)
     ob.len = 0;
     ob.total = 0;
 
+    /* ---- 可选：磁带快照 ---- */
+    if (cfg.snapshot_dir != NULL) {
+        snap.dir = cfg.snapshot_dir;
+        snap.every = cfg.snapshot_every;
+        snap.next_at = cfg.snapshot_every;
+        snap.count = 0;
+        snap.index = NULL;
+        if (snap_open(&snap) != 0) {
+            if (outf != stdout) {
+                fclose(outf);
+            }
+            if (inf != stdin) {
+                fclose(inf);
+            }
+            free(ob.buf);
+            free(ops);
+            return 1;
+        }
+        snap_p = &snap;
+    }
+
+    /* ---- 可选：像素视图 ---- */
+    if (cfg.pixel) {
+        pix.cols = cfg.pixel_cols;
+        pix.rows = cfg.pixel_rows;
+        pix.base = cfg.pixel_base;
+        pix.bmp_path = cfg.pixel_bmp;
+        pix.every = cfg.pixel_every;
+        pix.window = cfg.pixel_window;
+        if (pixel_open(&pix, inf) != 0) {
+            if (snap_p != NULL) {
+                snap_close(snap_p);
+            }
+            if (outf != stdout) {
+                fclose(outf);
+            }
+            if (inf != stdin) {
+                fclose(inf);
+            }
+            free(ob.buf);
+            free(ops);
+            return 1;
+        }
+        pix_p = &pix;
+    }
+
     /* ---- 执行 ---- */
-    exit_code = run_program(&cfg, ops, pi.n_ops, &tape, &ob, inf, &st);
+    exit_code = run_program(&cfg, ops, pi.n_ops, &tape, &ob, inf, &st, snap_p, pix_p);
 
     /* ---- 收尾：刷新输出 ---- */
     if (ob_flush(&ob) != 0 && exit_code == 0) {
@@ -1579,10 +3139,33 @@ int main(int argc, char **argv)
         }
     }
 
+    /* ---- 可选：像素视图收尾（写 BMP、最后一次渲染、还原终端） ---- */
+    if (pix_p != NULL) {
+        if (pix_p->bmp_path != NULL) {
+            if (pixel_write_bmp(pix_p, tape.mem, tape.cap, tape.lo, pix_p->bmp_path) !=
+                0) {
+                if (exit_code == 0) {
+                    exit_code = 1;
+                }
+            }
+        }
+        /* 画最后一帧，让窗口停在「跑完的样子」上，而不是最后一秒的中间态。
+           force=1：即使画面和上一帧相同也画，否则短程序可能一帧都没画出来。 */
+        if (pix_p->window) {
+            pixel_render(pix_p, tape.mem, tape.cap, tape.lo, 1);
+        }
+        pixel_close(pix_p);
+        /* 收尾那一帧也算进去了：统计要反映真实的绘图开销 */
+        st.pixel_frames = pix_p->frames;
+    }
+
     /* ---- 统计（永远写 stderr，绝不污染 stdout） ---- */
     print_stats(&cfg, &pi, &st, &tape, ob.total, parse_seconds, load_seconds);
 
     /* ---- 清理 ---- */
+    if (snap_p != NULL) {
+        snap_close(snap_p);
+    }
     free(ob.buf);
     free(tape.mem);
     free(ops);
