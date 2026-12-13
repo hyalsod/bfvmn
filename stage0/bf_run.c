@@ -173,45 +173,32 @@
  * ----------------------------------------------------------------------------
  * 六、压缩程序文件（.bfc）
  * ----------------------------------------------------------------------------
- *   bf_run 能直接执行**压缩后的 BF 文件**。按内容识别（文件头魔数），不看
+ *   bf_run 能直接执行**压缩后的 BF 文件**。按内容识别（魔数 + 版本），不看
  *   扩展名，约定扩展名 `.bfc`。
  *
- *   格式只做游程编码，不做熵编码 —— 目标是把动辄几百 MB 的 BF 文本压到便于
- *   携带，而不是榨干每一个字节。解码器因此只有几十行、零查找表，出错面小；
- *   对一个被当作正确性基准用的解释器，这比多压几个百分点重要得多。
+ *   格式就是「整份 BF 文本过一次 LZ4」，没有中间编码层：
  *
  *     +--------------------------------------------------------------+
- *     | 文件头：'B' 'F' 'C' 0x01  + 4 字节保留(0) + u64 解压后字节总数(LE)  |
- *     |         共 16 字节                                             |
+ *     | 文件头（16 字节）                                              |
+ *     |   'B' 'F' 'C' 0x03     魔数 + 版本                             |
+ *     |   u32 保留（全 0）                                             |
+ *     |   u64 原始字节数（LE）  BF 文本解压后的长度，用于校验           |
  *     +--------------------------------------------------------------+
- *     | 数据段：控制字节 + 可选载荷，依次排列                          |
+ *     | LZ4 block（LZ4_compress_default，无长度前缀，长度由头部给）     |
  *     +--------------------------------------------------------------+
  *
- *   控制字节用高 2 位区分四种记录：
+ *   为什么不用更复杂的方案：早先版本在 LZ4 前面加过一层 RLE（把长游程折叠成
+ *   计数），能把 md5.bf 从 0.911% 再压到 0.243%。但那层是纯 Python 逐字节
+ *   循环，压 276 MB 要 18 秒，而 LZ4 本身只要 0.03 秒 —— 慢 600 倍只换来
+ *   3.7 倍体积。对每次改代码都要跑的编译流程，这笔交易不划算，所以去掉。
+ *   现在的体积已经够小（约 1%），编码端是一次 LZ4 调用。
  *
- *     00 nnnnnn  字面量 LITERAL
- *                后跟 (nnnnnn + 1) 个原样字节，1..64 个。用于不重复的指令。
- *     01 nnnnnn  短游程 RUN
- *                后跟 1 个字节 v；把 v 重复 (nnnnnn + 1) 次，1..64 次。
- *     10 000000  长游程 LONG_RUN
- *                后跟 4 字节 LE u32 = 次数，再 1 个字节 v；把 v 重复该次数。
- *                用于超过 64 的长游程（实测 md5.bf 最长游程 4280）。
- *     11 nnnnnn  丢弃段 SKIP
- *                后跟 (nnnnnn + 1) 个字节，直接扔掉。原文件里的空白与注释
- *                文本对执行毫无意义，单独设一档把它们丢掉。
+ *   文件头第 8..16 字节记录原始长度，解码结束时核对：对不上就报「文件损坏」。
+ *   没有这道校验，一个被截断的 .bfc 会「正常结束」，然后因为 '[' 等不到 ']'
+ *   而被报成「括号不配对」—— 把文件损坏误判成程序写错，最容易让人查错方向。
  *
- *   文件头第 8..16 字节记的是**解压后总字节数**，解码结束时对账：对不上就
- *   报「文件损坏」。没有这道校验，一个被截断的 .bfc 会「正常结束」，然后
- *   因为 '[' 等不到 ']' 而被报成「括号不配对」—— 把文件损坏误判成程序写错，
- *   是最容易让人查错方向的那种信息。
- *
- *   压缩率参考（md5.bf，276,843,996 字节，其中 '<' 和 '>' 各占 48.5%，
- *   游程平均长 30.6 字节）：见 README 的实测表格。
- *
- *   解压是**流式**的：解析时按需生成指令，不把整份 BF 文本展开到内存，
- *   所以 `.bfc` 的加载峰值内存只有「折叠后的操作数组」这一份，比 `.bf`
- *   的「文本映射 + 操作数组」还省。步数口径与未压缩文件完全一致 —— 仍然
- *   按原始指令字符计，与是否压缩无关。
+ *   解压得到的就是原始 BF 文本，之后走与 `.bf` 完全相同的解析路径。步数口径
+ *   一如既往按原始指令字符计，与是否压缩无关（`--no-fold` 也一样）。
  *
  *   `--check` 对 `.bfc` 同样可用：完整走一遍解析与括号校验，报告指令数、
  *   折叠操作数与最大括号深度，但不执行。
@@ -522,47 +509,31 @@ static void blob_free(Blob *b)
  * ========================================================================== */
 
 /*
- * 格式见文件头第六节：两层压缩 —— 先用 RLE 折叠游程，再整体 LZ4。
+ * 格式见文件头第六节：整份 BF 文本直接过 LZ4，没有中间编码层。
  *
- * 加载分两步：
- *   1) LZ4 把整个数据段解压到一块内存（得到 RLE 中间层，约原文本的 5%）；
- *   2) 从这块 RLE 缓冲里**流式**吐出指令，不把 BF 文本展开。
+ * 加载就是一次 LZ4 解压：得到原始 BF 文本，之后走与 .bf 完全相同的路径。
  *
- * 所以峰值内存是「LZ4 输出（RLE 层）+ 操作数组」，比未压缩路径
- * （整份文本映射 + 操作数组）低得多。RLE 层用不着等到解析完才释放 ——
- * 它只有几 MB，留着也无所谓。
+ * 早先这里还有一层 RLE（把长游程折叠成计数），能把 md5.bf 从 0.911%
+ * 再压到 0.243%。但那一层是纯 Python 逐字节循环，压 276 MB 要 18 秒，
+ * 而 LZ4 只要 0.03 秒 —— 慢 600 倍换 3.7 倍体积，对每次改代码都要跑的
+ * 编译流程不划算，因此去掉。现在编码端是 LZ4 一次调用，秒级完成。
  */
 
-#define BFC_HEADER_SIZE 24
-
-/* 记录类型：控制字节的高 2 位 */
-#define BFC_KIND(ctl) ((ctl) & 0xC0)
-#define BFC_LEN(ctl) (((ctl) & 0x3F) + 1)
-
-#define BFC_LITERAL 0x00
-#define BFC_RUN 0x40
-#define BFC_LONG 0x80
-#define BFC_SKIP 0xC0
+#define BFC_HEADER_SIZE 16
 
 typedef struct {
-    const unsigned char *data; /* RLE 中间层（LZ4 解压后的结果） */
-    size_t size;               /* RLE 中间层长度 */
-    size_t pos;                /* 当前读位置 */
-    uint64_t orig_bytes;       /* 原始 BF 文本字节数（含注释），用于校验 */
-    int bad;                   /* 非 0 = 解析出错，见 err 字段 */
-    const char *err;           /* 出错原因 */
-    /* 当前记录剩余可吐出的同类字节（RUN/LITERAL 共用） */
-    unsigned char cur_byte;    /* RUN 时重复的字符；LITERAL 时逐字节取 */
-    uint64_t cur_left;         /* 当前记录还剩多少字节没吐 */
-    int is_literal;            /* 1 = 当前记录是 LITERAL，逐字节从流里取 */
-    uint64_t emitted;          /* 已产出的原文长度（含 SKIP 丢弃的），用于校验 */
+    unsigned char *data; /* LZ4 解压出的 BF 文本（由 bfc_open 分配） */
+    size_t size;         /* 文本字节数 */
+    size_t pos;          /* 当前读位置 */
+    int bad;             /* 非 0 = 解析出错，见 err 字段 */
+    const char *err;     /* 出错原因 */
 } BfcReader;
 
 /* 判断一段字节是不是 .bfc（按魔数 + 版本，不看扩展名） */
 static int bfc_probe(const unsigned char *data, size_t size)
 {
     return size >= BFC_HEADER_SIZE && data[0] == 'B' && data[1] == 'F' &&
-           data[2] == 'C' && data[3] == 0x02;
+           data[2] == 'C' && data[3] == 0x03;
 }
 
 /* 从 8 字节小端读 u64 */
@@ -576,22 +547,16 @@ static uint64_t bfc_u64le(const unsigned char *p)
     return v;
 }
 
-static uint32_t bfc_u32le(const unsigned char *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
-}
-
 /*
- * 初始化读取器：把 LZ4 数据段整个解压成 RLE 中间层。
+ * 初始化读取器：把整个数据段 LZ4 解压成 BF 文本。
  *
  * 成功返回 0；失败返回 -1（r->err 里给出原因）。
  * 成功时 r->data 指向一块**由本函数分配**的缓冲，由 bfc_close 释放。
  */
 static int bfc_open(BfcReader *r, const unsigned char *data, size_t size)
 {
-    uint64_t rle_len;
-    unsigned char *rle;
+    uint64_t want;
+    unsigned char *text;
     int got;
 
     memset(r, 0, sizeof(*r));
@@ -599,178 +564,57 @@ static int bfc_open(BfcReader *r, const unsigned char *data, size_t size)
         r->err = "not a .bfc file (bad magic or unsupported version)";
         return -1;
     }
-    rle_len = bfc_u64le(data + 8);
-    r->orig_bytes = bfc_u64le(data + 16);
+    want = bfc_u64le(data + 8);
 
-    if (rle_len > (uint64_t)SIZE_MAX) {
-        r->err = "corrupt .bfc (payload too large)";
+    if (want > (uint64_t)SIZE_MAX || want > (uint64_t)INT_MAX) {
+        r->err = "corrupt .bfc (declared size too large)";
         return -1;
     }
 
-    /*
-     * RLE 层长度为 0 是合法的：源文件是空程序（或只有注释，全被 SKIP 掉）。
-     * 此时不需要解压，直接给一个 size=0 的读取器，让上层正常走完「0 条指令」。
-     */
-    if (rle_len == 0) {
+    /* 空程序是合法的：不需要解压，直接给一个 size=0 的读取器 */
+    if (want == 0) {
         r->data = NULL;
         r->size = 0;
-        r->pos = 0;
         return 0;
     }
 
-    rle = (unsigned char *)xmalloc((size_t)rle_len);
+    text = (unsigned char *)xmalloc((size_t)want);
     got = LZ4_decompress_safe((const char *)(data + BFC_HEADER_SIZE),
-                              (char *)rle, (int)(size - BFC_HEADER_SIZE),
-                              (int)rle_len);
-    if (got < 0 || (uint64_t)got != rle_len) {
-        free(rle);
+                              (char *)text, (int)(size - BFC_HEADER_SIZE),
+                              (int)want);
+    if (got < 0 || (uint64_t)got != want) {
+        free(text);
         r->err = "corrupt .bfc (LZ4 decompression failed)";
         return -1;
     }
 
-    r->data = rle;
-    r->size = (size_t)rle_len;
+    r->data = text;
+    r->size = (size_t)want;
     r->pos = 0;
     return 0;
 }
 
-/* 释放 bfc_open 分配的 RLE 缓冲；可重复调用 */
+/* 释放 bfc_open 分配的文本缓冲；可重复调用 */
 static void bfc_close(BfcReader *r)
 {
     if (r->data != NULL) {
-        free((void *)r->data);
+        free(r->data);
         r->data = NULL;
     }
     r->size = 0;
     r->pos = 0;
 }
 
-/*
- * 取下一个**原始字节**。
- *
- * 返回 1 表示取到并写入 *out；0 表示流结束；-1 表示格式错误。
- * SKIP 记录在这里被整段跳过 —— 注释对执行没有任何意义。
- *
- * 结构是「两段式」：先把当前记录的载荷解析成一个统一的产出描述
- * (kind + 剩余计数 + 单字节值)，再由循环尾部统一交付。这样 RUN / LONG_RUN
- * 的「同一个字节重复 N 次」和 LITERAL 的「逐个字节」就只差一次赋值，
- * 不会出现「记录跨边界时计数对不上」这类隐蔽错误。
- */
+/* 取下一个原始字节：返回 1 成功、0 到末尾、-1 出错 */
 static int bfc_next(BfcReader *r, unsigned char *out)
 {
-    for (;;) {
-        /* --- 段 1：当前记录还有余量，直接产出 --- */
-        if (r->cur_left > 0) {
-            if (r->is_literal) {
-                if (r->pos >= r->size) {
-                    r->err = "truncated LITERAL payload";
-                    r->bad = 1;
-                    return -1;
-                }
-                *out = r->data[r->pos++];
-            } else {
-                *out = r->cur_byte;
-            }
-            r->cur_left--;
-            r->emitted++;
-            return 1;
-        }
-
-        /* --- 段 2：读一个新记录头 --- */
-        if (r->pos >= r->size) {
-            /*
-             * 数据段读完了。此时产出量必须与文件头记录的字节总数一致 ——
-             * 少了说明文件被截断，多了说明头部或数据被改过。
-             *
-             * 没有这道校验，一个被截断的 .bfc 会「正常结束」，然后因为
-             * '[' 没等到 ']' 而报成「括号不配对」—— 把文件损坏误报成程序
-             * 写错了，是最容易让人查错方向的那种信息。
-             */
-            if (r->emitted != r->orig_bytes) {
-                r->err = "truncated or corrupt .bfc (length mismatch)";
-                r->bad = 1;
-                return -1;
-            }
-            return 0; /* 正常结束 */
-        }
-        {
-            unsigned char ctl = r->data[r->pos++];
-            unsigned kind = BFC_KIND(ctl);
-            unsigned len = BFC_LEN(ctl); /* 1..64 */
-
-            switch (kind) {
-            case BFC_LITERAL:
-                /*
-                 * 后面紧跟 len 个原样字节。
-                 * cur_left 记「还能产出几个」，所以正好是 len；段 1 每产一个
-                 * 自减一次。写成 len-1 会让 len==1 的记录一个字节都不吐。
-                 */
-                if (r->pos + len > r->size) {
-                    r->err = "truncated LITERAL";
-                    r->bad = 1;
-                    return -1;
-                }
-                r->is_literal = 1;
-                r->cur_left = len;
-                break;
-
-            case BFC_RUN:
-                /*
-                 * 后面 1 个字节，重复 len 次。
-                 * 这个字节在这里被消费掉，但**还没产出**，所以 cur_left = len。
-                 */
-                if (r->pos + 1 > r->size) {
-                    r->err = "truncated RUN";
-                    r->bad = 1;
-                    return -1;
-                }
-                r->is_literal = 0;
-                r->cur_byte = r->data[r->pos++];
-                r->cur_left = len;
-                break;
-
-            case BFC_LONG: {
-                /* 后面 u32 次数 + 1 个字节；同样按「还能产出几个」计 */
-                uint32_t cnt;
-                if (r->pos + 5 > r->size) {
-                    r->err = "truncated LONG_RUN";
-                    r->bad = 1;
-                    return -1;
-                }
-                cnt = bfc_u32le(r->data + r->pos);
-                r->pos += 4;
-                if (cnt == 0) {
-                    r->err = "zero-length LONG_RUN";
-                    r->bad = 1;
-                    return -1;
-                }
-                r->is_literal = 0;
-                r->cur_byte = r->data[r->pos++];
-                r->cur_left = (uint64_t)cnt;
-                break;
-            }
-
-            case BFC_SKIP:
-            default:
-                /* 整段丢弃，回到循环顶部继续找下一个记录 */
-                if (r->pos + len > r->size) {
-                    r->err = "truncated SKIP";
-                    r->bad = 1;
-                    return -1;
-                }
-                r->pos += len;
-                /*
-                 * SKIP 段虽然不产出字节，但它对应原文里的 len 个字符，
-                 * 必须计进 emitted，否则与文件头「解压后总字节数」对不上，
-                 * 带注释的程序会被误判成文件损坏。
-                 */
-                r->emitted += len;
-                continue;
-            }
-        }
-        /* 走到这里说明装填完毕，回到循环顶部由段 1 产出 */
+    if (r->pos >= r->size) {
+        return 0;
     }
+    *out = r->data[r->pos++];
+    return 1;
 }
+
 /* ==========================================================================
  * 3. 指令表示
  * ========================================================================== */
