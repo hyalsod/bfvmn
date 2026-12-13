@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tools/bfcore.py —— Brainfuck 代码缓冲 + 绝对磁头位置追踪（`BF` 类）。
+"""stage1/bfcore.py —— Brainfuck 代码缓冲 + 绝对磁头位置追踪（`BF` 类）。
 
-单独成文件，供 `bfasm.py`（位切片宏）与 `bfasm_bytes.py`（I/O 宏）共同混入使用，
-避免循环导入。
+单独成文件，供 `bytebf.py` / `wordops.py` / `runtimeops.py`（4×8bit 字节通道
+宏库）共同混入使用，避免循环导入。
 
 ## 为什么追踪「绝对磁头位置」
 

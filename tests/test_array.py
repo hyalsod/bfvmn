@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / p) for p in ('tools', 'stage1', 'stage3')]
+sys.path[:0] = [str(ROOT / p) for p in ('stage1', 'stage2')]
 
 from ref_s1 import run
 from s1_to_bf import translate, bytes_of

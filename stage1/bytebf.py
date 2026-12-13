@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tools/bytebf.py —— 「4 × 8bit 字节通道」表示的 BF 宏库（**最终方案**）。
+"""stage1/bytebf.py —— 「4 × 8bit 字节通道」表示的 BF 宏库（**最终方案**）。
 
 详见 `REPRESENTATION.md`。核心结论：BF 的 cell 本身就是 8 位，把它当字节用，
 而不是拆成 32 个 0/1 位。

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""test_rvasm.py —— tools/rvasm.py 的端到端测试。
+"""test_rvasm.py —— stage2/rvasm.py 的端到端测试。
 
 测试思路
 ========
@@ -28,9 +28,9 @@ or and fence ecall ebreak）以及任务要求的所有伪指令各写一遍，�
 
 用法
 ====
-    python tools/test_rvasm.py            # 跑全部测试
-    python tools/test_rvasm.py -v         # 打印每个用例的细节
-    python tools/test_rvasm.py -k switch  # 只跑名字含 switch 的用例
+    python tests/test_rvasm.py            # 跑全部测试
+    python tests/test_rvasm.py -v         # 打印每个用例的细节
+    python tests/test_rvasm.py -k switch  # 只跑名字含 switch 的用例
 
 退出码 0 表示全部通过。
 """
@@ -48,10 +48,11 @@ import traceback
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-# 允许直接 `python tools/test_rvasm.py` 时 import 到同目录的 rvasm
+# 汇编器位于 stage2/
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+_ROOT = _HERE.parent
+if str(_ROOT / "stage2") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "stage2"))
 
 import rvasm  # noqa: E402
 
@@ -1007,7 +1008,7 @@ gbuf:
         out_bin = runner.workdir / "cli_ok.bin"
         out_json = runner.workdir / "cli_ok.json"
         s_file.write_text(src, encoding="utf-8")
-        cmd = [sys.executable, str(_HERE / "rvasm.py"), str(s_file),
+        cmd = [sys.executable, str(_ROOT / "stage2" / "rvasm.py"), str(s_file),
                "-o", str(out_bin), "--sym", str(out_json),
                "--base", "0x0", "--entry", "main"]
         # 强制子进程用 UTF-8 输出，这样断言不受中文 Windows 控制台代码页影响
@@ -1040,7 +1041,7 @@ gbuf:
     def case_fail(name: str) -> None:
         s_file = runner.workdir / "cli_bad.s"
         s_file.write_text("nop\nbogus_op x1\n", encoding="utf-8")
-        cmd = [sys.executable, str(_HERE / "rvasm.py"), str(s_file),
+        cmd = [sys.executable, str(_ROOT / "stage2" / "rvasm.py"), str(s_file),
                "-o", str(runner.workdir / "cli_bad.bin")]
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         p = subprocess.run(cmd, capture_output=True, encoding="utf-8",
@@ -1211,7 +1212,7 @@ def locate_toolchain() -> Optional[Path]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="tools/rvasm.py 的端到端测试（需要真实 RISC-V 工具链）")
+        description="stage2/rvasm.py 的端到端测试（需要真实 RISC-V 工具链）")
     ap.add_argument("-v", "--verbose", action="store_true", help="打印细节")
     ap.add_argument("-k", dest="keyword", default=None,
                     help="只跑名字包含该子串的用例")

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tools/rv32i_sim.py —— RV32I 参考模拟器（编译链的对拍基准）。
+"""stage2/rv32i_sim.py —— RV32I 参考模拟器（编译链的对拍基准）。
 
 ## 用途
-`stage3/rv32i_to_s1.py` 把 RV32I 镜像编译成 stage1 程序。要判断这个编译器
+`stage2/rv32i_to_s1.py` 把 RV32I 镜像编译成 stage1 程序。要判断这个编译器
 是否正确，需要一个**独立实现的 RV32I 语义参考**：
 
     RV32I 镜像 --rv32i_sim.py--> 寄存器/内存最终状态   （真值）
-    RV32I 镜像 --stage3--> stage1 --> 执行             （被测）
+    RV32I 镜像 --stage2--> stage1 --> 执行             （被测）
 
-两者必须一致。这个模拟器只依赖 `tools/rvasm.py` 的译码表，与 stage3 的
+两者必须一致。这个模拟器只依赖 `stage2/rvasm.py` 的译码表，与 stage2 的
 代码生成**没有任何共享逻辑**，所以能真正起到对拍作用。
 
 ## 支持的指令
@@ -247,8 +247,8 @@ class RV32Sim:
             inp: bytes | None = b"", sp: int | None = None) -> "RV32Sim":
         """从 entry 跑起，直到 halt 或步数上限。
 
-        `sp` 可显式指定初始栈指针。与 `stage3/rv32i_to_s1.py` 对拍时应传
-        同一个值（stage3 用 `RAM_BASE + 4*RAM_WORDS - 64`），否则两边栈地址
+        `sp` 可显式指定初始栈指针。与 `stage2/rv32i_to_s1.py` 对拍时应传
+        同一个值（stage2 用 `RAM_BASE + 4*RAM_WORDS - 64`），否则两边栈地址
         不同、无法逐条比对。
         """
         self.pc = entry
@@ -288,7 +288,7 @@ def load_image(bin_path: str, sym_path: str | None = None,
 def main(argv: list[str]) -> int:
     import json
     if len(argv) < 1:
-        print("用法: python tools/rv32i_sim.py <image.bin> [--sym s.json] "
+        print("用法: python stage2/rv32i_sim.py <image.bin> [--sym s.json] "
               "[--entry name] [--max-steps N]", file=sys.stderr)
         return 2
     bin_path = argv[0]

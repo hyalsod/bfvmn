@@ -23,7 +23,7 @@ class TranslationTest(unittest.TestCase):
         cls.addClassCleanup(temp.cleanup)
         cls.work = Path(temp.name)
         cls.runner = cls.work / 'bf_run.exe'
-        subprocess.run(['gcc', '-std=c99', '-O2', ROOT / 'tools/bf_run.c',
+        subprocess.run(['gcc', '-std=c99', '-O2', ROOT / 'stage0/bf_run.c',
                         '-o', cls.runner], check=True)
 
     def check_translation(self, source):

@@ -1,6 +1,6 @@
 import os
 import sys, os, subprocess
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stage1"))
 from bytebf import ByteBF, bytes_of, scratch
 from wordops import WordOpsMixin
 from runtimeops import RuntimeOpsMixin

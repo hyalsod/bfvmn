@@ -5,9 +5,10 @@
 ## 流水线
 
     C 源码  --(真实 gcc: riscv-none-elf-gcc -march=rv32i)-->  .s
-    .s      --(tools/rvasm.py)-->  平坦镜像 + 符号表
-    镜像    --(stage3/rv32i_to_s1.py)-->  stage1 程序
+    .s      --(stage2/rvasm.py)-->  平坦镜像 + 符号表
+    镜像    --(stage2/rv32i_to_s1.py)-->  stage1 程序
     stage1  --(stage1/s1_to_bf.py)-->  标准 Brainfuck
+    标准 BF --(stage0/bf_run.c)-->  真实执行
 
 ## 用法
 
@@ -17,7 +18,7 @@
 
 ## 说明
 本编译器支持的 C 子集由 **gcc -O2 生成的 RV32I 指令**决定。
-`stage3/rv32i_to_s1.py` 实现了 RV32I 的算术/逻辑/移位/比较/分支/跳转/ecall。
+`stage2/rv32i_to_s1.py` 实现了 RV32I 的算术/逻辑/移位/比较/分支/跳转/ecall。
 栈和数组使用固定大小的 RAM，字符串和常量表由镜像只读节提供。
 """
 
@@ -32,9 +33,8 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE / "tools"))
 sys.path.insert(0, str(HERE / "stage1"))
-sys.path.insert(0, str(HERE / "stage3"))
+sys.path.insert(0, str(HERE / "stage2"))
 
 # GCC 工具链位置（本项目自带）
 TC = HERE / "build" / "tc" / "x" / "xpack-riscv-none-elf-gcc-15.2.0-1" / "bin"
@@ -95,7 +95,7 @@ def image_to_stage1(bin_path: Path, sym_path: Path, s1_path: Path,
     s1_path.write_text(code, encoding="utf-8")
     if comp.warnings:
         for w in comp.warnings[:10]:
-            print(f"[stage3] 警告: {w}", file=sys.stderr)
+            print(f"[stage2] 警告: {w}", file=sys.stderr)
 
 
 def stage1_to_bf(s1_path: Path, bf_path: Path) -> None:
@@ -150,13 +150,13 @@ def main(argv: list[str]) -> int:
 
         if args.run:
             runner = HERE / "build" / "bf_run.exe"
-            runner_src = HERE / "tools" / "bf_run.c"
+            runner_src = HERE / "stage0" / "bf_run.c"
             if not runner.exists() or runner.stat().st_mtime < runner_src.stat().st_mtime:
                 # A running Windows executable cannot be replaced. Build locally
                 # so a stale runner cannot change stdin or step semantics.
                 gcc = shutil.which("gcc")
                 if not gcc:
-                    print("请用宿主机 GCC 编译 tools/bf_run.c 到 build/bf_run.exe",
+                    print("请用宿主机 GCC 编译 stage0/bf_run.c 到 build/bf_run.exe",
                           file=sys.stderr)
                     return 1
                 runner = tmpdir / "bf_run.exe"

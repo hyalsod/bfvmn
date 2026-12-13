@@ -5,8 +5,8 @@
 ## 验证方式（不是自证）
 每个用例：
 1. 用**真实 gcc**（riscv-none-elf-gcc，rv32i）编译 C；
-2. 用本项目 `tools/rvasm.py` 汇编成镜像；
-3. `stage3/rv32i_to_s1.py` → stage1；
+2. 用本项目 `stage2/rvasm.py` 汇编成镜像；
+3. `stage2/rv32i_to_s1.py` → stage1；
 4. **两条路各自执行**：
    a) stage1 参考解释器（`stage1/ref_s1.py`）
    b) `stage1/s1_to_bf.py` → 标准 BF → `build/bf_run.exe` 真实执行
@@ -30,9 +30,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "stage1"))
-sys.path.insert(0, str(ROOT / "stage3"))
+sys.path.insert(0, str(ROOT / "stage2"))
 
 from bytebf import bytes_of                     # noqa: E402
 from ref_s1 import run as ref_run               # noqa: E402
@@ -75,6 +74,7 @@ def build_image(c_src: str, tmp: Path, entry: str,
     s = tmp / "p.s"
     r = subprocess.run([str(find_gcc()), f"-march={arch}", "-mabi=ilp32", "-O2",
                         "-nostdlib", "-ffreestanding", "-mno-relax",
+                        "-I", str(ROOT / "examples"),
                         "-S", "-o", str(s), str(c)],
                        capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
@@ -111,7 +111,8 @@ def bf_run_state(bf_code: str, cells: list[int], tmp: Path,
 
 
 def check_program(name: str, c_src: str, entry: str, watch: dict[int, int],
-                  arch: str = "rv32i", timeout_note: str = "") -> None:
+                  arch: str = "rv32i", timeout_note: str = "",
+                  bf_limit: str = "3000000000") -> None:
     """编译并双重验证一个 C 程序。watch: {stage1 cell: 期望值}"""
     tmp = Path(tempfile.mkdtemp(prefix="e2e_"))
     try:
@@ -127,7 +128,7 @@ def check_program(name: str, c_src: str, entry: str, watch: dict[int, int],
 
         # 路线 b：BF 真实执行
         bf = translate(s1)
-        bf_vals = bf_run_state(bf, list(watch), tmp)
+        bf_vals = bf_run_state(bf, list(watch), tmp, limit=bf_limit)
 
         got_ref = {c: ref_vals[c] for c in watch}
         expect = watch
@@ -199,10 +200,66 @@ int main_(void) {
 }
 """
 
+# 递归：gcc 会把 `return fib(n-1)+fib(n-2)` 变成尾调用 `tail fib`，
+# 于是 fib 的 `ret` 用的是 main 的 ra —— 这正好验证编译器设置的 ra 哨兵。
+FIB_C = """
+int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+int main_(void) { return fib(10); }   /* 55 */
+"""
+
+# 函数调用：多参数 + 返回值参与外层运算。
+ADD3_C = """
+int add3(int a, int b, int c) { return a + b + c; }
+int main_(void) {
+    int r = add3(1, 2, 3);
+    return r * 2;   /* 12 */
+}
+"""
+
+# ecall 输出：验证真实字节流，而不只是寄存器值。
+PUTC_C = """
+#include "vm_stdio.h"
+int main_(void) {
+    vm_putbyte('H'); vm_putbyte('i'); vm_putbyte('!'); vm_putbyte('\\n');
+    return 0;
+}
+"""
+
+
+def check_output(name: str, c_src: str, entry: str, expect_out: bytes,
+                 arch: str = "rv32i") -> None:
+    """编译一个会输出的 C 程序，走 stage1 与 BF 两条路比对字节流。"""
+    tmp = Path(tempfile.mkdtemp(prefix="e2e_"))
+    try:
+        img, syms = build_image(c_src, tmp, entry, arch)
+        comp = RV32Compiler(img, syms, syms[entry]["addr"])
+        s1 = comp.gen()
+
+        ref = ref_run(s1, limit=5000000)
+        chk(f"{name}: 参考解释器输出", ref.out == expect_out,
+            f"got {ref.out!r}, expect {expect_out!r}")
+
+        bf = translate(s1)
+        p = tmp / "p.bf"
+        p.write_text(bf, encoding="utf-8")
+        with open(tmp / "o.bin", "wb") as o, open(tmp / "e.txt", "wb") as e:
+            try:
+                r = subprocess.run([str(BF_RUN), "--quiet", "--max-tape", "600000",
+                                    "--max-steps", "3000000000", str(p)],
+                                   stdout=o, stderr=e, timeout=600)
+                rc = r.returncode
+            except subprocess.TimeoutExpired:
+                rc = -1
+        got = (tmp / "o.bin").read_bytes()
+        chk(f"{name}: BF 真实输出", rc == 0 and got == expect_out,
+            f"rc={rc} got {got!r}, expect {expect_out!r}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 
 def main() -> int:
     if not BF_RUN.exists():
-        print(f"找不到 {BF_RUN}，请先编译 tools/bf_run.c")
+        print(f"找不到 {BF_RUN}，请先编译 stage0/bf_run.c")
         return 1
     print("=== 端到端：C → RV32I → stage1 → Brainfuck ===")
     # 返回值放在 x10（a0）
@@ -211,6 +268,10 @@ def main() -> int:
     check_program("比较/条件", CMP_C, "main_", {10: 13})
     check_program("嵌套循环", NESTED_C, "main_", {10: 12})
     check_program("函数调用+乘法(M扩展)", MUL_C, "main_", {10: 42}, arch="rv32im")
+    check_program("递归 fib(10)", FIB_C, "main_", {10: 55},
+                  bf_limit="300000000000")
+    check_program("函数调用 add3*2", ADD3_C, "main_", {10: 12})
+    check_output("ecall 输出", PUTC_C, "main_", b"Hi!\n")
 
     print()
     print("=" * 60)

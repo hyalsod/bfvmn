@@ -7,15 +7,12 @@
 stage1 的 `>N`/`<N` 每次只移动 1 格，且 `[N`/`]N` 必须配对、循环进出时指针相同。
 因此**每条 stage1 指令执行时，三条磁带的指针 P1/P2/P3 都是编译期可算出的常量**。
 于是整份翻译是**纯静态**的：每条指令作用在哪个单元的哪个字节，编译期完全已知。
-
-对比原 `stage1/transpiler.py`：它靠「HomeFlag 回家」在运行期定位，代价
-O(磁带位置)，一次操作来回多次 ⇒ 实测 O(position²)（cell 500 处 `+1` 要
-3200 万步），只能跑玩具程序。本实现与位置无关。
+`>N` / `<N` 只是编译期记账，**不生成任何 BF 代码**。
 
 ## 表示：4 × 8bit 字节通道
 
 每个 32 位 cell 存成 4 个 BF cell（小端），每格一个字节。理由见
-`REPRESENTATION.md`：BF 的 cell 本身就是 8 位，当字节用才省。
+`../REPRESENTATION.md`：BF 的 cell 本身就是 8 位，当字节用才省。
 
 ## 已实现 / 未实现的指令
 
@@ -41,7 +38,6 @@ import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(_HERE.parent / "tools"))
 sys.path.insert(0, str(_HERE))
 
 from bytebf import ByteBF, bytes_of, scratch, NBYTES          # noqa: E402

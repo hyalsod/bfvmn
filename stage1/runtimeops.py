@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tools/runtimeops.py —— 运行时位运算 / 移位 / 比较（两个运行时操作数）。
+"""stage1/runtimeops.py —— 运行时位运算 / 移位 / 比较（两个运行时操作数）。
 
 ## 为什么需要「逐位分解」
 

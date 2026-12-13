@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stage3/rv32i_to_s1.py —— 把 RV32I 平坦镜像编译成 stage1 程序。
+"""stage2/rv32i_to_s1.py —— 把 RV32I 平坦镜像编译成 stage1 程序。
 
 ## 输入
-`tools/rvasm.py` 产出的平坦二进制镜像（RV32I 机器码，小端）+ 符号表 JSON。
+`stage2/rvasm.py` 产出的平坦二进制镜像（RV32I 机器码，小端）+ 符号表 JSON。
 
 ## 输出
 一个 stage1 程序，可被 `stage1/s1_to_bf.py` 编译成标准 Brainfuck。
@@ -51,7 +51,7 @@ import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(_HERE.parent / "tools"))
+sys.path.insert(0, str(_HERE))
 
 MASK32 = 0xFFFFFFFF
 

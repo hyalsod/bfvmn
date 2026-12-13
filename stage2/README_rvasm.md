@@ -1,4 +1,4 @@
-# tools/rvasm.py —— RV32I 汇编器 + 链接器
+# stage2/rvasm.py —— RV32I 汇编器 + 链接器
 
 纯 Python 3 标准库实现，**不需要 pip 安装任何包**。
 
@@ -10,10 +10,10 @@ C 源码
   │  riscv-none-elf-gcc -march=rv32i -mabi=ilp32 -O2 -nostdlib -ffreestanding -mno-relax -S
   ▼
 RV32I 汇编 (.s, GNU as 语法)
-  │  tools/rvasm.py
+  │  stage2/rvasm.py
   ▼
 平坦二进制镜像 (.bin) + 符号表 (.json)
-  │  stage3/rv32i_to_s1.py
+  │  stage2/rv32i_to_s1.py
   ▼
 stage1 程序 → BF
 ```
@@ -39,7 +39,7 @@ $tc = 'C:\Data\code\bfvmn\build\tc\x\xpack-riscv-none-elf-gcc-15.2.0-1\bin'
 ### 1.2 汇编 + 链接
 
 ```powershell
-python tools/rvasm.py foo.s -o foo.bin --sym foo.json --base 0x0 --entry main
+python stage2/rvasm.py foo.s -o foo.bin --sym foo.json --base 0x0 --entry main
 ```
 
 成功时会往 stdout 打印摘要：
@@ -64,7 +64,7 @@ python tools/rvasm.py foo.s -o foo.bin --sym foo.json --base 0x0 --entry main
 ## 2. 命令行
 
 ```
-python tools/rvasm.py <input.s> -o <out.bin> [选项]
+python stage2/rvasm.py <input.s> -o <out.bin> [选项]
 
 位置参数
   input.s              输入的汇编文件（GCC 输出）
@@ -293,7 +293,7 @@ code, relocs = rvasm.assemble_one("li a0, 0x12345678", pc=0x1000,
 ## 7. 测试
 
 ```powershell
-python tools/test_rvasm.py
+python tests/test_rvasm.py
 ```
 
 退出码 `0` = 全部通过。可选参数：

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tools/wordops.py —— 通用 32 位运算（两个**运行时**操作数）。
+"""stage1/wordops.py —— 通用 32 位运算（两个**运行时**操作数）。
 
 `bytebf.py` 只提供了「与编译期常量运算」的宏。编译 RV32I 时大量指令需要
 `dst = dst OP src`（两个操作数都是寄存器，即运行时值），所以需要这一层。
