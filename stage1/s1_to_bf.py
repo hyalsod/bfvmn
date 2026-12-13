@@ -43,7 +43,7 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE.parent / "tools"))
 sys.path.insert(0, str(_HERE))
 
-from bytebf import ByteBF, bytes_of, scratch          # noqa: E402
+from bytebf import ByteBF, bytes_of, scratch, NBYTES          # noqa: E402
 from wordops import WordOpsMixin                       # noqa: E402
 from runtimeops import RuntimeOpsMixin                 # noqa: E402
 from ref_s1 import Ins, S1Error, parse, MASK32        # noqa: E402
@@ -67,10 +67,10 @@ class Gen(WordOpsMixin, RuntimeOpsMixin, ByteBF):
 #   - 位提取等用 S[29..31] + 借用上面的空闲区
 T_ADD = list(range(10))          # S[0..9]  → w_add_const（需连续 10 格）
 T_GEN = list(range(2, 28))       # S[2..27] → byte_bitop / w_bitop（26 格）
-T_OUT = 29                       # 通用位运算的输出格（必须在 T_GEN 之外）
-T_FLAG = 30                      # 循环标志（固定地址，嵌套循环互不干扰）
-T_SPARE = [28, 31]               # 零散备用
-T_CMP = [48, 49, 50, 51]         # 32 位比较结果（4 格）
+T_OUT = 28                       # 通用位运算的输出格（必须在 T_GEN 之外）
+T_FLAG = 29                      # 循环标志（固定地址，嵌套循环互不干扰）
+T_SPARE = [30, 31]               # 零散备用
+T_CMP = [32, 33, 34, 35]         # 32 位比较结果（4 格）
 
 
 class Translator:
@@ -86,7 +86,7 @@ class Translator:
         return bytes_of(self.P[tape], tape)
 
     def S(self, tape: int) -> list[int]:
-        return [scratch(self.P[tape], i) for i in range(52)]
+        return [scratch(self.P[tape], i) for i in range(36)]
 
     def _tick(self, name: str) -> None:
         self.stats[name] = self.stats.get(name, 0) + 1
@@ -282,9 +282,12 @@ class Translator:
         TMP = [S[0], S[1], S[28], S[30]]
         SP = S[31]          # w_copy 内部 ncopy 的临时格（必须不在 TMP 里）
         if op == "c":                       # C = O（整格复制）
-            self._cell_copy(W[0], O[0], S); self._tick("copy@")
+            # W[0] 是当前磁头的**字节地址**，反算成 cell 号
+            self._cell_copy(self.P[it.tape], k, S, it.tape)
+            self._tick("copy@")
         elif op == "w":                     # O = C（整格复制）
-            self._cell_copy(O[0], W[0], S); self._tick("write@")
+            self._cell_copy(k, self.P[it.tape], S, it.tape)
+            self._tick("write@")
         elif op == "q":                     # C += O（O 保持）
             self.b.w_add_var(W, O, GT, keep_src=True); self._tick("add@")
         elif op == "r":                     # C -= O（O 保持）
@@ -301,7 +304,7 @@ class Translator:
             self._tick(kind + "@")
         elif op == "*":
             # C = (C * O) mod 2^32 ；O 保持
-            res = [S[48], S[49], S[50], S[51]]
+            res = [S[32], S[33], S[34], S[35]]
             rsv = [S[0], S[1], S[28], S[30]]
             self.b.w_copy(rsv, O, S[31])
             self.b.w_mul_var(W, rsv, res, GT + [S[44], S[45], S[46], S[47]])
@@ -312,26 +315,39 @@ class Translator:
         elif op in "st":
             # C = (C < O) ? 1 : 0 ；O 保持。用 32 位运行时比较。
             # 结果需要一个独立的「字」（4 格），不能落在 GT 里（w_lt_var 会清它）。
-            res = [S[48], S[49], S[50], S[51]]
+            res = [S[32], S[33], S[34], S[35]]
             self.b.w_lt_var(W, O, res, GT)
-            self._cell_copy(W[0], S[48], S)
+            self._cell_copy(W[0], S[32], S)
             for t in res:
                 self.b.clear(t)
             self._tick("cmp@")
         else:
             raise LowerError(f"第 {it.pos} 行：@ 形态的 {op} 尚未实现")
 
-    def _cell_copy(self, dst: int, src: int, S: list[int]) -> None:
-        """dst = src（整格 32 位复制，src 保持）。
+    def _cell_copy(self, dst: int, src: int, S: list[int],
+                   tape: int = 0) -> None:
+        """dst = src（整格 4 字节复制，src 保持）。
 
-        stage3 把每个 RV32I 寄存器/临时放在**一个 stage1 单元**里，
-        所以寄存器搬运是「整格复制」而不是「4 字节复制」。
+        ## 参数是 **cell 号**（不是字节地址）
+        `bytes_of(cell, tape)` 会把它换算成 BF 磁带的 4 个字节地址。
+
+        ## 为什么必须逐字节
+        stage1 的一个单元在 BF 里占 4 个字节。`ByteBF.ncopy` 是**字节级**
+        原语，直接传 cell 号只会复制最低字节 —— 实测 `w1@11` 把
+        `0xf7537e82` 写成 `0x82`，高 3 字节全丢。
+
+        ## 为什么每字节「先清零再复制」而不是先清全部
+        两种写法的移动次数相同；但"逐字节清+复制"的访存局部性更好
+        （清 0 和复制落在同一格附近），实测生成的 BF 更小。
         """
         if dst == src:
             return
+        db = bytes_of(dst, tape)
+        sb = bytes_of(src, tape)
         t = S[31]
-        self.b.clear(dst)
-        self.b.ncopy(src, dst, t)
+        for j in range(NBYTES):
+            self.b.clear(db[j])
+            self.b.ncopy(sb[j], db[j], t)
         self.b.clear(t)
 
     def _word_temps(self, S: list[int]) -> list[int]:
@@ -551,7 +567,7 @@ class Translator:
             self._tick(kind)
         elif op == "*":
             # C = (C * O) mod 2^32；O 被清零
-            res = [S[48], S[49], S[50], S[51]]
+            res = [S[32], S[33], S[34], S[35]]
             rsv = [S[2], S[3], S[4], S[5]]          # 4 格副本
             self.b.w_copy(rsv, O, S[0])
             self.b.w_mul_var(W, rsv, res, GT + [S[44], S[45], S[46], S[47]])

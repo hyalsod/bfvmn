@@ -40,11 +40,11 @@ from __future__ import annotations
 
 from bfcore import BF, BFError
 
-SLOT = 64
+SLOT = 48
 NBYTES = 4
 TAPE_OFF = (0, 4, 8)
 SCRATCH = 12
-SCRATCH_N = 52
+SCRATCH_N = 36
 
 
 def addr(i: int, tape: int, byte: int = 0) -> int:
