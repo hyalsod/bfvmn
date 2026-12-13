@@ -224,7 +224,10 @@ class RV32Sim:
                 elif svc == 2:
                     self.out.append(self.rd(10) & 0xFF)
                 elif svc == 3:
-                    v = self.inbuf[self.inpos] if self.inpos < len(self.inbuf) else 0
+                    if self.inbuf is None:
+                        v = (sys.stdin.buffer.read(1) or b"\0")[0]
+                    else:
+                        v = self.inbuf[self.inpos] if self.inpos < len(self.inbuf) else 0
                     self.inpos += 1
                     self.wr(10, v)
                 else:
@@ -241,7 +244,7 @@ class RV32Sim:
         self.x[0] = 0
 
     def run(self, entry: int = 0, max_steps: int = 10_000_000,
-            inp: bytes = b"", sp: int | None = None) -> "RV32Sim":
+            inp: bytes | None = b"", sp: int | None = None) -> "RV32Sim":
         """从 entry 跑起，直到 halt 或步数上限。
 
         `sp` 可显式指定初始栈指针。与 `stage3/rv32i_to_s1.py` 对拍时应传
@@ -305,17 +308,17 @@ def main(argv: list[str]) -> int:
     img, entry = load_image(bin_path, sym_path, entry_name)
     sim = RV32Sim(img)
     try:
-        sim.run(entry, max_steps)
+        sim.run(entry, max_steps, inp=None)
     except SimError as ex:
         print(f"[sim] 错误: {ex}", file=sys.stderr)
         return 1
-    print(f"steps = {sim.steps}")
-    print(f"exit_code = {sim.exit_code}")
+    print(f"steps = {sim.steps}", file=sys.stderr)
+    print(f"exit_code = {sim.exit_code}", file=sys.stderr)
     for r in range(32):
         if sim.x[r]:
-            print(f"  x{r:<2d} = 0x{sim.x[r]:08x}")
+            print(f"  x{r:<2d} = 0x{sim.x[r]:08x}", file=sys.stderr)
     if sim.out:
-        print(f"output = {bytes(sim.out)!r}")
+        sys.stdout.buffer.write(sim.out)
     return 0
 
 

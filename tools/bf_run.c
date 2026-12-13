@@ -66,7 +66,7 @@
  *        第 1 遍：统计指令数、折叠后操作数、括号深度并**校验括号配对**；
  *        第 2 遍：发射折叠后的操作数组，同时填好跳转表。
  *      非指令字符在第 1 遍就被跳过，后续所有逻辑都针对紧凑的指令流。
- *   3) 折叠：只折叠**严格相同**的相邻 + - > <（`--no-fold` 可关闭）。
+ *   3) 折叠相同的相邻 + - > < 和短搬运循环（`--no-fold` 可关闭）。
  *      `+` 与 `-` 不互相抵消，`>` 与 `<` 不互相抵消 —— 因为抵消会让
  *      「折叠后步数 == 未折叠步数」失效（见第二节）。
  *   4) 操作数组是 8 字节定长结构（int32 载荷 + 1 字节操作码），
@@ -74,7 +74,7 @@
  *      热循环全程用局部变量维护 mem / cap / off，不碰函数指针、不碰结构体。
  *   5) 磁带用 calloc 几何增长；**扩容只拷贝真正被触及的区间**
  *      （区间外的字节一定是 0，拷贝它们纯属浪费）。
- *   6) 输出/输入各自 64 KiB 手工缓冲，避免逐字节 stdio 调用。
+ *   6) 输出使用 64 KiB 缓冲。输入通过 fgetc 按需读取，支持交互式单行输入。
  *
  * ----------------------------------------------------------------------------
  * 四、退出码
@@ -110,6 +110,7 @@
 
 #include <errno.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -785,29 +786,12 @@ static int ob_flush(OutBuf *o)
     return 0;
 }
 
-typedef struct {
-    FILE *f;
-    unsigned char *buf;
-    size_t len;
-    size_t pos;
-    int eof;
-} InBuf;
-
-/* 读一个字节；EOF 返回 -1，且此后一直返回 -1（EOF 是粘滞的） */
-static int ib_getc(InBuf *in)
+/* Use stdio buffering directly: a full-buffer fread waits for more lines
+ * on terminals and for EOF on pipes whose writer is still open. */
+static int ib_getc(FILE *in)
 {
-    if (in->pos == in->len) {
-        if (in->eof) {
-            return -1;
-        }
-        in->len = fread(in->buf, 1, IO_BUF_SIZE, in->f);
-        in->pos = 0;
-        if (in->len == 0) {
-            in->eof = 1;
-            return -1;
-        }
-    }
-    return (int)in->buf[in->pos++];
+    int c = fgetc(in);
+    return c == EOF ? -1 : c;
 }
 
 /* ==========================================================================
@@ -1061,8 +1045,39 @@ static void parse_args(int argc, char **argv, Config *cfg)
  *       *cp = (unsigned char)((unsigned)*cp + (unsigned)ip->v);
  *     对 v 的正负与大小都正确，且不会触发有符号溢出（UB）。
  */
+/* Collapse short transfer loops such as [-<+>>+<]. Only touch cells
+ * already visited, so growth, bounds errors and address stats stay exact.
+ * Fall back to normal dispatch when a step limit cuts through the loop. */
+static uint64_t transfer_loop(const Op *ip, size_t count, unsigned char *cell,
+                              int64_t left, int64_t right, uint64_t budget)
+{
+    int64_t pos = 0;
+    uint64_t cost = 1; /* closing bracket */
+    unsigned n = *cell;
+    if (count < 3 || count > 12 || ip[1].op != OP_ADD || ip[1].v != -1)
+        return 0;
+    for (size_t j = 1; j < count - 1; ++j) {
+        int64_t v = ip[j].v;
+        if (ip[j].op == OP_MOVE) {
+            pos += v;
+            if (pos < left || pos > right) return 0;
+        } else if (ip[j].op != OP_ADD || (j != 1 && pos == 0)) {
+            return 0;
+        }
+        cost += (uint64_t)(v < 0 ? -v : v);
+    }
+    cost = 1 + n * cost;
+    if (pos != 0 || cost > budget) return 0;
+    for (size_t j = 2; j < count - 1; ++j) {
+        if (ip[j].op == OP_MOVE) pos += ip[j].v;
+        else cell[pos] += n * (unsigned)ip[j].v;
+    }
+    *cell = 0;
+    return cost;
+}
+
 static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tape,
-                       OutBuf *ob, InBuf *in, RunStats *st)
+                       OutBuf *ob, FILE *in, RunStats *st)
 {
     double t0;
     size_t pc = 0;
@@ -1187,6 +1202,16 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
             break;
         }
         case OP_JZ:
+            if (cfg->fold && mem[off] > 1) {
+                uint64_t cost = transfer_loop(ip, (size_t)ip->v - pc, mem + off,
+                                              amin - a, amax - a, max_steps - steps);
+                if (cost) {
+                    steps += cost;
+                    dispatched++;
+                    pc = (size_t)ip->v;
+                    break;
+                }
+            }
             /* '[' ：单元为 0 就跳到匹配 ']' 之后 */
             if (mem[off] == 0) {
                 pc = (size_t)ip->v;
@@ -1444,7 +1469,6 @@ int main(int argc, char **argv)
     int32_t *bstack = NULL;
     Tape tape;
     OutBuf ob;
-    InBuf in;
     RunStats st;
     FILE *outf = stdout;
     FILE *inf = stdin;
@@ -1537,14 +1561,8 @@ int main(int argc, char **argv)
     ob.len = 0;
     ob.total = 0;
 
-    in.f = inf;
-    in.buf = (unsigned char *)xmalloc(IO_BUF_SIZE);
-    in.len = 0;
-    in.pos = 0;
-    in.eof = 0;
-
     /* ---- 执行 ---- */
-    exit_code = run_program(&cfg, ops, pi.n_ops, &tape, &ob, &in, &st);
+    exit_code = run_program(&cfg, ops, pi.n_ops, &tape, &ob, inf, &st);
 
     /* ---- 收尾：刷新输出 ---- */
     if (ob_flush(&ob) != 0 && exit_code == 0) {
@@ -1566,7 +1584,6 @@ int main(int argc, char **argv)
 
     /* ---- 清理 ---- */
     free(ob.buf);
-    free(in.buf);
     free(tape.mem);
     free(ops);
     if (inf != stdin) {

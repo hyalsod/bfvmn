@@ -155,7 +155,7 @@ def _s32(v: int) -> int:
     return v - (1 << 32) if v & 0x80000000 else v
 
 
-def run(src: str, input_bytes: bytes = b"", limit: int = 0,
+def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
         tape0: int = 1 << 16, trace: bool = False) -> Result:
     """执行 stage1 程序。limit>0 时超过该步数抛 S1Error（防跑飞）。"""
     ins = parse(src)
@@ -206,7 +206,10 @@ def run(src: str, input_bytes: bytes = b"", limit: int = 0,
             p = cur(t); out.append(tp[p] & 0xFF)
         elif op == ",":
             p = cur(t)
-            b = input_bytes[ip] if ip < len(input_bytes) else 0
+            if input_bytes is None:
+                b = (sys.stdin.buffer.read(1) or b"\0")[0]
+            else:
+                b = input_bytes[ip] if ip < len(input_bytes) else 0
             ip += 1
             tp[p] = b & 0xFF
 
@@ -330,7 +333,7 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 1
     path = argv[1]
-    inp = b""
+    inp = None  # CLI 默认从 stdin 按需读取，--input 指定文件时使用文件内容。
     limit = 0
     trace = False
     dumps: list[str] = []

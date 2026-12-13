@@ -17,8 +17,8 @@
     tape1 cell 44..47     PC
     tape1 cell 48..51     下一块号（分派用）
     tape1 cell 52         RUN（运行标志）
-    tape1 cell 53..56     退出码
-    tape2 cell k          RAM[4k .. 4k+3]（一个字，小端字节序）
+    tape1 cell 56         退出码
+    tape1 cell 104+k      RAM[4k .. 4k+3]（一个字，小端字节序）
 
 ## 控制流
 
@@ -180,6 +180,7 @@ class Emit:
     EXIT = 56
     GUARD = 60
     T3 = 76
+    INDEX = 79         # 与条件格相邻，减少展开访存时的磁头移动
     T4 = 80
     T5 = 84
     T6 = 88
@@ -398,25 +399,39 @@ class RV32Compiler:
     RAM_CELL_BASE = 104
 
     def __init__(self, prog_image: bytes, symbols: dict, entry: int,
-                 base: int = 0, max_steps_note: str = ""):
+                 base: int = 0, max_steps_note: str = "",
+                 sections: dict | None = None):
         self.image = prog_image
         self.symbols = symbols
         self.base = base
         self.entry = entry
         self.words: dict[int, int] = {}
-        for off in range(0, len(prog_image) - 3, 4):
-            (w,) = struct.unpack_from("<I", prog_image, off)
-            self.words[base + off] = w
+        # Keep literal strings and lookup tables out of instruction decoding.
+        # Use the same relative word index as _addr_parts (32-bit wraparound).
+        self.rom = {}
+        if not sections:
+            sections = {'.text': {'addr': base, 'size': len(prog_image)}}
+        for name, sec in sections.items():
+            start = sec['addr']
+            end = start + sec['size']
+            if name.startswith('.text'):
+                for addr in range(start, end - 3, 4):
+                    self.words[addr] = struct.unpack_from('<I', prog_image, addr - base)[0]
+            elif name.startswith(('.rodata', '.srodata')):
+                for addr in range(start & ~3, end, 4):
+                    off = addr - base
+                    wi = ((addr - self.RAM_BASE) & MASK32) >> 2
+                    self.rom[wi] = int.from_bytes(prog_image[off:off+4], 'little')
         self.e = Emit()
         self.block_ids: dict[int, int] = {}
         self.blocks: list[tuple[int, list[int]]] = []   # (起始地址, 指令地址列表)
         self.warnings: list[str] = []
-        # RAM 模型：从 cell 1000 开始，每个字占一个 stage1 单元
+        # 每个 RAM 字占一个 stage1 单元
         self.ram_base = self.RAM_BASE
         self.ram = FlatRAM(self.RAM_CELL_BASE, self.RAM_WORDS)
         # 栈指针初始值：RAM **顶部**（栈向下增长，但 gcc 的帧内偏移是正的
         # `xx(sp)`，所以 sp 应指向一块"向下留出空间"的顶部位置）。
-        # 留出 128 字节给最外层帧：sp = base + 4*N - 128
+        # 留出 64 字节给最外层帧
         self.sp_init = self.RAM_BASE + 4 * self.RAM_WORDS - 64
 
     # ---------------- 基本块划分 ----------------
@@ -487,27 +502,11 @@ class RV32Compiler:
         return e.code()
 
     def gen_block_guard(self, bid: int) -> None:
-        """生成「若 NEXT == bid 则执行块 bid」的守卫代码。
-
-        ## 做法（避开三个坑）
-        1. `T0` 只存 `NEXT ^ bid`，**不复用**为判定结果。
-        2. 判定结果写进独立单元 `GUARD`（cell 60）。
-        3. 用 `s`（有符号比较）判 `T0 < 1` 得 `T0 == 0`；**不能**用 `X1#0`
-           （`bid==0` 时 XOR 0 是空操作，看起来没问题，但把「判定结果」
-           和「待判定值」混在同一格就会出错）。
-        """
+        """NEXT == bid 时执行一次块体。"""
         e = self.e
-        # T0 = NEXT ^ bid
-        e.copy(e.T0, e.NEXT)
-        if bid:
-            e.at(0, e.T0)
-            e.raw(f"X1#0x{bid:08x}")
-        # GUARD = 1 当且仅当 T0 == 0
-        e.copy(e.GUARD, e.T0)
-        e.at(0, e.GUARD)
-        e.raw("L1#0x00000001")        # GUARD = (GUARD < 1) 即 == 0
+        e.eq_const(e.NEXT, bid, e.GUARD, e.T5)
         e.loop_open(e.GUARD)
-        e.raw("-1")                   # 清零（循环体只跑一次）
+        e.zero(e.GUARD)
         self.gen_block_body(bid)
         e.loop_close(e.GUARD)
         # 每个守卫结束都要把磁头拉回 RUN 的位置：外层 `[1 … ]1` 要求两端
@@ -551,139 +550,74 @@ class RV32Compiler:
 
     # ---------------- 栈偏移常量传播 ----------------
     def scan_sp_consts(self) -> None:
-        """在每条指令处算出 sp 的编译期常量值。
+        """沿直接控制流传播 sp/s0。来自不同栈帧的值若有冲突，就退回动态寻址。
 
-        ## 为什么可行
-        RV32I 程序里对 sp 的修改只有 `addi sp,sp,-K` / `addi sp,sp,+K`
-        这两类（gcc 建帧/拆帧）。本项目不模拟真实函数返回（`ret` 通过
-        NEXT 分派回到调用点后的下一条指令），所以 sp 在**每条指令处**
-        都是确定的常量，可以逐块做数据流传播。
-
-        ## 做法
-        对每个块，从"入口 sp 未知"开始扫描；遇到 `addi sp,sp,imm` 就更新
-        已知值；遇到 `jal/jalr`（可能改变控制流）就停止传播——
-        此时后续指令的 sp 需要从**调用约定**重新推。
-
-        简化（覆盖本项目所有实际程序）：假设各块入口的 sp 值由
-        块内第一条 `addi sp,sp,-K` 决定，并用一个"块入口 sp"表记录
-        从入口块开始的传播结果。若某块入口值推不出来，就把该块的
-        mem 访问退化为展开式（保守但正确）。
+        states 中缺失的块尚未到达，None 表示已到达但值未知。调用返回时寄存器
+        可能被动态恢复，因此对返回点不假设任何已知值。
         """
-        self.blk_ent_sp: dict[int, int | None] = {}
-        for i, (st, addrs) in enumerate(self.blocks):
-            self.blk_ent_sp[i] = None
-        # 入口块：sp = sp_init
-        if self.block_of(self.entry) is not None:
-            self.blk_ent_sp[self.block_of(self.entry)] = self.sp_init
-        # 迭代到不动点
-        for _ in range(len(self.blocks) * 4 + 8):
-            changed = False
-            for i, (st, addrs) in enumerate(self.blocks):
-                sp = self.blk_ent_sp[i]
-                if sp is None:
-                    continue
-                # 传播到后继
-                for nxt_sp, tgt_blk in self._block_succ_sp(addrs, sp):
-                    if self.blk_ent_sp.get(tgt_blk) is None:
-                        self.blk_ent_sp[tgt_blk] = nxt_sp
-                        changed = True
-            if not changed:
-                break
+        states = {}
+        pending = []
 
-    def _block_succ_sp(self, addrs: list[int], sp: int):
-        """块内扫描 sp，返回 [(后继块入口 sp, 后继块号)]。"""
-        cur = sp
-        for a in addrs:
-            d = decode(self.words[a])
-            k = d["kind"]
-            if k == "imm" and d["f3"] == 0 and d["rd"] == 2 and d["rs1"] == 2:
-                cur = (cur + d["imm"]) & MASK32
-                continue
-            if k == "jal":
-                b = self.block_of(a + d["imm"])
-                if b is not None:
-                    yield cur, b
+        def merge(addr, state):
+            bid = self.block_of(addr)
+            if bid is None:
                 return
-            if k == "jalr":
-                # jalr 的目标可能是 auipc+jalr 组合（gcc 的 call 序列），
-                # 若上一条是 auipc 且 imm 已知，可静态求出目标块。
-                tgt = self._static_jalr_target(addrs, addrs.index(a) if a in addrs else 0)
-                if tgt is not None:
-                    b = self.block_of(tgt)
-                    if b is not None:
-                        yield cur, b
-                return                      # 其余情况停止传播
-            if k == "branch":
-                b = self.block_of(a + d["imm"])
-                if b is not None:
-                    yield cur, b
-                b2 = self.block_of(a + 4)
-                if b2 is not None:
-                    yield cur, b2
-                return
-        # 直落
-        b = self.block_of(addrs[-1] + 4)
-        if b is not None:
-            yield cur, b
+            if bid in states:
+                old = states[bid]
+                state = tuple(a if a == b else None for a, b in zip(old, state))
+                if state == old:
+                    return
+            states[bid] = state
+            pending.append(bid)
+
+        merge(self.entry, (self.sp_init, None))
+        self._mem_consts = {}
+        while pending:
+            bid = pending.pop()
+            addrs = self.blocks[bid][1]
+            regs = {2: states[bid][0], 8: states[bid][1]}
+            for a in addrs:
+                d = decode(self.words[a])
+                kind, rd = d['kind'], d['rd']
+                base = regs.get(d['rs1'])
+                if kind in ('load', 'store'):
+                    self._mem_consts[a] = (None if base is None else
+                                           (base + d['imm']) & MASK32)
+                if rd in regs and kind in ('imm', 'reg', 'load', 'lui', 'auipc', 'jal', 'jalr'):
+                    if kind == 'imm' and d['f3'] == 0 and base is not None:
+                        regs[rd] = (base + d['imm']) & MASK32
+                    else:
+                        regs[rd] = None
+            state = regs[2], regs[8]
+            if kind in ('jal', 'branch'):
+                merge(a + d['imm'], state)
+            elif kind == 'jalr':
+                target = self._static_jalr_target(addrs, len(addrs) - 1)
+                if target is not None:
+                    merge(target, state)
+            if kind not in ('jal', 'jalr'):
+                merge(a + 4, state)
+            elif rd:
+                merge(a + 4, (None, None))
+        self.blk_ent_sp = {i: states.get(i, (None, None))[0] for i in range(len(self.blocks))}
 
     def _static_jalr_target(self, addrs: list[int], idx: int) -> int | None:
         """若 idx 处的 jalr 目标可由前一条 auipc 静态确定，返回目标地址。"""
         if idx <= 0 or idx >= len(addrs):
             return None
         d = decode(self.words[addrs[idx]])
-        if d["kind"] != "jalr" or d["rs1"] != d["rd"] and d["rd"] != 0:
-            pass
+        if d["kind"] != "jalr" or not d["rs1"]:
+            return None
         prev = decode(self.words[addrs[idx - 1]])
         if prev["kind"] == "auipc" and prev["rd"] == d["rs1"]:
             # x[rs1] = addr(auipc) + prev.imm ; target = that + d.imm
             base = addrs[idx - 1] + prev["imm"]
-            return (base + d["imm"]) & MASK32
+            return (base + d["imm"]) & 0xFFFFFFFE
         return None
 
     def mem_addr_const(self, bid: int, idx_in_block: int) -> int | None:
         """块 bid 内第 idx_in_block 条指令处的绝对字节地址（若 sp 已知）。"""
-        sp = self.blk_ent_sp.get(bid)
-        if sp is None:
-            return None
-        addrs = self.blocks[bid][1]
-        for j in range(idx_in_block):
-            d = decode(self.words[addrs[j]])
-            if d["kind"] == "imm" and d["f3"] == 0 and d["rd"] == 2 \
-                    and d["rs1"] == 2:
-                sp = (sp + d["imm"]) & MASK32
-        d = decode(self.words[addrs[idx_in_block]])
-        if d["kind"] not in ("load", "store"):
-            return None
-        base_reg = d["rs1"]
-        if base_reg == 2:
-            base = sp
-        elif base_reg == 8:
-            # s0 在 gcc 的帧指针模式下等于 sp + 帧大小（`addi s0,sp,K`）。
-            # 这里在块内追踪 `addi s0,sp,K` 的 K。
-            base = self._blk_reg_offset(addrs, idx_in_block, sp, 8)
-            if base is None:
-                return None
-        else:
-            return None
-        return (base + d["imm"]) & MASK32
-
-    def _blk_reg_offset(self, addrs: list[int], idx: int, sp: int,
-                        reg: int) -> int | None:
-        """块内追踪 `addi x[reg], sp, K`，返回该寄存器在 idx 处的常量值。
-
-        只在「寄存器由 sp 加常量定义」时成立；若被其它方式写过就返回 None
-        （保守退化到展开式间接寻址，保证正确性）。
-        """
-        val: int | None = None
-        for j in range(idx):
-            d = decode(self.words[addrs[j]])
-            if d["kind"] != "imm":
-                continue
-            if d["rd"] == reg and d["rs1"] == 2 and d["f3"] == 0:
-                val = (sp + d["imm"]) & MASK32
-            elif d["rd"] == reg:
-                val = None                    # 被其它指令写过：作废
-        return val
+        return self._mem_consts.get(self.blocks[bid][1][idx_in_block])
 
     # ---------------- 单条指令 ----------------
     def set_reg(self, rd: int, value_cell: int) -> None:
@@ -776,15 +710,9 @@ class RV32Compiler:
         e.at(0, e.MATCHED)
         e.raw("z1")                         # MATCHED = 0
         for i, (start, _) in enumerate(self.blocks):
-            e.copy(e.T1, e.DVAL)
-            if start:
-                e.at(0, e.T1)
-                e.raw(f"X1#0x{start & MASK32:08x}")
-            e.copy(e.MATCHFLAG, e.T1)
-            e.at(0, e.MATCHFLAG)
-            e.raw("L1#0x00000001")                # GUARD = (T1 == 0)
+            e.eq_const(e.DVAL, start, e.MATCHFLAG, e.T5)
             e.loop_open(e.MATCHFLAG)
-            e.raw("-1")
+            e.zero(e.MATCHFLAG)
             e.setc(e.NEXT, i)
             e.setc(e.MATCHED, 1)
             e.loop_close(e.MATCHFLAG)
@@ -870,7 +798,15 @@ class RV32Compiler:
         rd, rs1, rs2, f3, f7 = d["rd"], d["rs1"], d["rs2"], d["f3"], d["f7"]
         if rd == 0:
             return
-        if f3 == 0 and f7 == 0x20:                    # SUB
+        if f7 == 1:                                   # M 扩展
+            if f3 != 0:
+                raise LowerError(f"0x{addr:08x}: 未实现的 M 指令 f3={f3}")
+            # MUL 先在独立单元求低 32 位，允许 rd 与任意源寄存器重叠。
+            e.copy(e.T7, e.reg(rs1))
+            e.raw(f"*1@{e.reg(rs2)}")
+            self.set_reg(rd, e.T7)
+            e.zero(e.T7)
+        elif f3 == 0 and f7 == 0x20:                  # SUB
             e.copy(e.T7, e.reg(rs2))                  # 先保存 rs2（防别名）
             self.set_reg(rd, e.reg(rs1))
             self.e.sub_from(e.reg(rd), e.T7)
@@ -881,9 +817,6 @@ class RV32Compiler:
             self.e.add_to(e.reg(rd), e.T7)
             e.zero(e.T7)
         elif f3 == 4:                                 # XOR
-            if f7 == 1:
-                self.gen_mul(d)                       # M 扩展：MUL
-                return
             e.copy(e.T7, e.reg(rs2))
             self.set_reg(rd, e.reg(rs1))
             self.e.xor_to(e.reg(rd), e.T7)
@@ -902,11 +835,8 @@ class RV32Compiler:
             self.gen_slt_var(d, signed=True)
         elif f3 == 3:                                 # SLTU（无符号）
             self.gen_slt_var(d, signed=False)
-        elif f3 == 1:                                 # SLL / MUL(f7=1)
-            if f7 == 1:
-                self.gen_mul(d)
-            else:
-                self.gen_shift_var(d, left=True, arith=False)
+        elif f3 == 1:                                 # SLL
+            self.gen_shift_var(d, left=True, arith=False)
         elif f3 == 5:
             self.gen_shift_var(d, left=False, arith=bool(f7 & 0x20))
         else:
@@ -927,14 +857,28 @@ class RV32Compiler:
         e.raw("A1#0x00000003")            # T2 = 字节偏移 0..3
         return e.T1, e.T2
 
-    def _select_word(self, dst: int, wi: int, nwords: int) -> None:
-        """dst = RAM[wi]（展开式：对每个槽做 if (wi==k) dst = RAM[k]）。"""
+    def _select_word(self, dst: int, wi: int, nwords: int, *, store=False) -> None:
+        """按字下标读写 RAM。只读常量仅参与加载。"""
         e = self.e
-        e.zero(dst)
+        e.copy(e.INDEX, wi)
+        if not store:
+            e.zero(dst)
         for k in range(nwords):
-            cond, scr = e.T4, e.T5
-            e.eq_const(wi, k, cond, scr)
-            e.if_assign(dst, self.ram.cell(k), cond, scr)
+            e.eq_const(e.INDEX, k, e.T4, e.T5)
+            e.loop_open(e.T4)
+            e.zero(e.T4)
+            if store:
+                e.copy(self.ram.cell(k), dst)
+            else:
+                e.copy(dst, self.ram.cell(k))
+            e.loop_close(e.T4)
+        if not store:
+            for k, value in self.rom.items():
+                e.eq_const(e.INDEX, k, e.T4, e.T5)
+                e.loop_open(e.T4)
+                e.zero(e.T4)
+                e.setc(dst, value)
+                e.loop_close(e.T4)
 
     def _var_shift_right(self, cell: int, amount: int) -> None:
         """cell >>= amount（amount 是运行时值，展开成循环）。"""
@@ -979,10 +923,9 @@ class RV32Compiler:
         if const_addr is not None:
             wi = (const_addr - self.ram_base) >> 2
             off = const_addr & 3
-            if 0 <= wi < self.ram.nwords:
-                e.copy(res, self.ram.cell(wi))
-            else:
-                e.zero(res)
+            if not 0 <= wi < self.ram.nwords:
+                raise LowerError(f"读地址 0x{const_addr:08x} 超出 RAM 范围")
+            e.copy(res, self.ram.cell(wi))
         else:
             wi = e.T1
             off = e.T2
@@ -1032,29 +975,40 @@ class RV32Compiler:
         """存储：sw / sh / sb。常量地址直接写槽，否则展开式间接写。"""
         e = self.e
         rs1, rs2, imm, f3 = d["rs1"], d["rs2"], d["imm"], d["f3"]
-        val = e.T7
+        if f3 not in (0, 1, 2):
+            raise LowerError(f"非法 store f3={f3}")
+        val, keep, old = e.T7, e.T3, e.T0
+        if const_addr is None:
+            self._addr_parts(rs1, imm)  # 必须先算本条指令的偏移，再移位
+        else:
+            wi = (const_addr - self.ram_base) >> 2
+            if not 0 <= wi < self.ram.nwords:
+                raise LowerError(f"写地址 0x{const_addr:08x} 超出 RAM 范围")
         e.copy(val, e.reg(rs2))
         if f3 != 2:
+            # SB/SH 只覆盖目标字内的相应字节，保留其余位。
+            mask = 0xff if f3 == 0 else 0xffff
+            e.raw(f"A1#0x{mask:08x}")
             if const_addr is not None:
-                off = const_addr & 3
-                if off:
-                    e.at(0, val)
-                    e.raw(f"G1#0x{8*off:08x}")
+                shift = 8 * (const_addr & 3)
+                if shift:
+                    e.shl(val, shift)
+                e.copy(old, self.ram.cell(wi))
+                e.raw(f"A1#0x{~(mask << shift) & MASK32:08x}")
             else:
-                sh = e.T8
-                self._byte_off_x8(sh, e.T2)
-                self._var_shift_left(val, sh)
+                e.copy(e.T8, e.T2)
+                e.shl(e.T8, 3)
+                self._var_shift_left(val, e.T8)
+                e.setc(keep, mask)
+                self._var_shift_left(keep, e.T8)
+                e.not_(keep)
+                self._select_word(old, e.T1, self.ram.nwords)
+                e.and_to(old, keep)
+            e.or_to(val, old)
         if const_addr is not None:
-            wi = (const_addr - self.ram_base) >> 2
-            if 0 <= wi < self.ram.nwords:
-                e.copy(self.ram.cell(wi), val)
+            e.copy(self.ram.cell(wi), val)
         else:
-            wi = e.T1
-            self._addr_parts(rs1, imm)
-            for k in range(self.ram.nwords):
-                cond, scr = e.T4, e.T5
-                e.eq_const(wi, k, cond, scr)
-                e.if_assign(self.ram.cell(k), val, cond, scr)
+            self._select_word(val, e.T1, self.ram.nwords, store=True)
         e.zero(val)
 
     # ---------------- 分支 ----------------
@@ -1115,11 +1069,6 @@ class RV32Compiler:
         self.e.at(0, cell)
         self.e.raw("X1#0x00000001")
 
-    def invert_flag(self, cell: int) -> None:
-        """cell = 1 - cell（仅用于 0/1 值）。"""
-        self.e.at(0, cell)
-        self.e.raw("X1#0x00000001")
-
     # ---------------- SYSTEM ----------------
     def gen_system(self, d: dict) -> None:
         """ecall：a7 选择服务（1=exit，2=输出字节 a0，3=输入字节到 a0）。"""
@@ -1156,93 +1105,23 @@ class RV32Compiler:
         e.at(0, e.reg(10))
         e.raw(",1")
 
+    def gen_slt_var(self, d: dict, signed: bool) -> None:
+        self.cmp_reg_into(self.e.T0, d['rs1'], d['rs2'], signed)
+        self.set_reg(d['rd'], self.e.T0)
+
+    def gen_shift_var(self, d: dict, left: bool, arith: bool) -> None:
+        # Save the count before writing rd, which may also be rs2.
+        e = self.e
+        n = e.T6
+        e.copy(n, e.reg(d['rs2']))
+        e.raw('A1#0x0000001f')
+        self.set_reg(d['rd'], e.reg(d['rs1']))
+        e.loop_open(n)
+        e.raw('-1')
+        shift = e.shl if left else e.sar if arith else e.shr
+        shift(e.reg(d['rd']), 1)
+        e.loop_close(n)
+
 
 class LowerError(Exception):
     pass
-    def gen_slt_var(self, d: dict, signed: bool) -> None:
-        """SLT / SLTU：rd = (rs1 < rs2) ? 1 : 0（两个运行时值）。
-
-        有符号比较用补码技巧：翻转两个操作数的最高位后，补码序与无符号序一致。
-        """
-        e = self.e
-        rd, rs1, rs2 = d["rd"], d["rs1"], d["rs2"]
-        if rd == 0:
-            return
-        e.copy(e.T0, e.reg(rs1))
-        e.copy(e.T1, e.reg(rs2))
-        if signed:
-            e.at(0, e.T0); e.raw("X1#0x80000000")
-            e.at(0, e.T1); e.raw("X1#0x80000000")
-        # 结果需要一个独立单元，避免与 T0/T1 冲突
-        res = 60
-        e.at(0, res)
-        e.raw("L1#0x00000001") if False else None
-        # 用 stage1 的 w_lt_var：需要 10 个临时格；这里用 tape1 cell 128..137
-        # 但 stage1 的 & 等运算按 P+1 邻接/绝对下标工作，宏展开由 s1_to_bf 负责。
-        # 直接用 stage1 的 `L` 指令只支持常量比较，所以这里生成等价的
-        # 「用减法判借位」序列 —— 见 s1_to_bf 的 `@` 形态 `r`。
-        # 简化：调用约定的 `s` 指令 = 有符号比较（SPEC §3.1），语义正是我们要的。
-        e.at(0, e.T0)
-        e.raw("s1" if signed else "t1")      # C = (C < O) ? 1 : 0，O 在 P+1
-        e.at(0, e.reg(rd))
-        e.raw("c1@%d" % e.T0)
-
-    def gen_shift_var(self, d: dict, left: bool, arith: bool) -> None:
-        """SLL / SRL / SRA（移位量在寄存器里）。
-
-        RV32I 只取移位量的低 5 位（0..31）。展开成一个循环：
-            n = rs2 & 31
-            循环 n 次：每次左/右移 1 位
-        stage1 只有常量移位指令，所以用循环包住一次「移 1 位」。
-        """
-        e = self.e
-        rd, rs1, rs2 = d["rd"], d["rs1"], d["rs2"]
-        if rd == 0:
-            return
-        n = 60          # 循环计数
-        self.e.copy(self.e.reg(rd), self.e.reg(rs1))
-        e.copy(n, e.reg(rs2))
-        e.at(0, n); e.raw("A1#0x0000001f")       # n &= 31
-        e.loop_open(n)
-        e.raw("-1")
-        if left:
-            e.shl(e.reg(rd), 1)
-        elif arith:
-            e.sar(e.reg(rd), 1)
-        else:
-            e.shr(e.reg(rd), 1)
-        e.loop_close(n)
-        e.zero(n)
-    def cmp_reg_into(self, dst: int, rs1: int, rs2: int, signed: bool) -> None:
-        """dst = (x[rs1] < x[rs2]) ? 1 : 0（运行时，32 位）。
-
-        用 stage1 的双操作数比较指令（`s` 有符号 / `t` 无符号）：
-        它把「当前单元」与「P+1 处的操作数单元」比较，结果写回当前单元。
-        所以先把 rs1 复制到 dst，再把指针移到 dst+1 放 rs2 的副本。
-        这里改用更直接的绝对下标形态：`c1@dst` 后接 `s1@rs2cell`。
-        """
-        e = self.e
-        self.e.at(0, dst)
-        e.raw(f"c1@{e.reg(rs1)}")           # dst = rs1
-        e.at(0, dst)
-        e.raw(("s1" if signed else "t1") + f"@{e.reg(rs2)}")
-
-    def invert_flag(self, cell: int) -> None:
-        """cell = 1 - cell（仅对 0/1 值）。"""
-        e = self.e
-        e.at(0, cell)
-        e.raw("X1#0x00000001")
-
-    def gen_mul(self, d: dict) -> None:
-        """M 扩展 MUL：rd = (rs1 * rs2) 低 32 位。
-
-        stage1 的 `*` 双操作数指令语义是 `C = (C * O) mod 2^32`，
-        配合 `@` 绝对下标即可直接表达，无需在 stage3 展开。
-        """
-        e = self.e
-        rd, rs1, rs2 = d["rd"], d["rs1"], d["rs2"]
-        if rd == 0:
-            return
-        e.copy(e.reg(rd), e.reg(rs1))
-        e.at(0, e.reg(rd))
-        e.raw(f"*1@{e.reg(rs2)}")

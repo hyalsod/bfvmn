@@ -18,10 +18,7 @@
 ## 说明
 本编译器支持的 C 子集由 **gcc -O2 生成的 RV32I 指令**决定。
 `stage3/rv32i_to_s1.py` 实现了 RV32I 的算术/逻辑/移位/比较/分支/跳转/ecall。
-**内存访问（load/store）未实现** —— stage1 没有运行时地址间接寻址能力，
-这是当前链条的真实边界（详见 STATUS.md）。
-好消息是：gcc -O2 对不含数组/取地址的小程序**只用寄存器**，因此这类程序
-可以完整跑通。
+栈和数组使用固定大小的 RAM，字符串和常量表由镜像只读节提供。
 """
 
 from __future__ import annotations
@@ -72,8 +69,12 @@ def compile_c_to_asm(c_path: Path, s_path: Path) -> None:
 def asm_to_image(s_path: Path, bin_path: Path, sym_path: Path,
                  entry: str) -> None:
     import rvasm
-    rvasm.main([str(s_path), "-o", str(bin_path), "--sym", str(sym_path),
-                "--entry", entry])
+    from contextlib import redirect_stdout
+    with redirect_stdout(sys.stderr):
+        rc = rvasm.main([str(s_path), "-o", str(bin_path), "--sym", str(sym_path),
+                         "--entry", entry])
+    if rc:
+        raise SystemExit(rc)
 
 
 def image_to_stage1(bin_path: Path, sym_path: Path, s1_path: Path,
@@ -89,7 +90,7 @@ def image_to_stage1(bin_path: Path, sym_path: Path, s1_path: Path,
         entry_addr = syms[entry]["addr"]
     elif meta.get("entry_addr"):
         entry_addr = meta["entry_addr"]
-    comp = RV32Compiler(image, syms, entry_addr)
+    comp = RV32Compiler(image, syms, entry_addr, sections=meta.get("sections"))
     code = comp.gen()
     s1_path.write_text(code, encoding="utf-8")
     if comp.warnings:
@@ -112,8 +113,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--run", action="store_true", help="编译后直接运行")
     ap.add_argument("--keep", action="store_true", help="保留中间文件")
     ap.add_argument("--entry", default="_start", help="入口符号（默认 _start）")
-    ap.add_argument("--max-steps", default="5000000000",
-                    help="运行时步数上限")
+    ap.add_argument("--max-steps", default="0",
+                    help="运行时步数上限（默认 0，不限）")
     args = ap.parse_args(argv)
 
     src = Path(args.source)
@@ -121,10 +122,11 @@ def main(argv: list[str]) -> int:
         print(f"找不到源文件 {src}", file=sys.stderr)
         return 2
 
-    tmpdir = Path(tempfile.mkdtemp(prefix="bfvmn_"))
     if args.keep:
         tmpdir = src.parent / (src.stem + "_build")
         tmpdir.mkdir(exist_ok=True)
+    else:
+        tmpdir = Path(tempfile.mkdtemp(prefix="bfvmn_"))
     try:
         s_path = tmpdir / "prog.s"
         bin_path = tmpdir / "prog.bin"
@@ -143,15 +145,23 @@ def main(argv: list[str]) -> int:
         size = bf_path.stat().st_size
         print(f"[ok] {bf_path}  ({size} 字节)", file=sys.stderr)
 
-        if args.output:
+        if args.output and not args.run:
             print(bf_path)
 
         if args.run:
             runner = HERE / "build" / "bf_run.exe"
-            if not runner.exists():
-                print("找不到 build/bf_run.exe，请先编译 tools/bf_run.c",
-                      file=sys.stderr)
-                return 1
+            runner_src = HERE / "tools" / "bf_run.c"
+            if not runner.exists() or runner.stat().st_mtime < runner_src.stat().st_mtime:
+                # A running Windows executable cannot be replaced. Build locally
+                # so a stale runner cannot change stdin or step semantics.
+                gcc = shutil.which("gcc")
+                if not gcc:
+                    print("请用宿主机 GCC 编译 tools/bf_run.c 到 build/bf_run.exe",
+                          file=sys.stderr)
+                    return 1
+                runner = tmpdir / "bf_run.exe"
+                subprocess.run([gcc, "-std=c99", "-O3", str(runner_src),
+                                "-o", str(runner)], check=True)
             r = subprocess.run([str(runner), "--max-steps", args.max_steps,
                                 str(bf_path)])
             return r.returncode

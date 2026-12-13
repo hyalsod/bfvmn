@@ -1,0 +1,48 @@
+#ifndef VM_STDIO_H
+#define VM_STDIO_H
+#include <stdarg.h>
+
+/* The VM reserves byte zero for EOF. */
+static inline int vm_getbyte(void) {
+    register int ch asm("a0");
+    register int service asm("a7") = 3;
+    asm volatile("ecall" : "=r"(ch) : "r"(service) : "memory");
+    return ch;
+}
+
+static inline void vm_putbyte(int byte) {
+    register int ch asm("a0") = byte;
+    register int service asm("a7") = 2;
+    asm volatile("ecall" : : "r"(ch), "r"(service) : "memory");
+}
+
+/* Freestanding printf subset: literals, %%, %s and %c. */
+static int printf(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int n = 0;
+    while (*fmt) {
+        int c = *fmt++;
+        if (c == '%') {
+            c = *fmt++;
+            if (c == 's') {
+                const char *s = va_arg(args, char *);
+                while (*s) {
+                    vm_putbyte(*s++);
+                    ++n;
+                }
+                continue;
+            }
+            if (c == 'c') c = va_arg(args, int);
+            else if (c != '%') {
+                n = -1;
+                break;
+            }
+        }
+        vm_putbyte(c);
+        ++n;
+    }
+    va_end(args);
+    return n;
+}
+#endif

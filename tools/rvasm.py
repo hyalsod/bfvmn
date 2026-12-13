@@ -2171,6 +2171,20 @@ def _d_string(p: Parser, sec: Section, args: str, lineno: int, nul: bool,
     sec.items.append(StrItem(lineno, bytes(out)))
 
 
+def _d_base64(p: Parser, sec: Section, args: str, lineno: int) -> None:
+    import base64
+    try:
+        data = bytearray()
+        for part in args.split(','):
+            part = part.strip()
+            if len(part) < 2 or part[0] != '"' or part[-1] != '"':
+                raise ValueError
+            data.extend(base64.b64decode(part[1:-1], validate=True))
+    except ValueError as exc:
+        raise AsmError(lineno, '.base64 格式错误') from exc
+    sec.items.append(StrItem(lineno, bytes(data)))
+
+
 def _d_string_nul(p: Parser, sec: Section, args: str, lineno: int) -> None:
     _d_string(p, sec, args, lineno, True, "string")
 
@@ -2292,6 +2306,7 @@ _DIRECTIVE_HANDLERS: Dict[str, Callable[[Parser, Section, str, int], None]] = {
     "space": _d_space,
     "skip": _d_space,
     "fill": _d_fill,
+    "base64": _d_base64,
     "string": _d_string_nul,
     "asciz": _d_asciz,
     "ascii": _d_ascii,

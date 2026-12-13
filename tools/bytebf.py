@@ -68,17 +68,11 @@ class ByteBF(BF):
     def iszero(self, x: int, f: int, t: int) -> "BF":
         """f = (x == 0) ? 1 : 0；x 保持；t 归零。O(x)。"""
         assert len({x, f, t}) == 3
+        # 先复制再判断，让搬运循环只做加减和移动，便于 BF 解释器折叠。
+        self.clear(t).clear(f)
+        self.ncopy(x, t, f)
         self.setv(f, 1)
-        self.clear(t)
-        self.at(x).raw("[")
-        self.dec(x)
-        self.at(t).raw("+")
-        self.clear(f)
-        self.at(x).raw("]")
-        self.at(t).raw("[")
-        self.dec(t)
-        self.at(x).raw("+")
-        self.at(t).raw("]")
+        self.loop(t).clear(t).clear(f).endloop(t)
         return self
 
     def iszero_word(self, w: list[int], f: int, t: int, u: int) -> "BF":

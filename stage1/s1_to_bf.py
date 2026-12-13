@@ -24,11 +24,12 @@ O(磁带位置)，一次操作来回多次 ⇒ 实测 O(position²)（cell 500 �
     `kN#v aN#v qN#v bN#v rN#v`          置常量 / 加常量 / 减常量
     `AN#v ON#v XN#v`                    与/或/异或常量
     `~N`                                取反
-    `LN#v JN#v`                         与常量比较
+    `LN#v JN#v GN#v HN#v IN#v`          与常量比较、移位
+    `q r & | ^ * s t c w`               邻接或绝对下标，另有邻接交换 x
 
 未实现（显式报错，不会静默生成错码）：
-    `G/H/I`（移位）、`M/D/E`（乘除）、`* d e s t`（双操作数）、
-    `pN=j PN=j`（字节通道指令）、`@k`（绝对下标）
+    `M/D/E`（立即数乘除）、`d e`（除法和取余）、
+    `pN=j PN=j`（字节通道指令）、`g h i n`（一元操作）
 
 未实现的原因是**工作量**而非不可能：这些都需要在字节通道下逐位展开，
 本实现优先保证「已实现部分绝对正确 + 与位置无关」。
@@ -57,20 +58,19 @@ class Gen(WordOpsMixin, RuntimeOpsMixin, ByteBF):
     """带通用 32 位运算（运行时操作数）的 BF 生成器。"""
 
 
-# 槽内 scratch 分配（bytebf 提供 32 格：S[0..31]）
+# 槽内 scratch 分配（bytebf 提供 36 格：S[0..35]）
 #
 # ⚠ 约束：`w_add_const` 需要连续 10 格（T[0..9]）；`byte_bitop` 需要 26 格；
 # `w_*` 系列宏内部会清空传给它的每个格。所以：
 #   - 立即数加法用 S[0..9]
 #   - 通用运算用 S[2..27]（26 格）
-#   - 循环标志固定在 S[28]（否则嵌套循环会互相踩）
-#   - 位提取等用 S[29..31] + 借用上面的空闲区
+#   - 循环标志固定在 S[29]，每次使用前重新计算
+#   - 乘法/比较用 S[0..31] 作临时区，S[32..35] 存放结果
 T_ADD = list(range(10))          # S[0..9]  → w_add_const（需连续 10 格）
 T_GEN = list(range(2, 28))       # S[2..27] → byte_bitop / w_bitop（26 格）
 T_OUT = 28                       # 通用位运算的输出格（必须在 T_GEN 之外）
 T_FLAG = 29                      # 循环标志（固定地址，嵌套循环互不干扰）
 T_SPARE = [30, 31]               # 零散备用
-T_CMP = [32, 33, 34, 35]         # 32 位比较结果（4 格）
 
 
 class Translator:
@@ -186,7 +186,7 @@ class Translator:
 
     # ---------------- 判定 ----------------
     def _emit_flag(self, w: list[int], S: list[int]) -> int:
-        """在**固定地址** S[15] 上算出「w 非零」标志并返回该地址。
+        """在**固定地址** S[T_FLAG] 上算出「w 非零」标志并返回该地址。
 
         BF 的 `[` 与 `]` 必须作用在**同一个 cell** 上，因此这里用固定的
         S[T_FLAG]；`[` 和 `]` 两端各自重新计算同一个位置即可。
@@ -224,6 +224,9 @@ class Translator:
         elif op in ("A", "&"):
             for j in range(4):
                 vb = (v >> (8 * j)) & 0xFF
+                if vb == 0:
+                    self.b.clear(W[j])
+                    continue
                 for i in range(8):
                     if not ((vb >> i) & 1):
                         self._clear_bit_if_set(W[j], i, S)
@@ -231,6 +234,9 @@ class Translator:
         elif op in ("O", "|"):
             for j in range(4):
                 vb = (v >> (8 * j)) & 0xFF
+                if vb == 255:
+                    self.b.setv(W[j], 255)
+                    continue
                 for i in range(8):
                     if (vb >> i) & 1:
                         self._set_bit(W[j], i, S)
@@ -238,6 +244,9 @@ class Translator:
         elif op in ("X", "^"):
             for j in range(4):
                 vb = (v >> (8 * j)) & 0xFF
+                if vb == 255:
+                    self._byte_not(W[j], S)
+                    continue
                 for i in range(8):
                     if (vb >> i) & 1:
                         self._flip_bit(W[j], i, S)
@@ -252,14 +261,16 @@ class Translator:
         elif op in ("J", "s"):
             self._cmp_const(W, v, S, signed=True)
             self._tick("lt-imm")
-        elif op in ("G",):
-            self.b.w_shl_const(W, v & 31, self._word_temps(S))
-            self._tick("shl-imm")
-        elif op in ("H",):
-            self.b.w_shr_const(W, v & 31, self._word_temps(S))
-            self._tick("shr-imm")
-        elif op in ("I",):
-            self.b.w_sar_const(W, v & 31, self._word_temps(S))
+        elif op in ("G", "H"):
+            if v >= 32:
+                self.b.w_set_const(W, 0)
+            elif op == "G":
+                self.b.w_shl_const(W, v, self._word_temps(S))
+            else:
+                self.b.w_shr_const(W, v, self._word_temps(S))
+            self._tick("shl-imm" if op == "G" else "shr-imm")
+        elif op == "I":
+            self.b.w_sar_const(W, min(v, 31), self._word_temps(S))
             self._tick("sar-imm")
         else:
             raise LowerError(
@@ -273,14 +284,11 @@ class Translator:
         与邻接形态的区别：**O 不被清零**，因此可以反复使用同一个源单元 ——
         这正是上层「寄存器机器」需要的（`add x1, x1, x2` 里 x2 必须保持）。
 
-        支持的双操作数：`q r & | ^ c w`
+        支持的双操作数：`q r & | ^ c w * s t`
         """
         k = it.arg
         O = bytes_of(k, it.tape)
         GT = [S[i] for i in T_GEN]
-        # 可写副本 4 格：都必须**不在** T_GEN 里（否则 byte_bitop 会清空它们）
-        TMP = [S[0], S[1], S[28], S[30]]
-        SP = S[31]          # w_copy 内部 ncopy 的临时格（必须不在 TMP 里）
         if op == "c":                       # C = O（整格复制）
             # W[0] 是当前磁头的**字节地址**，反算成 cell 号
             self._cell_copy(self.P[it.tape], k, S, it.tape)
@@ -291,7 +299,8 @@ class Translator:
         elif op == "q":                     # C += O（O 保持）
             self.b.w_add_var(W, O, GT, keep_src=True); self._tick("add@")
         elif op == "r":                     # C -= O（O 保持）
-            self.b.w_copy(TMP, O, SP)
+            TMP = S[32:36]
+            self.b.w_copy(TMP, O, S[31])
             for j in range(4):
                 self._byte_not(TMP[j], S)
             self.b.w_add_var(W, TMP, GT, keep_src=False)
@@ -299,30 +308,37 @@ class Translator:
             self._tick("sub@")
         elif op in "&|^":
             kind = {"&": "and", "|": "or", "^": "xor"}[op]
-            self.b.w_copy(TMP, O, SP)       # 位运算需要可写副本
-            self.b.w_bitop(W, TMP, kind, GT, S[T_OUT])
+            # w_bitop 保留源字。直接读 O，避免源副本与字节输出 S[T_OUT] 重叠。
+            self.b.w_bitop(W, O, kind, GT, S[T_OUT])
             self._tick(kind + "@")
-        elif op == "*":
-            # C = (C * O) mod 2^32 ；O 保持
-            res = [S[32], S[33], S[34], S[35]]
-            rsv = [S[0], S[1], S[28], S[30]]
-            self.b.w_copy(rsv, O, S[31])
-            self.b.w_mul_var(W, rsv, res, GT + [S[44], S[45], S[46], S[47]])
-            self.b.w_copy(W, res, S[31])
-            for t in res + rsv:
-                self.b.clear(t)
-            self._tick("mul@")
-        elif op in "st":
-            # C = (C < O) ? 1 : 0 ；O 保持。用 32 位运行时比较。
-            # 结果需要一个独立的「字」（4 格），不能落在 GT 里（w_lt_var 会清它）。
-            res = [S[32], S[33], S[34], S[35]]
-            self.b.w_lt_var(W, O, res, GT)
-            self._cell_copy(W[0], S[32], S)
-            for t in res:
-                self.b.clear(t)
-            self._tick("cmp@")
+        elif op in "*st":
+            self._mul_or_cmp(op, W, O, S)
+            self._tick("mul@" if op == "*" else "cmp@")
         else:
             raise LowerError(f"第 {it.pos} 行：@ 形态的 {op} 尚未实现")
+
+    def _mul_or_cmp(self, op: str, W: list[int], O: list[int], S: list[int]) -> None:
+        """乘法与比较都保留输入，独立计算结果后再写回，允许 W 与 O 同址。"""
+        # 乘法用满前 32 格。循环回边会重新计算标志，因此可以借用 S[T_FLAG]。
+        temps, result = S[:32], S[32:36]
+        if op == "*":
+            # ncopy 要求临时格初值为零，循环条件等宏可能留下非零标志。
+            for cell in temps:
+                self.b.clear(cell)
+            self.b.w_mul_var(W, O, result, temps)
+        elif W == O:
+            self.b.w_set_const(result, 0)
+        else:
+            # 最高字节加 128（模 256）即翻转符号位，将有符号序映射为无符号序。
+            if op == "s":
+                self.b.add(W[3], 128)
+                self.b.add(O[3], 128)
+            self.b.w_lt_var(W, O, result, temps)
+            if op == "s":
+                self.b.add(O[3], 128)
+        for src, dst in zip(result, W):
+            self.b.clear(dst)
+            self.b.move_val(src, dst)
 
     def _cell_copy(self, dst: int, src: int, S: list[int],
                    tape: int = 0) -> None:
@@ -344,7 +360,9 @@ class Translator:
             return
         db = bytes_of(dst, tape)
         sb = bytes_of(src, tape)
-        t = S[31]
+        # 把恢复源数据的临时格放在源旁边，避免第二次跨磁带往返。
+        t = scratch(src, 31)
+        self.b.clear(t)
         for j in range(NBYTES):
             self.b.clear(db[j])
             self.b.ncopy(sb[j], db[j], t)
@@ -375,11 +393,9 @@ class Translator:
         补码大小关系与无符号大小关系一致。
         """
         if signed:
-            self._flip_bit(W[3], 7, S)
+            self.b.add(W[3], 128)
             v = (v ^ 0x80000000) & MASK32
         self._cmp_u_const(W, v, S)
-        if signed:
-            self._flip_bit(W[3], 7, S)
 
     def _cmp_u_const(self, W: list[int], v: int, S: list[int]) -> None:
         """w = (w < v) ? 1 : 0，无符号。
@@ -565,33 +581,45 @@ class Translator:
             for j in range(4):
                 self.b.clear(O[j])
             self._tick(kind)
-        elif op == "*":
-            # C = (C * O) mod 2^32；O 被清零
-            res = [S[32], S[33], S[34], S[35]]
-            rsv = [S[2], S[3], S[4], S[5]]          # 4 格副本
-            self.b.w_copy(rsv, O, S[0])
-            self.b.w_mul_var(W, rsv, res, GT + [S[44], S[45], S[46], S[47]])
-            self.b.w_copy(W, res, S[0])
-            for t in res:
-                self.b.clear(t)
-            for j in range(4):
-                self.b.clear(O[j])
-            self._tick("mul")
-        elif op in "st":
-            # C = (C < O) ? 1 : 0；O 被清零
-            self.b.w_lt_var(W, O, [S[T_OUT], S[28], S[29], S[31]], GT)
-            self.b.w_copy(W, [S[T_OUT], S[28], S[29], S[31]], S[0])
-            for j in range(4):
-                self.b.clear(O[j])
-            self._tick("cmp")
+        elif op in "*st":
+            self._mul_or_cmp(op, W, O, S)
+            for cell in O:
+                self.b.clear(cell)
+            self._tick("mul" if op == "*" else "cmp")
         else:
             raise LowerError(
                 f"第 {it.pos} 行：双操作数指令 {op}{it.tape+1} 尚未实现")
 
+    def _equal_const(self, tape: int, value: int) -> None:
+        word, flag = self.W(tape), self.S(tape)[0]
+        self.b.setv(flag, 1)
+        for i, byte in enumerate(word):
+            self.b.add(byte, -(value >> (8*i)))
+            self.b.loop(byte).clear(flag).clear(byte).endloop(byte)
+        self.b.move_val(flag, word[0])
+        self._tick('eq-imm')
+
     def run(self, src: str) -> str:
         prog = parse(src)
-        for it in prog:
-            self.translate_ins(it)
+        skip = False
+        for i, it in enumerate(prog):
+            if skip:
+                skip = False
+                continue
+            # (word XOR k) <u 1 is equality. Test bytes destructively since
+            # both instructions overwrite the original word with a boolean.
+            nxt = prog[i+1] if i+1 < len(prog) else None
+            if (it.op == 'X' and it.form == 'imm' and nxt is not None
+                    and nxt.tape == it.tape and nxt.op == 'L'
+                    and nxt.form == 'imm' and nxt.arg == 1):
+                self._equal_const(it.tape, it.arg)
+                self.n_ins += 2
+                skip = True
+            elif it.op == 'L' and it.form == 'imm' and it.arg == 1:
+                self._equal_const(it.tape, 0)
+                self.n_ins += 1
+            else:
+                self.translate_ins(it)
         if self._loop_depth != 0:
             raise LowerError("内部错误：循环深度不平衡")
         return self.b.code()

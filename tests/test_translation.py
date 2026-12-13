@@ -1,0 +1,78 @@
+"""Compare translated BF output and full 32-bit cells with the stage1 reference."""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'stage1'))
+
+from ref_s1 import run
+from s1_to_bf import bytes_of, translate
+
+
+class TranslationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build = ROOT / 'build'
+        build.mkdir(exist_ok=True)
+        temp = tempfile.TemporaryDirectory(dir=build, prefix='bfdiag')
+        cls.addClassCleanup(temp.cleanup)
+        cls.work = Path(temp.name)
+        cls.runner = cls.work / 'bf_run.exe'
+        subprocess.run(['gcc', '-std=c99', '-O2', ROOT / 'tools/bf_run.c',
+                        '-o', cls.runner], check=True)
+
+    def check_translation(self, source):
+        expected = run(source, limit=1000)
+        program = self.work / 'program.bf'
+        dump = self.work / 'tape.bin'
+        program.write_text(translate(source), encoding='ascii')
+        actual = subprocess.run([self.runner, '--quiet', '--dump-tape', dump,
+                                 '--max-steps', '1000000000', program],
+                                input=b'', stdout=subprocess.PIPE, check=True)
+        self.assertEqual(actual.stdout, expected.out, source)
+        data = dump.read_bytes()
+        for tape, cells in enumerate(expected.tapes):
+            for index, value in enumerate(cells[:4]):
+                start = bytes_of(index, tape)[0]
+                word = int.from_bytes(data[start:start + 4], 'little')
+                self.assertEqual(word, value, (source, tape, index))
+
+    def test_bitwise_preserves_source_and_third_byte(self):
+        for op in '&|^':
+            with self.subTest(op=op):
+                self.check_translation(
+                    f'>1 k1#0x12345678 <1 k1#0xabcdef12 {op}1@1 .1')
+
+    def test_multiply_and_compare(self):
+        for op in '*st':
+            for suffix in ('', '@2', '@1'):
+                with self.subTest(op=op, suffix=suffix):
+                    self.check_translation(
+                        f'>2 >2 k2#0x12345678 <2 k2#0x80000003 {op}2{suffix} .2')
+
+    def test_comparison_boolean_is_a_word(self):
+        self.check_translation('k3#1 J3#2 .3')
+        self.check_translation('k3#1 >3 k3#2 <3 t3 .3')
+        self.check_translation('k3#1 >3 k3#2 <3 t3@1 .3')
+        self.check_translation('k3#1 >3 k3#0xffffffff <3 s3@1 .3')
+
+    def test_equality_peephole(self):
+        for k in (0, 0x80402010, 0xffffffff):
+            for v in (k, k ^ 0x10000):
+                self.check_translation(f'k1#{v} X1#{k} L1#1 .1')
+        self.check_translation('k1#0 X1#7 L2#1 .1 .2')
+
+    def test_large_shift(self):
+        self.check_translation('k1#1 G1#32 k2#2 H2#33 k3#0x80000000 I3#32')
+
+    def test_mul_in_loop(self):
+        self.check_translation('k1#2 k2#3 >2 k2#7 <2 [1 *2@1 -1 ]1 .2')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

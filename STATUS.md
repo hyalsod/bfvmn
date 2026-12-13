@@ -6,7 +6,7 @@
 → 在 BF 解释器上正确执行。
 
 ```
-204 项测试全部通过（含 10 项端到端）
+217 项通过（启用 BFVMN_MD5_BF=1）
 rvasm 38/38（与真实工具链逐字节比对）
 ```
 
@@ -35,22 +35,19 @@ rvasm 38/38（与真实工具链逐字节比对）
 | stage0 = 标准 BF | ✅ | `tools/bf_run.c`（360 项检查，折叠等价性验证） |
 | stage1 = 三磁带 32 位 BF + **4×8bit 字节通道** | ✅ | `tools/bytebf.py`；`p/P` 语义在规范中 |
 | 中间 stage | ✅ | `stage3/rv32i_to_s1.py` |
-| 倒数第二层「接近完整 RV32I」 | ✅ | 除 load/store 外全部 RV32I + MUL |
+| 倒数第二层「接近完整 RV32I」 | ✅ | 含 load/store 和 MUL |
 | 前端 = 真 GCC (rv32i) | ✅ | riscv-none-elf-gcc 15.2.0 |
 | 每层可在下一层运行 | ✅ | 三份翻译器 + 差分测试 |
 | 性能作为一等约束 | ✅ | 见 §四（含一次自我推翻） |
 | 端到端 CLI 产出可运行 .bf | ✅ | `compiler.py`（`--run` 直接执行） |
 | 设计文档 + 可行性论证 | ✅ | DESIGN / REPRESENTATION / LOWERING / LIMITATIONS |
-| 测试套件 | ✅ | 204 项 |
+| 测试套件 | ✅ | 217 项 |
 
 ## 三、已知边界
 
-**load/store 未实现**（`lb/lh/lw/lbu/lhu/sb/sh/sw`）。
-根因：stage1 的静态布局要求磁头位置在编译期已知，而访存地址是运行时值。
-`stage2/SPEC.md` 已设计解决方案（`seekr`/`seekz` 游标），未实现。
+已验证数组加循环与栈帧的样例返回 30。MD5 程序在 RV32I、stage1 和 BF 上均通过空行、`abc`、UTF-8 和多块输入验证，运行方式见 [README](README.md)。
 
-**实际影响有限**：`gcc -O2` 对不含数组/取地址的程序只用寄存器，
-所以上表所有用例都能跑通。一旦需要访存，stage3 会**明确报错**，不静默生成错码。
+RAM 共 256 字节，栈向下可用 192 字节。动态地址逐槽比较，程序应保证对齐和范围正确。示例输入以 CR、LF、NUL 或 EOF 结束，精简 `printf` 支持 `%s`、`%c`、`%%`。
 
 M 扩展的 `div/divu/rem/remu/mulh*` 未实现（`mul` 已实现）。
 
@@ -92,7 +89,8 @@ M 扩展的 `div/divu/rem/remu/mulh*` 未实现（`mul` 已实现）。
 
 ```powershell
 gcc -std=c99 -O2 -o build\bf_run.exe tools\bf_run.c
-python tests\run_all.py                          # 204 项
+$env:BFVMN_MD5_BF = '1'
+python tests\run_all.py                          # 217 项
 python tools\test_rvasm.py                       # 38 项
 python compiler.py demo.c -o build\x.bf --entry main_ --run
 ```

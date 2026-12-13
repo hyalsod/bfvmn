@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -41,6 +42,17 @@ def main() -> int:
             if r.returncode != 0:
                 failed.append(c.name)
             continue
+        unittest_count = re.search(r"^Ran (\d+) tests? in ", out, re.M)
+        if unittest_count:
+            def count(key):
+                match = re.search(rf"{key}=(\d+)", out)
+                return int(match[1]) if match else 0
+            skipped = count('skipped')
+            nf = count('failures') + count('errors')
+            passed = max(0, int(unittest_count[1]) - skipped - nf)
+            total_ok += passed
+            total_fail += nf
+            print(f"  {passed} passed, {nf} failed, {skipped} skipped")
         for line in out.splitlines():
             if "passed" in line and "failed" in line:
                 print("  " + line.strip())
@@ -53,7 +65,7 @@ def main() -> int:
                     pass
         if r.returncode != 0:
             failed.append(c.name)
-            tail = [ln for ln in out.splitlines() if "FAIL" in ln][:6]
+            tail = out.splitlines()[-20:]
             for ln in tail:
                 print("  " + ln.strip())
 
