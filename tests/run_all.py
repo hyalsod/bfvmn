@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""tests/run_all.py —— 一键跑全部测试。
+
+用法：
+    python tests/run_all.py
+
+会依次运行 tests/ 下所有 case 文件，并汇总结果。任何一项失败则退出码非 0。
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def main() -> int:
+    cases = sorted(HERE.glob("test_*.py"))
+    if not cases:
+        print("未找到测试文件")
+        return 1
+    print(f"发现 {len(cases)} 个测试文件\n" + "=" * 62)
+    total_ok = total_fail = 0
+    failed: list[str] = []
+
+    for c in cases:
+        print(f"\n### {c.name}")
+        r = subprocess.run([sys.executable, str(c)], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
+        out = (r.stdout or "") + (r.stderr or "")
+        # test_e2e.py 用 [PASS]/[FAIL] 格式，单独统计
+        if "PASS]" in out:
+            np = out.count("[PASS]")
+            nf = out.count("[FAIL]")
+            total_ok += np
+            total_fail += nf
+            print(f"  {np} passed, {nf} failed (端到端)")
+            if r.returncode != 0:
+                failed.append(c.name)
+            continue
+        for line in out.splitlines():
+            if "passed" in line and "failed" in line:
+                print("  " + line.strip())
+                try:
+                    a = line.split("passed")[0].strip().split()[-1]
+                    b = line.split("failed")[0].split(",")[-1].strip()
+                    total_ok += int(a)
+                    total_fail += int(b)
+                except (ValueError, IndexError):
+                    pass
+        if r.returncode != 0:
+            failed.append(c.name)
+            tail = [ln for ln in out.splitlines() if "FAIL" in ln][:6]
+            for ln in tail:
+                print("  " + ln.strip())
+
+    print("\n" + "=" * 62)
+    print(f"总计: {total_ok} 项通过, {total_fail} 项失败")
+    if failed:
+        print(f"失败的测试文件: {', '.join(failed)}")
+        return 1
+    print("全部通过  =>  PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
