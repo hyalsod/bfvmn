@@ -6,7 +6,7 @@
 C 源码 → 真实 GCC → RV32I → stage1 → 标准 Brainfuck → 在 BF 解释器上正确执行。
 
 ```
-tests/run_all.py       216 项通过（+1 项 MD5-BF 需 BFVMN_MD5_BF=1）
+tests/run_all.py       224 项通过（+1 项 MD5-BF 需 BFVMN_MD5_BF=1）
 compiler.py            端到端 CLI，产出可运行 .bf
 ```
 
@@ -47,7 +47,7 @@ compiler.py            端到端 CLI，产出可运行 .bf
 | 性能作为一等约束 | ✅ | 见 `FINDINGS.md` |
 | 端到端 CLI 产出可运行 .bf | ✅ | `compiler.py`（`--run` 直接执行） |
 | 设计文档 + 可行性论证 | ✅ | DESIGN / REPRESENTATION / LOWERING / LIMITATIONS |
-| 测试套件 | ✅ | 216 项 |
+| 测试套件 | ✅ | 224 项 |
 
 ## 三、已知边界
 
@@ -84,7 +84,7 @@ stage1 polyfill 亦未实现 `g/h/i/n`、`d/e`、`M/D/E`、`p/P`（均显式报�
 # 1) 构建 BF 解释器（只需一次）
 gcc -std=c99 -O3 -o build\bf_run.exe stage0\bf_run.c
 
-# 2) 全量测试（216 项，含 rvasm 38 项）
+# 2) 全量测试（224 项，含 rvasm 38 项）
 python tests\run_all.py
 
 # 3) 端到端跑真实程序

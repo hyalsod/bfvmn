@@ -14,6 +14,7 @@ BF-it/
 
 # 生成的中间文件
 *.bf
+*.bfc
 *.bin
 *.tape
 *.sym.json

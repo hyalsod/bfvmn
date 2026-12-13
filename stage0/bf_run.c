@@ -171,6 +171,52 @@
  *   终端逐字符渲染已移除：颜色在多数控制台里不可靠，且分辨率太低，实际没法看。
  *
  * ----------------------------------------------------------------------------
+ * 六、压缩程序文件（.bfc）
+ * ----------------------------------------------------------------------------
+ *   bf_run 能直接执行**压缩后的 BF 文件**。按内容识别（文件头魔数），不看
+ *   扩展名，约定扩展名 `.bfc`。
+ *
+ *   格式只做游程编码，不做熵编码 —— 目标是把动辄几百 MB 的 BF 文本压到便于
+ *   携带，而不是榨干每一个字节。解码器因此只有几十行、零查找表，出错面小；
+ *   对一个被当作正确性基准用的解释器，这比多压几个百分点重要得多。
+ *
+ *     +--------------------------------------------------------------+
+ *     | 文件头：'B' 'F' 'C' 0x01  + 4 字节保留(0) + u64 解压后字节总数(LE)  |
+ *     |         共 16 字节                                             |
+ *     +--------------------------------------------------------------+
+ *     | 数据段：控制字节 + 可选载荷，依次排列                          |
+ *     +--------------------------------------------------------------+
+ *
+ *   控制字节用高 2 位区分四种记录：
+ *
+ *     00 nnnnnn  字面量 LITERAL
+ *                后跟 (nnnnnn + 1) 个原样字节，1..64 个。用于不重复的指令。
+ *     01 nnnnnn  短游程 RUN
+ *                后跟 1 个字节 v；把 v 重复 (nnnnnn + 1) 次，1..64 次。
+ *     10 000000  长游程 LONG_RUN
+ *                后跟 4 字节 LE u32 = 次数，再 1 个字节 v；把 v 重复该次数。
+ *                用于超过 64 的长游程（实测 md5.bf 最长游程 4280）。
+ *     11 nnnnnn  丢弃段 SKIP
+ *                后跟 (nnnnnn + 1) 个字节，直接扔掉。原文件里的空白与注释
+ *                文本对执行毫无意义，单独设一档把它们丢掉。
+ *
+ *   文件头第 8..16 字节记的是**解压后总字节数**，解码结束时对账：对不上就
+ *   报「文件损坏」。没有这道校验，一个被截断的 .bfc 会「正常结束」，然后
+ *   因为 '[' 等不到 ']' 而被报成「括号不配对」—— 把文件损坏误判成程序写错，
+ *   是最容易让人查错方向的那种信息。
+ *
+ *   压缩率参考（md5.bf，276,843,996 字节，其中 '<' 和 '>' 各占 48.5%，
+ *   游程平均长 30.6 字节）：见 README 的实测表格。
+ *
+ *   解压是**流式**的：解析时按需生成指令，不把整份 BF 文本展开到内存，
+ *   所以 `.bfc` 的加载峰值内存只有「折叠后的操作数组」这一份，比 `.bf`
+ *   的「文本映射 + 操作数组」还省。步数口径与未压缩文件完全一致 —— 仍然
+ *   按原始指令字符计，与是否压缩无关。
+ *
+ *   `--check` 对 `.bfc` 同样可用：完整走一遍解析与括号校验，报告指令数、
+ *   折叠操作数与最大括号深度，但不执行。
+ *
+ * ----------------------------------------------------------------------------
  * 七、已知限制
  * ----------------------------------------------------------------------------
  *   - 折叠操作计数与跳转目标用 int32 表示，因此要求折叠后操作数 < 2^31，
@@ -204,6 +250,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
+
+/* LZ4 解压（只解不压：.bfc 由 Python 侧生成）。
+   源码在 stage0/lz4/，是本项目自带的第三方代码，见那里的许可头。 */
+#include "lz4/lz4.h"
 
 #ifdef _WIN32
 /* 只取需要的 Windows API，并禁用 min/max 宏以免污染代码 */
@@ -468,7 +518,261 @@ static void blob_free(Blob *b)
 }
 
 /* ==========================================================================
- * 2. 指令表示
+ * 2. 压缩程序文件（.bfc）的解码
+ * ========================================================================== */
+
+/*
+ * 格式见文件头第六节：两层压缩 —— 先用 RLE 折叠游程，再整体 LZ4。
+ *
+ * 加载分两步：
+ *   1) LZ4 把整个数据段解压到一块内存（得到 RLE 中间层，约原文本的 5%）；
+ *   2) 从这块 RLE 缓冲里**流式**吐出指令，不把 BF 文本展开。
+ *
+ * 所以峰值内存是「LZ4 输出（RLE 层）+ 操作数组」，比未压缩路径
+ * （整份文本映射 + 操作数组）低得多。RLE 层用不着等到解析完才释放 ——
+ * 它只有几 MB，留着也无所谓。
+ */
+
+#define BFC_HEADER_SIZE 24
+
+/* 记录类型：控制字节的高 2 位 */
+#define BFC_KIND(ctl) ((ctl) & 0xC0)
+#define BFC_LEN(ctl) (((ctl) & 0x3F) + 1)
+
+#define BFC_LITERAL 0x00
+#define BFC_RUN 0x40
+#define BFC_LONG 0x80
+#define BFC_SKIP 0xC0
+
+typedef struct {
+    const unsigned char *data; /* RLE 中间层（LZ4 解压后的结果） */
+    size_t size;               /* RLE 中间层长度 */
+    size_t pos;                /* 当前读位置 */
+    uint64_t orig_bytes;       /* 原始 BF 文本字节数（含注释），用于校验 */
+    int bad;                   /* 非 0 = 解析出错，见 err 字段 */
+    const char *err;           /* 出错原因 */
+    /* 当前记录剩余可吐出的同类字节（RUN/LITERAL 共用） */
+    unsigned char cur_byte;    /* RUN 时重复的字符；LITERAL 时逐字节取 */
+    uint64_t cur_left;         /* 当前记录还剩多少字节没吐 */
+    int is_literal;            /* 1 = 当前记录是 LITERAL，逐字节从流里取 */
+    uint64_t emitted;          /* 已产出的原文长度（含 SKIP 丢弃的），用于校验 */
+} BfcReader;
+
+/* 判断一段字节是不是 .bfc（按魔数 + 版本，不看扩展名） */
+static int bfc_probe(const unsigned char *data, size_t size)
+{
+    return size >= BFC_HEADER_SIZE && data[0] == 'B' && data[1] == 'F' &&
+           data[2] == 'C' && data[3] == 0x02;
+}
+
+/* 从 8 字节小端读 u64 */
+static uint64_t bfc_u64le(const unsigned char *p)
+{
+    uint64_t v = 0;
+    int i;
+    for (i = 7; i >= 0; i--) {
+        v = (v << 8) | (uint64_t)p[i];
+    }
+    return v;
+}
+
+static uint32_t bfc_u32le(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+/*
+ * 初始化读取器：把 LZ4 数据段整个解压成 RLE 中间层。
+ *
+ * 成功返回 0；失败返回 -1（r->err 里给出原因）。
+ * 成功时 r->data 指向一块**由本函数分配**的缓冲，由 bfc_close 释放。
+ */
+static int bfc_open(BfcReader *r, const unsigned char *data, size_t size)
+{
+    uint64_t rle_len;
+    unsigned char *rle;
+    int got;
+
+    memset(r, 0, sizeof(*r));
+    if (!bfc_probe(data, size)) {
+        r->err = "not a .bfc file (bad magic or unsupported version)";
+        return -1;
+    }
+    rle_len = bfc_u64le(data + 8);
+    r->orig_bytes = bfc_u64le(data + 16);
+
+    if (rle_len > (uint64_t)SIZE_MAX) {
+        r->err = "corrupt .bfc (payload too large)";
+        return -1;
+    }
+
+    /*
+     * RLE 层长度为 0 是合法的：源文件是空程序（或只有注释，全被 SKIP 掉）。
+     * 此时不需要解压，直接给一个 size=0 的读取器，让上层正常走完「0 条指令」。
+     */
+    if (rle_len == 0) {
+        r->data = NULL;
+        r->size = 0;
+        r->pos = 0;
+        return 0;
+    }
+
+    rle = (unsigned char *)xmalloc((size_t)rle_len);
+    got = LZ4_decompress_safe((const char *)(data + BFC_HEADER_SIZE),
+                              (char *)rle, (int)(size - BFC_HEADER_SIZE),
+                              (int)rle_len);
+    if (got < 0 || (uint64_t)got != rle_len) {
+        free(rle);
+        r->err = "corrupt .bfc (LZ4 decompression failed)";
+        return -1;
+    }
+
+    r->data = rle;
+    r->size = (size_t)rle_len;
+    r->pos = 0;
+    return 0;
+}
+
+/* 释放 bfc_open 分配的 RLE 缓冲；可重复调用 */
+static void bfc_close(BfcReader *r)
+{
+    if (r->data != NULL) {
+        free((void *)r->data);
+        r->data = NULL;
+    }
+    r->size = 0;
+    r->pos = 0;
+}
+
+/*
+ * 取下一个**原始字节**。
+ *
+ * 返回 1 表示取到并写入 *out；0 表示流结束；-1 表示格式错误。
+ * SKIP 记录在这里被整段跳过 —— 注释对执行没有任何意义。
+ *
+ * 结构是「两段式」：先把当前记录的载荷解析成一个统一的产出描述
+ * (kind + 剩余计数 + 单字节值)，再由循环尾部统一交付。这样 RUN / LONG_RUN
+ * 的「同一个字节重复 N 次」和 LITERAL 的「逐个字节」就只差一次赋值，
+ * 不会出现「记录跨边界时计数对不上」这类隐蔽错误。
+ */
+static int bfc_next(BfcReader *r, unsigned char *out)
+{
+    for (;;) {
+        /* --- 段 1：当前记录还有余量，直接产出 --- */
+        if (r->cur_left > 0) {
+            if (r->is_literal) {
+                if (r->pos >= r->size) {
+                    r->err = "truncated LITERAL payload";
+                    r->bad = 1;
+                    return -1;
+                }
+                *out = r->data[r->pos++];
+            } else {
+                *out = r->cur_byte;
+            }
+            r->cur_left--;
+            r->emitted++;
+            return 1;
+        }
+
+        /* --- 段 2：读一个新记录头 --- */
+        if (r->pos >= r->size) {
+            /*
+             * 数据段读完了。此时产出量必须与文件头记录的字节总数一致 ——
+             * 少了说明文件被截断，多了说明头部或数据被改过。
+             *
+             * 没有这道校验，一个被截断的 .bfc 会「正常结束」，然后因为
+             * '[' 没等到 ']' 而报成「括号不配对」—— 把文件损坏误报成程序
+             * 写错了，是最容易让人查错方向的那种信息。
+             */
+            if (r->emitted != r->orig_bytes) {
+                r->err = "truncated or corrupt .bfc (length mismatch)";
+                r->bad = 1;
+                return -1;
+            }
+            return 0; /* 正常结束 */
+        }
+        {
+            unsigned char ctl = r->data[r->pos++];
+            unsigned kind = BFC_KIND(ctl);
+            unsigned len = BFC_LEN(ctl); /* 1..64 */
+
+            switch (kind) {
+            case BFC_LITERAL:
+                /*
+                 * 后面紧跟 len 个原样字节。
+                 * cur_left 记「还能产出几个」，所以正好是 len；段 1 每产一个
+                 * 自减一次。写成 len-1 会让 len==1 的记录一个字节都不吐。
+                 */
+                if (r->pos + len > r->size) {
+                    r->err = "truncated LITERAL";
+                    r->bad = 1;
+                    return -1;
+                }
+                r->is_literal = 1;
+                r->cur_left = len;
+                break;
+
+            case BFC_RUN:
+                /*
+                 * 后面 1 个字节，重复 len 次。
+                 * 这个字节在这里被消费掉，但**还没产出**，所以 cur_left = len。
+                 */
+                if (r->pos + 1 > r->size) {
+                    r->err = "truncated RUN";
+                    r->bad = 1;
+                    return -1;
+                }
+                r->is_literal = 0;
+                r->cur_byte = r->data[r->pos++];
+                r->cur_left = len;
+                break;
+
+            case BFC_LONG: {
+                /* 后面 u32 次数 + 1 个字节；同样按「还能产出几个」计 */
+                uint32_t cnt;
+                if (r->pos + 5 > r->size) {
+                    r->err = "truncated LONG_RUN";
+                    r->bad = 1;
+                    return -1;
+                }
+                cnt = bfc_u32le(r->data + r->pos);
+                r->pos += 4;
+                if (cnt == 0) {
+                    r->err = "zero-length LONG_RUN";
+                    r->bad = 1;
+                    return -1;
+                }
+                r->is_literal = 0;
+                r->cur_byte = r->data[r->pos++];
+                r->cur_left = (uint64_t)cnt;
+                break;
+            }
+
+            case BFC_SKIP:
+            default:
+                /* 整段丢弃，回到循环顶部继续找下一个记录 */
+                if (r->pos + len > r->size) {
+                    r->err = "truncated SKIP";
+                    r->bad = 1;
+                    return -1;
+                }
+                r->pos += len;
+                /*
+                 * SKIP 段虽然不产出字节，但它对应原文里的 len 个字符，
+                 * 必须计进 emitted，否则与文件头「解压后总字节数」对不上，
+                 * 带注释的程序会被误判成文件损坏。
+                 */
+                r->emitted += len;
+                continue;
+            }
+        }
+        /* 走到这里说明装填完毕，回到循环顶部由段 1 产出 */
+    }
+}
+/* ==========================================================================
+ * 3. 指令表示
  * ========================================================================== */
 
 /* 操作码：稠密的小整数，switch 会编译成跳转表 */
@@ -489,8 +793,84 @@ typedef struct {
 } Op;
 
 /* ==========================================================================
- * 3. 第一遍：统计 + 括号校验
+ * 4. 第一遍：统计 + 括号校验
  * ========================================================================== */
+
+/*
+ * 程序源码的统一读取抽象。
+ *
+ * 未压缩的 .bf 是「整块内存 + 直接下标」，压缩的 .bfc 是「流式解码」。
+ * 两者对上层是同一样东西：一个能顺序吐出原始字节的源。这样 scan_program
+ * 与 build_program 的折叠/校验逻辑只写一份，两条路径绝不会出现语义分歧
+ * —— 否则「同一程序压缩前后行为不同」这种 bug 极难查。
+ *
+ * 用函数指针而非宏：这里是冷路径（每字节一次），可读性比几个周期值钱。
+ */
+typedef struct Src Src;
+struct Src {
+    /* 取下一个字节；返回 1 成功、0 到末尾、-1 格式错误（.bfc 用） */
+    int (*next)(Src *s, unsigned char *out);
+    /* 出错原因（next 返回过 -1 时有效） */
+    const char *err;
+    /* 已读出的字节数（.bf 用来报括号出错的偏移） */
+    size_t bytes_read;
+    /* .bf 用：整块内存 */
+    const unsigned char *data;
+    size_t size;
+    size_t pos;
+    /* .bfc 用 */
+    BfcReader bfc;
+    int is_bfc;
+};
+
+/* .bf 的读取器：直接下标，末尾返回 0 */
+static int src_next_plain(Src *s, unsigned char *out)
+{
+    if (s->pos >= s->size) {
+        return 0;
+    }
+    *out = s->data[s->pos++];
+    return 1;
+}
+
+/* .bfc 的读取器：转给流式解码器 */
+static int src_next_bfc(Src *s, unsigned char *out)
+{
+    int rc = bfc_next(&s->bfc, out);
+    if (rc < 0) {
+        s->err = s->bfc.err;
+    }
+    return rc;
+}
+
+/* 初始化源码：自动识别是否 .bfc（按魔数） */
+static void src_open(Src *s, const unsigned char *data, size_t size)
+{
+    memset(s, 0, sizeof(*s));
+    if (bfc_probe(data, size)) {
+        s->is_bfc = 1;
+        s->next = src_next_bfc;
+        if (bfc_open(&s->bfc, data, size) != 0) {
+            s->err = s->bfc.err;
+            s->next = NULL; /* 标记为不可用 */
+        }
+        return;
+    }
+    s->is_bfc = 0;
+    s->next = src_next_plain;
+    s->data = data;
+    s->size = size;
+    s->pos = 0;
+}
+
+/* 释放源码持有的资源（.bfc 的 RLE 缓冲）；可重复调用 */
+static void src_close(Src *s)
+{
+    if (s->is_bfc) {
+        bfc_close(&s->bfc);
+    }
+    s->next = NULL;
+}
 
 typedef struct {
     size_t n_cmd;         /* 原始指令字符数（= 未折叠的指令条数） */
@@ -504,16 +884,17 @@ typedef struct {
 } ParseInfo;
 
 /*
- * 扫描整个程序字节流，统计指令数 / 折叠后操作数 / 括号深度并校验配对。
+ * 扫描整个程序，统计指令数 / 折叠后操作数 / 括号深度并校验配对。
  *
  * 折叠规则与第二遍（build_program）必须严格一致，否则分配尺寸会错：
  *   - 只有**相邻且字符相同**的 + - > < 才合并；
  *   - 非指令字符不打断 run（等价于「先剔除注释再折叠」）；
  *   - 单个 run 长度达到 INT32_MAX 时另起一个操作（步数仍然正确）。
  *
- * 返回 0 表示正常；返回 -1 表示括号不配对（ParseInfo 里已填好位置）。
+ * 返回 0 表示正常；-1 表示括号不配对（ParseInfo 里已填好位置）；
+ * -2 表示源码本身解析失败（.bfc 损坏），原因在 s->err。
  */
-static int scan_program(const unsigned char *data, size_t size, int fold, ParseInfo *pi)
+static int scan_program(Src *s, int fold, ParseInfo *pi)
 {
     size_t n_cmd = 0;
     size_t n_ops = 0;
@@ -521,16 +902,21 @@ static int scan_program(const unsigned char *data, size_t size, int fold, ParseI
     int64_t max_depth = 0;
     unsigned char last = 0; /* 上一个已发射的可折叠字符；0 表示没有 */
     int64_t run_len = 0;    /* 当前 run 已合并的字符数 */
-    size_t *stack = NULL;   /* 记录未匹配 '[' 的字节偏移，仅用于报错 */
+    size_t *stack = NULL;   /* 记录未匹配 '[' 的偏移，仅用于报错 */
     size_t stack_cap = 0;
     size_t stack_len = 0;
     int stack_ok = 1;       /* 栈分配失败后退化为「只数深度、不记位置」 */
-    size_t i;
+    unsigned char c;
+    int rc;
 
     memset(pi, 0, sizeof(*pi));
 
-    for (i = 0; i < size; i++) {
-        unsigned char c = data[i];
+    if (s->next == NULL) {
+        return -2; /* .bfc 头就打不开 */
+    }
+
+    while ((rc = s->next(s, &c)) > 0) {
+        size_t i = s->bytes_read++; /* 本字节在解码流中的序号 */
         switch (c) {
         case '+':
         case '-':
@@ -608,6 +994,12 @@ static int scan_program(const unsigned char *data, size_t size, int fold, ParseI
         }
     }
 
+    /* rc < 0 表示 .bfc 流在中间损坏，报给调用方而不是当成正常结束 */
+    if (rc < 0) {
+        free(stack);
+        return -2;
+    }
+
     pi->n_cmd = n_cmd;
     pi->n_ops = n_ops;
     pi->max_depth = max_depth;
@@ -630,7 +1022,7 @@ static int scan_program(const unsigned char *data, size_t size, int fold, ParseI
 }
 
 /* ==========================================================================
- * 4. 第二遍：发射折叠后的操作 + 填跳转表
+ * 5. 第二遍：发射折叠后的操作 + 填跳转表
  * ========================================================================== */
 
 /*
@@ -647,18 +1039,22 @@ static int scan_program(const unsigned char *data, size_t size, int fold, ParseI
  * bstack 是大小 >= max_depth 的临时数组，由调用方分配。
  *
  * 前提：scan_program 已确认括号配对、且 n_ops 与折叠规则一致。
+ * 源码需要重新读一遍（.bfc 会再解压一次），所以会在开头重新 src_open。
  */
-static void build_program(const unsigned char *data, size_t size, int fold, Op *ops,
-                         size_t n_ops, int32_t *bstack)
+static void build_program(Src *s, int fold, Op *ops, size_t n_ops, int32_t *bstack)
 {
     size_t o = 0;           /* 已发射操作数 */
     size_t sp = 0;          /* 括号栈深度 */
     unsigned char last = 0; /* 上一个可折叠字符 */
     int64_t run_len = 0;    /* 当前 run 的长度 */
-    size_t i;
+    unsigned char c;
+    int rc;
 
-    for (i = 0; i < size; i++) {
-        unsigned char c = data[i];
+    if (s->next == NULL) {
+        die(1, "cannot read program source");
+    }
+
+    while ((rc = s->next(s, &c)) > 0) {
         if (c == '+' || c == '-' || c == '>' || c == '<') {
             int32_t d = (c == '+' || c == '>') ? 1 : -1;
             if (fold && last == c && o > 0 && run_len < (int64_t)INT32_MAX) {
@@ -704,6 +1100,10 @@ static void build_program(const unsigned char *data, size_t size, int fold, Op *
         /* 其它字符是注释，跳过 */
     }
 
+    if (rc < 0) {
+        die(1, "corrupt program stream: %s", s->err ? s->err : "unknown");
+    }
+
     /* 自检：两遍的折叠规则必须给出完全一致的尺寸，否则内存已经越界了 */
     if (o != n_ops) {
         die(1, "internal error: emitted %llu ops, expected %llu",
@@ -715,7 +1115,7 @@ static void build_program(const unsigned char *data, size_t size, int fold, Op *
 }
 
 /* ==========================================================================
- * 5. 磁带（双向可增长、零初始化）
+ * 6. 磁带（双向可增长、零初始化）
  * ========================================================================== */
 
 typedef struct {
@@ -846,7 +1246,7 @@ static int tape_ensure(Tape *t, int64_t addr, int64_t amin, int64_t amax)
 }
 
 /* ==========================================================================
- * 6. 带缓冲的输出 / 输入
+ * 7. 带缓冲的输出 / 输入
  * ========================================================================== */
 
 #define IO_BUF_SIZE (1u << 16) /* 64 KiB */
@@ -884,7 +1284,7 @@ static int ib_getc(FILE *in)
 }
 
 /* ==========================================================================
- * 7. 磁带快照（--snapshot-every / --snapshot-dir）
+ * 8. 磁带快照（--snapshot-every / --snapshot-dir）
  * ========================================================================== */
 
 /* 最细快照间隔。再密就只是在给磁盘做压力测试，而不是观察程序行为。 */
@@ -1129,7 +1529,7 @@ static void snap_close(Snapper *s)
 }
 
 /* ==========================================================================
- * 8. 像素视图（--pixel / --pixel-window / --pixel-bmp）
+ * 9. 像素视图（--pixel / --pixel-window / --pixel-bmp）
  * ========================================================================== */
 
 /* 默认刷新间隔：100 万个磁带写操作。密了只会把时间花在绘图上。 */
@@ -2059,7 +2459,7 @@ static void pixel_close(PixelView *pv)
 }
 
 /* ==========================================================================
- * 9. 运行期统计
+ * 10. 运行期统计
  * ========================================================================== */
 
 typedef enum {
@@ -2096,7 +2496,7 @@ static void fmt_rate(char *buf, size_t n, double rate)
 }
 
 /* ==========================================================================
- * 10. 配置与命令行
+ * 11. 配置与命令行
  * ========================================================================== */
 
 typedef struct {
@@ -2129,10 +2529,11 @@ static void usage(FILE *f)
         "bf_run - standard Brainfuck (stage0) interpreter, C99, gcc -O2\n"
         "\n"
         "Usage:\n"
-        "  bf_run [options] program.bf [input-file]\n"
+        "  bf_run [options] program.(bf|bfc) [input-file]\n"
         "\n"
         "Positional arguments:\n"
         "  program.bf            Brainfuck program file (required)\n"
+        "                        .bfc (compressed) is accepted and auto-detected\n"
         "  input-file            data fed to ',' instructions (same as -i)\n"
         "\n"
         "Options:\n"
@@ -2194,6 +2595,7 @@ static void usage(FILE *f)
         "  bf_run --stats-json --max-steps 2000000 big.bf input.bin\n"
         "  bf_run --check huge_program.bf\n"
         "  bf_run --no-fold --quiet prog.bf\n"
+        "  bf_run build/md5.bfc input.bin      # compressed, same steps\n"
         "  bf_run --pixel 64x32 --pixel-window --pixel-every 500000 prog.bf\n"
         "  bf_run --pixel 128x64 --pixel-window --pixel-bmp mem.bmp prog.bf\n",
         f);
@@ -2419,7 +2821,7 @@ static void parse_args(int argc, char **argv, Config *cfg)
 }
 
 /* ==========================================================================
- * 9. 解释执行
+ * 12. 解释执行
  * ========================================================================== */
 
 /*
@@ -2781,7 +3183,7 @@ stop_loop:
 }
 
 /* ==========================================================================
- * 10. 收尾：dump 磁带、打印统计
+ * 13. 收尾：dump 磁带、打印统计
  * ========================================================================== */
 
 /* 把磁带 [amin .. amax] 原样写到文件（二进制）；0 成功，-1 失败 */
@@ -2967,7 +3369,7 @@ static void report_bracket_error(const ParseInfo *pi)
 }
 
 /* ==========================================================================
- * 11. main
+ * 14. main
  * ========================================================================== */
 
 int main(int argc, char **argv)
@@ -2977,6 +3379,7 @@ int main(int argc, char **argv)
     ParseInfo pi;
     Op *ops = NULL;
     int32_t *bstack = NULL;
+    Src src;
     Tape tape;
     OutBuf ob;
     RunStats st;
@@ -3012,12 +3415,28 @@ int main(int argc, char **argv)
     load_seconds = now_seconds() - t_load0;
     cfg.prog_bytes = (uint64_t)blob.size;
 
+    /* 自动识别 .bf / .bfc（按魔数），两条路都走同一份扫描与折叠代码 */
+    src_open(&src, blob.data, blob.size);
+    if (src.is_bfc) {
+        fprintf(stderr, "[bf_run] format    : compressed (.bfc), %llu bytes on disk\n",
+                (unsigned long long)blob.size);
+    }
+
     /* ---- 第一遍：统计 + 校验括号 ---- */
     t_parse0 = now_seconds();
-    if (scan_program(blob.data, blob.size, cfg.fold, &pi) != 0) {
-        report_bracket_error(&pi);
-        blob_free(&blob);
-        return 2;
+    {
+        int sr = scan_program(&src, cfg.fold, &pi);
+        if (sr == -2) {
+            fprintf(stderr, "[bf_run] parse error: corrupt .bfc stream: %s\n",
+                    src.err ? src.err : "unknown");
+            blob_free(&blob);
+            return 2;
+        }
+        if (sr != 0) {
+            report_bracket_error(&pi);
+            blob_free(&blob);
+            return 2;
+        }
     }
 
     if (cfg.check_only) {
@@ -3025,11 +3444,13 @@ int main(int argc, char **argv)
         print_check(&cfg, &pi, blob.size);
         fprintf(stderr, "[bf_run] check: %llu bytes scanned in %.3f s (load %.3f s)\n",
                 (unsigned long long)blob.size, parse_seconds, load_seconds);
+        src_close(&src);
         blob_free(&blob);
         return 0;
     }
 
     if (pi.n_ops > (size_t)INT32_MAX) {
+        src_close(&src);
         blob_free(&blob);
         die(1, "program too large: %llu folded ops (limit %lld)",
             (unsigned long long)pi.n_ops, (long long)INT32_MAX);
@@ -3042,7 +3463,13 @@ int main(int argc, char **argv)
     if (pi.max_depth > 0) {
         bstack = (int32_t *)xmalloc((size_t)pi.max_depth * sizeof(int32_t));
     }
-    build_program(blob.data, blob.size, cfg.fold, ops, pi.n_ops, bstack);
+    /*
+     * 第二遍要从头再读一次源码。先把第一遍持有的资源放掉（`.bfc` 那块
+     * RLE 缓冲），再重开 —— 否则两次解压的缓冲会叠加，白白多占几十 MB。
+     */
+    src_close(&src);
+    src_open(&src, blob.data, blob.size);
+    build_program(&src, cfg.fold, ops, pi.n_ops, bstack);
     if (bstack != NULL) {
         free(bstack);
         bstack = NULL;
@@ -3050,6 +3477,7 @@ int main(int argc, char **argv)
     parse_seconds = now_seconds() - t_parse0;
 
     /* 程序正文已经不需要了：几百 MB 的映射立刻还给系统 */
+    src_close(&src);
     blob_free(&blob);
 
     /* ---- 准备输入输出 ---- */

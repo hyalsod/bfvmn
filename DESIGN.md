@@ -122,5 +122,5 @@ stage2/rv32i_to_s1.py        RV32I → stage1 编译器
 stage2/rv32i_sim.py          RV32I 参考模拟器
 stage2/README_rvasm.md       汇编器完整手册
 compiler.py                  端到端 CLI：C → BF
-tests/                       测试套件（216 项）
+tests/                       测试套件（224 项）
 ```

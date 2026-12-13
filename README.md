@@ -31,7 +31,8 @@ demo.c                       示例：循环 + 函数调用 + printf
 examples/                    md5.c（真实程序）、vm_stdio.h（精简 I/O）
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
-  bf_run.c                   解释器：折叠优化、步数统计、磁带转储
+  bf_run.c                   解释器：折叠优化、步数统计、磁带转储、快照、像素视图
+  bfc.py                     .bfc 压缩格式的编码器（解码器在 bf_run.c 里）
 
 stage1/                      三磁带 32 位 BF + 字级运算
   SPEC.md                    语言规范（权威）
@@ -48,7 +49,7 @@ stage2/                      RV32I（倒数第二层）
   rv32i_sim.py               RV32I 参考模拟器（对拍基准）
   README_rvasm.md            汇编器完整手册
 
-tests/                       测试套件（216 项）
+tests/                       测试套件（224 项）
 ```
 
 ## 实测结果
@@ -79,8 +80,11 @@ xPack 15.2.0，也可从 PATH 找到 `riscv-none-elf-gcc` 或 `riscv64-unknown-e
 # 编译并直接运行
 python compiler.py demo.c --entry main_ --run
 
-# 只生成 .bf
-python compiler.py examples/md5.c -o build/md5.bf
+# 生成压缩产物（默认行为，体积小几百倍）
+python compiler.py examples/md5.c -o build/md5.bfc
+
+# 需要未压缩的 .bf 时才显式要求
+python compiler.py examples/md5.c -o build/md5.bf --no-compress
 
 # 管道输入
 'abc' | python compiler.py examples/md5.c --run
@@ -92,17 +96,52 @@ python compiler.py examples/md5.c -o build/md5.bf
 
 ### 解释器
 
-`--run` 会在 `build/bf_run.exe` 缺失或早于 `stage0/bf_run.c` 时自动构建。
-也可手动构建后复用同一个 BF：
+`--run` 会在 `build/bf_run.exe` 缺失或比源文件旧时自动构建。也可手动构建后
+复用同一个 BF（bf_run 依赖 `stage0/lz4/`，用统一的构建脚本即可）：
 
 ```powershell
-gcc -std=c99 -O3 -o build/bf_run.exe stage0/bf_run.c
-python compiler.py examples/md5.c -o build/md5.bf
-'abc' | .\build\bf_run.exe --quiet build/md5.bf
+python stage0/build.py                             # -> build/bf_run.exe
+python compiler.py examples/md5.c -o build/md5.bfc
+'abc' | .\build\bf_run.exe --quiet build/md5.bfc
 ```
 
 `bf_run` 把相邻的 `+ - > <` 折叠成计数操作以提速，但步数计数始终按原始字符数
 统计，因此 `--no-fold` 与折叠模式的步数逐位相同。
+
+### 压缩格式 `.bfc`
+
+**默认就输出压缩的 `.bfc`**，`bf_run` 能直接执行它。未压缩的 `.bf` 动辄几百 MB，
+所以变成需要主动要求的例外：
+
+```powershell
+python compiler.py examples/md5.c -o build/md5.bfc   # 默认：压缩
+python compiler.py examples/md5.c --no-compress      # 例外：未压缩 .bf
+.\build\bf_run.exe build\md5.bfc < input.txt         # 与跑 .bf 完全等价
+python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf 并校验
+```
+
+格式是 **RLE + LZ4 两层**：先用游程编码把长重复串折叠（BF 里 `<`/`>` 各占近半、
+游程平均 30 字节），再整体过一遍 LZ4。只做一层不够——纯 LZ4 是 0.911%，
+RLE 打底后再 LZ4 能到 0.243%。实测：
+
+| 文件 | 原始 | `.bfc` | 比例 | 倍数 |
+| --- | --- | --- | --- | --- |
+| `build/md5.bf` | 276,843,996 | 672,819 | 0.243% | 411x |
+| `demo.c` 产物 | 43,259,569 | 106,279 | 0.246% | 407x |
+
+关键性质：
+
+- **步数与压缩无关**。`.bfc` 与 `.bf` 的 `steps`、`dispatched_ops`、
+  `program_commands`、磁带范围、输出全部逐项相同（`tests/test_bfc.py` 逐条验证）。
+- **压缩全程在内存里**。生成 `.bfc` 时不会先写一份几百 MB 的 `.bf` 再读回来，
+  中间态（RLE 缓冲、LZ4 输出）都在内存中完成。
+- **跑 `.bfc` 更省内存**。LZ4 解压出的是 RLE 层（约原文本的 5%），再从中流式
+  吐指令，不展开整份 BF 文本，峰值内存比跑 `.bf` 还低。
+- 文件头记录原始长度，解码结束时核对，截断的文件会明确报「损坏」而不是被
+  误判成「括号不配对」。`--check` 对 `.bfc` 同样可用。
+
+LZ4 源码（1.12.0）随仓库放在 `stage0/lz4/`，只用到解压。编译入口统一在
+`stage0/build.py`，不用再记「要不要加 lz4.c」。
 
 ### 磁带快照
 
@@ -155,7 +194,7 @@ scale×scale 个屏幕方格），所以放大后是干净的色块，不会被�
 ### 逐层验证
 
 ```powershell
-python compiler.py examples/md5.c --keep -o build/md5.bf
+python compiler.py examples/md5.c --keep -o build/md5.bfc
 
 # stage2：RV32I 模拟器
 'abc' | python stage2/rv32i_sim.py examples/md5_build/prog.bin `
@@ -168,7 +207,7 @@ python compiler.py examples/md5.c --keep -o build/md5.bf
 ## 回归测试
 
 ```powershell
-python tests/run_all.py       # 216 项（含 rvasm 38 项、端到端 16 项）
+python tests/run_all.py       # 224 项（含 rvasm 38 项、端到端 16 项、.bfc 8 项）
 
 # MD5 的完整 BF 用例（生成 264 MB BF，较慢，默认跳过）
 $env:BFVMN_MD5_BF = '1'

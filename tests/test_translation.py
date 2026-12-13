@@ -23,8 +23,10 @@ class TranslationTest(unittest.TestCase):
         cls.addClassCleanup(temp.cleanup)
         cls.work = Path(temp.name)
         cls.runner = cls.work / 'bf_run.exe'
-        subprocess.run(['gcc', '-std=c99', '-O2', ROOT / 'stage0/bf_run.c',
-                        '-o', cls.runner], check=True)
+        # bf_run 依赖 stage0/lz4/，编译命令统一走 stage0/build.py
+        sys.path.insert(0, str(ROOT / 'stage0'))
+        import build as bfbuild
+        bfbuild.build(cls.runner, opt='-O2')
 
     def check_translation(self, source):
         expected = run(source, limit=1000)

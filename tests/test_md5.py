@@ -44,7 +44,9 @@ class DigestTest(unittest.TestCase):
     @unittest.skipUnless(os.getenv('BFVMN_MD5_BF') == '1', 'large generated BF')
     def test_bf(self):
         runner, bf = self.tmp / 'runner.exe', self.tmp / 'prog.bf'
-        subprocess.run(['gcc', '-std=c99', '-O3', ROOT / 'stage0/bf_run.c', '-o', runner], check=True)
+        sys.path.insert(0, str(ROOT / 'stage0'))
+        import build as bfbuild
+        bfbuild.build(runner, opt='-O3')
         compiler.stage1_to_bf(self.tmp / 'prog.s1', bf)
         for line in (b'', b'abc', b'a' * 64):
             with self.subTest(line=line):

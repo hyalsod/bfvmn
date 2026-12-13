@@ -77,7 +77,7 @@ BF 字符。这是理解的钥匙 —— 任何「stage1 层面看起来很小�
 ## 5. 复现入口
 
 ```powershell
-python tests/run_all.py        # 216 项（+1 项 MD5-BF 需 BFVMN_MD5_BF=1）
+python tests/run_all.py        # 224 项（+1 项 MD5-BF 需 BFVMN_MD5_BF=1）
 python tests/test_rvasm.py     # 38 项，与真实工具链逐字节比对
 python compiler.py examples/md5.c --run
 ```

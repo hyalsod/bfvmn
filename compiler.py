@@ -98,23 +98,46 @@ def image_to_stage1(bin_path: Path, sym_path: Path, s1_path: Path,
             print(f"[stage2] 警告: {w}", file=sys.stderr)
 
 
-def stage1_to_bf(s1_path: Path, bf_path: Path) -> None:
+def stage1_to_bf(s1_path: Path, bf_path: Path | None) -> str:
+    """stage1 → 标准 BF 文本。bf_path 为 None 时**不落盘**，只在内存里返回。"""
     from s1_to_bf import Translator, LowerError
     src = s1_path.read_text(encoding="utf-8")
     tr = Translator()
     code = tr.run(src)
-    bf_path.write_text(code, encoding="utf-8")
+    if bf_path is not None:
+        bf_path.write_text(code, encoding="utf-8")
+    return code
+
+
+def bf_text_to_bfc(code: str, bfc_path: Path) -> tuple[int, int]:
+    """把内存里的 BF 文本直接压成 .bfc（RLE + LZ4，格式见 bf_run.c 第六节）。
+
+    bf_run 直接执行 .bfc，所以压缩对使用者是透明的：体积更小，语义与步数
+    完全一致。返回 (原始字节数, 压缩后字节数)。
+
+    整个过程只在内存里转，不产生任何中间 .bf 文件 —— 压缩一个几百 MB 的
+    程序不该先往磁盘写一遍再读回来。
+    """
+    sys.path.insert(0, str(HERE / "stage0"))
+    import bfc
+    data = code.encode("utf-8")
+    blob = bfc.compress_bytes(data)
+    bfc_path.write_bytes(blob)
+    return len(data), len(blob)
 
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="C → Brainfuck 编译器")
     ap.add_argument("source", help="C 源文件")
-    ap.add_argument("-o", "--output", help="输出 .bf 文件")
+    ap.add_argument("-o", "--output",
+                    help="输出文件（.bfc 压缩 / .bf 未压缩；扩展名可省）")
     ap.add_argument("--run", action="store_true", help="编译后直接运行")
     ap.add_argument("--keep", action="store_true", help="保留中间文件")
     ap.add_argument("--entry", default="_start", help="入口符号（默认 _start）")
     ap.add_argument("--max-steps", default="0",
                     help="运行时步数上限（默认 0，不限）")
+    ap.add_argument("--no-compress", action="store_true",
+                    help="输出未压缩的 .bf（默认输出 .bfc，体积小几百倍）")
     args = ap.parse_args(argv)
 
     src = Path(args.source)
@@ -132,7 +155,35 @@ def main(argv: list[str]) -> int:
         bin_path = tmpdir / "prog.bin"
         sym_path = tmpdir / "prog.sym.json"
         s1_path = tmpdir / "prog.s1"
-        bf_path = Path(args.output) if args.output else (tmpdir / "prog.bf")
+
+        # 输出策略：**默认压缩**，只有显式 --no-compress（或 -o 明确要 .bf）
+        # 才产出未压缩的 BF 文本。
+        #
+        # 未压缩产物动辄几百 MB，几乎没有理由默认生成它；而 .bfc 体积小几百倍、
+        # bf_run 直接能跑，语义与步数完全一致。所以把「大文件」变成需要主动
+        # 要求的例外，而不是默认行为。
+        #
+        # 关键：压缩路径下 BF 文本全程留在内存，绝不先落盘再读回来压。
+        explicit_bf = (args.output is not None
+                       and Path(args.output).suffix.lower() == ".bf")
+        want_bfc = not args.no_compress and not explicit_bf
+
+        if want_bfc:
+            if args.output:
+                out = Path(args.output)
+                bfc_path = out if out.suffix.lower() == ".bfc" else \
+                    out.with_name(out.name + ".bfc")
+            else:
+                bfc_path = src.with_suffix(".bfc")
+            bf_path = None
+        else:
+            if args.output:
+                out = Path(args.output)
+                bf_path = out if out.suffix.lower() == ".bf" else \
+                    out.with_name(out.name + ".bf")
+            else:
+                bf_path = src.with_suffix(".bf")
+            bfc_path = None
 
         print(f"[1/4] gcc 编译 {src.name} → {s_path.name}", file=sys.stderr)
         compile_c_to_asm(src, s_path)
@@ -140,30 +191,39 @@ def main(argv: list[str]) -> int:
         asm_to_image(s_path, bin_path, sym_path, args.entry)
         print(f"[3/4] RV32I → stage1", file=sys.stderr)
         image_to_stage1(bin_path, sym_path, s1_path, args.entry)
-        print(f"[4/4] stage1 → Brainfuck", file=sys.stderr)
-        stage1_to_bf(s1_path, bf_path)
-        size = bf_path.stat().st_size
-        print(f"[ok] {bf_path}  ({size} 字节)", file=sys.stderr)
+
+        if want_bfc:
+            print(f"[4/4] stage1 → Brainfuck → .bfc (内存压缩)", file=sys.stderr)
+            code = stage1_to_bf(s1_path, None)   # 不落盘
+            raw, comp = bf_text_to_bfc(code, bfc_path)
+            ratio = (comp / raw * 100.0) if raw else 0.0
+            print(f"[ok] {bfc_path}  ({comp} 字节, {ratio:.3f}%"
+                  f"{', x%.1f' % (raw / comp) if comp else ''})", file=sys.stderr)
+        else:
+            print(f"[4/4] stage1 → Brainfuck", file=sys.stderr)
+            stage1_to_bf(s1_path, bf_path)
+            size = bf_path.stat().st_size
+            print(f"[ok] {bf_path}  ({size} 字节)", file=sys.stderr)
 
         if args.output and not args.run:
-            print(bf_path)
+            print(bfc_path if want_bfc else bf_path)
 
         if args.run:
+            sys.path.insert(0, str(HERE / "stage0"))
+            import build as bfbuild
+
             runner = HERE / "build" / "bf_run.exe"
-            runner_src = HERE / "stage0" / "bf_run.c"
-            if not runner.exists() or runner.stat().st_mtime < runner_src.stat().st_mtime:
-                # A running Windows executable cannot be replaced. Build locally
-                # so a stale runner cannot change stdin or step semantics.
-                gcc = shutil.which("gcc")
-                if not gcc:
-                    print("请用宿主机 GCC 编译 stage0/bf_run.c 到 build/bf_run.exe",
+            if bfbuild.needs_rebuild(runner):
+                # 正在运行的 Windows 可执行文件无法被替换，所以退到临时目录
+                # 编一份，避免拿到「旧构建 + 新语义」这种最难查的组合。
+                if not shutil.which("gcc"):
+                    print("请用宿主机 GCC 编译 stage0/bf_run.c（见 stage0/build.py）",
                           file=sys.stderr)
                     return 1
                 runner = tmpdir / "bf_run.exe"
-                subprocess.run([gcc, "-std=c99", "-O3", str(runner_src),
-                                "-o", str(runner)], check=True)
+                bfbuild.build(runner, opt="-O3")
             r = subprocess.run([str(runner), "--max-steps", args.max_steps,
-                                str(bf_path)])
+                                str(bfc_path if bfc_path else bf_path)])
             return r.returncode
         return 0
     finally:
