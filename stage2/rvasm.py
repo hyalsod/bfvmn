@@ -229,6 +229,8 @@ PSEUDO_ENCODINGS: Dict[str, Dict[str, Any]] = {
     "snez":  {"expand": ["sltu rd, x0, rs"], "size": 4},
     "sltz":  {"expand": ["slt rd, rs, x0"], "size": 4},
     "sgtz":  {"expand": ["slt rd, x0, rs"], "size": 4},
+    "sgt":   {"expand": ["slt rd, rt, rs"], "size": 4},
+    "sgtu":  {"expand": ["sltu rd, rt, rs"], "size": 4},
     "beqz":  {"expand": ["beq rs, x0, label"], "size": (4, 8),
               "note": "目标超出 ±4KiB 时自动展开成「反向分支 + jal」"},
     "bnez":  {"expand": ["bne rs, x0, label"], "size": (4, 8)},
@@ -273,6 +275,7 @@ PSEUDO_ENCODINGS: Dict[str, Dict[str, Any]] = {
 _LIBGCC_HELPERS = (
     "__mul", "__div", "__mod", "__udiv", "__umod", "__ashl", "__ashr", "__lshr",
     "__neg", "__cmp", "__ucmp", "__float", "__fix", "__add", "__sub",
+    "__eq", "__ne", "__lt", "__le", "__gt", "__ge", "__unord",
     "__clz", "__ctz", "__popcount", "__bswap", "memcpy", "memset", "memmove",
     "memcmp", "strlen", "malloc", "free", "abort",
 )
@@ -1322,6 +1325,26 @@ def _p_sgtz(instr: "InstrItem", env: Env, pc: int) -> bytes:
                      reg_number(instr.ops[1])))
 
 
+def _p_sgt_common(instr: "InstrItem", funct3: int) -> bytes:
+    """``sgt/sgtu rd, rs, rt``：交换操作数后编码为 ``slt/sltu``。
+
+    gcc -O2 对 ``a > b`` / 无符号 ``a > b`` 会直接输出 ``sgt`` / ``sgtu``
+    伪指令（gas 接受并展开），因此汇编器必须支持。
+    """
+    if len(instr.ops) != 3:
+        raise AsmError(instr.line, "%s 需要 3 个操作数" % instr.mnem)
+    return _w(_enc_r(0x33, funct3, 0, reg_number(instr.ops[0]),
+                     reg_number(instr.ops[2]), reg_number(instr.ops[1])))
+
+
+def _p_sgt(instr: "InstrItem", env: Env, pc: int) -> bytes:
+    return _p_sgt_common(instr, 2)
+
+
+def _p_sgtu(instr: "InstrItem", env: Env, pc: int) -> bytes:
+    return _p_sgt_common(instr, 3)
+
+
 def _p_branch_zero(instr: "InstrItem", env: Env, pc: int, funct3: int,
                    zero_on_left: bool) -> bytes:
     """``xxz rs, label`` 形式：把 ``x0`` 放到左或右操作数位置。"""
@@ -1444,6 +1467,7 @@ _ENCODERS: Dict[str, Callable[["InstrItem", Env, int], bytes]] = {
     # 伪指令
     "nop": _p_nop, "li": _p_li, "mv": _p_mv, "not": _p_not, "neg": _p_neg,
     "seqz": _p_seqz, "snez": _p_snez, "sltz": _p_sltz, "sgtz": _p_sgtz,
+    "sgt": _p_sgt, "sgtu": _p_sgtu,
     "beqz": _p_beqz, "bnez": _p_bnez, "blez": _p_blez, "bgez": _p_bgez,
     "bltz": _p_bltz, "bgtz": _p_bgtz,
     "bgt": _p_bgt, "ble": _p_ble, "bgtu": _p_bgtu, "bleu": _p_bleu,

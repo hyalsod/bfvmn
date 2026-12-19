@@ -66,6 +66,10 @@ C 源码 --gcc(riscv-none-elf-gcc 15.2.0, rv32i 或 rv32im)--> .s
 - 访存服务的生成代码随映射字数增长；扩大 RAM 会增加生成产物的体积。
 - ecall 3 按需读入一个字节，EOF 返回 0。`printf` 在 C 层用 ecall 2 输出，
   支持文本、`%%`、`%s`、`%c`，不含完整 libc 的数值和宽度格式化。
+- 浮点：RV32I / ILP32 为软浮点，只有编译期常量折叠（IEEE 754 位布局、常量
+  算术/比较/转换与 `Inf`/`NaN`）可运行；运行期 `float`/`double` 运算会生成
+  `__addsf3` / `__nesf2` / `__floatsisf` 等 libgcc 辅助函数调用，`-nostdlib`
+  链路在汇编阶段以「未定义的符号」明确报错。`printf` 不支持 `%f`。
 
 ## 四、stage1 指令覆盖（`stage1/s1_to_bf.py`）
 

@@ -14,6 +14,7 @@
 | `memory_*` | 内存模型示例：全局变量、链表指针、跨字访问、大栈缓冲区 |
 | `rv32m_*` | RV32M 乘除 / 64 位乘法示例，需 `--arch rv32im` |
 | `check_*` | 能力自检：运行成功并打印 `... ok`（或固定格式输出） |
+| `float_*` | 浮点示例：IEEE 754 位布局与编译期常量折叠可运行；运行期软浮点运算明确报错 |
 | `boundary_*` | 容量边界：默认配置下越界是预期行为，放宽参数后可通过 |
 | `md5*` | 真实程序与 MD5 压缩内核 |
 
@@ -177,6 +178,68 @@ python compiler.py examples/check_longlong.c --entry main_ --run
 python compiler.py examples/check_recursion.c --entry main_ --run
 # fib ok
 ```
+
+## 浮点（`float_*`）
+
+RV32I / ILP32 是软浮点目标，当前链路 `-nostdlib`，不链接 libgcc 的软浮点运行时：
+
+- 编译期常量表达式（算术、比较、转换、`Inf`/`NaN` 等）由 gcc -O2 按 IEEE 754
+  直接折叠，只用到整数指令，可以端到端运行。
+- 运行期 `float` / `double` 运算会生成 `__addsf3` / `__nesf2` / `__floatsisf`
+  等 libgcc 辅助函数调用，汇编阶段明确报「未定义的符号」并附 libgcc 提示——
+  与 `rv32i` 下使用 RV32M 乘除属于同类边界。
+- `vm_stdio.h` 的精简 `printf` 不支持 `%f`；浮点示例统一用十六进制打印位模式
+  （double 按小端序先低字后高字）。
+
+### float_fold.c —— 编译期折叠的浮点运算
+
+常量 float / double 的加减乘除、`Inf` / `NaN`、double 位模式、`(int)` 转换与比较；
+运行时不触发任何软浮点调用：
+
+```powershell
+python compiler.py examples/float_fold.c --entry main_ --run
+# 40700000
+# 40580000
+# 3eaaaaab
+# 40600000
+# 7f800000
+# ff800000
+# 7fc00000
+# 00000000
+# 3ffc0000
+# 33333334
+# 3fd33333
+# 00000003
+# fffffffe
+# cmp=111
+```
+
+### float_bits.c —— IEEE 754 位布局与内存读写
+
+`float` / `double` 的正负零、次正规数、最大有限值、`Inf` / `NaN`、`.data`
+浮点常量，以及 `volatile` 变量的真实访存和运行期取负（只翻转符号位，无需 libgcc）：
+
+```powershell
+python compiler.py examples/float_bits.c --entry main_ --run
+# 3fc00000 ... 00000000 bff80000（共 22 行，完整期望见源码注释）
+```
+
+### float_arith.c / float_compare.c / float_convert.c —— 运行期软浮点边界
+
+三者都用 `volatile` 操作数强制运行期求值，因此分别在汇编阶段失败（预期行为）：
+
+```powershell
+python compiler.py examples/float_arith.c --entry main_ --run
+# 未定义的符号: __addsf3（另有 __subsf3 / __mulsf3 / __divsf3 / __adddf3 等）
+
+python compiler.py examples/float_compare.c --entry main_ --run
+# 未定义的符号: __nesf2（另有 __eqsf2 / __ltsf2 / __lesf2 / __gtsf2 / __gesf2 等）
+
+python compiler.py examples/float_convert.c --entry main_ --run
+# 未定义的符号: __floatsisf（另有 __fixsfsi / __extendsfdf2 / __truncdfsf2 等）
+```
+
+每个文件头部都记录了「若补齐软浮点运行时」的完整期望输出，便于将来接入后直接验收。
 
 ## 容量边界（`boundary_*`）
 

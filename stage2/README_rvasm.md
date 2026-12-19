@@ -207,6 +207,8 @@ fence ecall ebreak
 | `snez rd, rs` | `sltu rd, x0, rs` |
 | `sltz rd, rs` | `slt rd, rs, x0` |
 | `sgtz rd, rs` | `slt rd, x0, rs` |
+| `sgt rd, rs, rt` | 交换操作数的 `slt rd, rt, rs`（gcc 对 `a > b` 直接输出） |
+| `sgtu rd, rs, rt` | 交换操作数的 `sltu rd, rt, rs`（gcc 对无符号 `a > b` 直接输出） |
 | `beqz` `bnez` `blez` `bgez` `bltz` `bgtz` | 对应基础分支（`x0` 占位） |
 | `bgt` `ble` `bgtu` `bleu` | 交换操作数的对应基础分支 |
 | `j label` | `jal x0, label` |

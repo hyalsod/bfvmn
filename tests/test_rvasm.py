@@ -665,6 +665,8 @@ _start:
 	snez	x30, x31
 	sltz	x1, x2
 	sgtz	x3, x4
+	sgt	x5, x6, x7
+	sgtu	x8, x9, x10
 	beqz	x5, label_a
 	bnez	x6, label_b
 	blez	x7, label_c
@@ -1143,9 +1145,9 @@ def test_decode_table(runner: Runner) -> None:
         for m in base_isa:
             assert m in rvasm.ENCODINGS, "ENCODINGS 缺少基础指令 %r" % m
         pseudos = ["nop", "li", "mv", "not", "neg", "seqz", "snez", "sltz",
-                   "sgtz", "beqz", "bnez", "blez", "bgez", "bltz", "bgtz",
-                   "j", "jr", "ret", "call", "tail", "la", "lla",
-                   "lw", "lb", "lbu", "lh", "lhu", "sw", "sb", "sh"]
+                   "sgtz", "sgt", "sgtu", "beqz", "bnez", "blez", "bgez",
+                   "bltz", "bgtz", "j", "jr", "ret", "call", "tail", "la",
+                   "lla", "lw", "lb", "lbu", "lh", "lhu", "sw", "sb", "sh"]
         for m in pseudos:
             assert m in rvasm.PSEUDO_ENCODINGS, \
                 "PSEUDO_ENCODINGS 缺少 %r" % m
