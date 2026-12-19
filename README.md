@@ -32,6 +32,7 @@
 ```
 compiler.py                  端到端 CLI：C → BF
 asm_heatmap.py               汇编指令 ↔ BF 区间确定性映射与 HTML 热力报告生成
+bf_explain.py                BF 编译解释 HTML 生成（逐段说明 BF ↔ 汇编 ↔ stage1）
 demo.c                       示例：循环 + 函数调用 + printf
 examples/                    md5.c（真实程序）、vm_stdio.h、linux_syscall.h 与 linux_*.c 系统调用示例
 
@@ -105,6 +106,10 @@ python compiler.py demo.c --entry main_ --ram-bytes 4096 --run
 # 汇编级代码热力图：编译、运行并生成自包含 HTML 报告
 'abc' | python compiler.py examples/md5.c --asm-heatmap -o build/md5.bfc
 # 报告：build/md5_heatmap/report.html
+
+# BF 编译解释：不运行程序，逐段说明 BF 每一部分对应哪些指令与功能
+python compiler.py examples/check_longlong.c --entry main_ --explain -o build/ll.bfc
+# 报告：build/ll_explain.html
 ```
 
 `--keep` 保留中间文件（`.s` / `.bin` / `.sym.json` / `.s1`），便于逐层验证。  
@@ -317,6 +322,38 @@ scale×scale 个屏幕方格），所以放大后是干净的色块，不会被�
                    --heatmap-region-data build/md5_heatmap/region_counts.tsv `
                    build/md5.bfc
 ```
+
+### BF 编译解释（`compiler.py --explain`）
+
+`--explain` 与 `--asm-heatmap` 共用同一套确定性映射，但**不运行程序**、也不
+依赖 `bf_run`：编译完成后直接生成一个自包含的 HTML 报告，详细解释编译出来的
+BF 文件每一部分是什么、对应哪条汇编指令、做了什么：
+
+```powershell
+python compiler.py examples/md5.c --explain -o build/md5.bfc
+# 默认输出 build/md5_explain.html；可用 --explain-out FILE 指定路径
+```
+
+报告内容：
+
+- **BF 字符统计**：`+ - > < [ ] . ,` 各出现多少次，以及整份 BF 的规模；
+- **结构总览**：按 BF 偏移顺序把文件划分为顶层分区（初始化、外层分派循环的
+  入口与回边、每个基本块、动态读/写服务、Linux 系统调用引擎），画出比例条
+  并列出 BF 区间、长度、占比、功能说明；
+- **逐片段解释**：每个分区再细分为与汇编指令 / 守卫对应的片段，点击后显示：
+  - BF 区间 `#start–#end`、长度与占比，以及片段开头的 BF 代码预览
+    （按字符类别着色）；
+  - 对应的 RV32I 汇编指令、函数、`.s` 行号与中文语义（如 `lw t2,12(a0)` →
+    从内存 `[a0 + 12]` 读取 32 位字；`call` 等伪指令的后半机器字归属到原指令）；
+  - stage1 微指令构成（各操作码出现次数及含义）、`stage1` 源码行号范围与
+    源码节选；
+  - 所在分区的上下文说明。
+- **搜索与筛选**：可按地址 / 指令 / 函数 / BF 区间搜索，按片段类型筛选；
+  右侧函数分布表按 BF 生成顺序汇总各函数的指令数、BF 字符与占比。
+
+映射由 `stage1/s1_to_bf.py` 在翻译时采集：每个 BF 片段记录归属标签、stage1
+操作统计、源码行范围与前 160 个 BF 字符预览（流式翻译路径同样采集），再与
+rvasm 导出的汇编指令清单合并。压缩与未压缩路径生成的解释模型逐项一致。
 
 ### 逐层验证
 

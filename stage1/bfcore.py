@@ -61,10 +61,37 @@ class BF:
             self._emit = self._emit_buf
         self.pos = 0
         self.strict = strict
+        # 编译解释模式的可选输出预览：只记录每段开头 limit 个字符，
+        # 正常编译时 _preview_left 恒为 0，热路径只多一次属性判断。
+        self._preview_left = 0
+        self._preview_parts: list[str] = []
         self.max_addr = 0
         self.n_cmds = 0          # 已输出的指令字节数（流式时含已 flush 的块）
 
     # ---------------- 输出 ----------------
+    def begin_preview(self, limit: int) -> None:
+        """开始记录接下来输出的前 limit 个 BF 字符（供编译解释使用）。"""
+        self._preview_left = limit
+        self._preview_parts = []
+
+    def end_preview(self) -> str:
+        """结束预览记录并返回已截取的 BF 片段。"""
+        parts = self._preview_parts
+        self._preview_left = 0
+        self._preview_parts = []
+        return "".join(parts)
+
+    def _observe(self, s: str) -> None:
+        left = self._preview_left
+        if left <= 0 or not s:
+            return
+        if len(s) <= left:
+            self._preview_parts.append(s)
+            self._preview_left = left - len(s)
+        else:
+            self._preview_parts.append(s[:left])
+            self._preview_left = 0
+
     def code_bytes(self) -> bytes:
         if self._stream:
             raise BFError("流式输出模式不能取完整 code，请使用 flush()")
@@ -94,6 +121,8 @@ class BF:
 
     def _emit_stream(self, s: str) -> None:
         if s:
+            if self._preview_left > 0:
+                self._observe(s)
             self._parts.append(s)
             self._pending += len(s)
             if self._pending >= self._chunk_size:
@@ -102,6 +131,8 @@ class BF:
     def _emit_buf(self, s: str) -> None:
         if not s:
             return
+        if self._preview_left > 0:
+            self._observe(s)
         b = self._enc_cache.get(s)
         if b is None:
             b = s.encode("ascii")
@@ -120,6 +151,8 @@ class BF:
             raise BFError(f"磁头移到负地址 {p}")
         d = p - self.pos
         if d > 0:
+            if self._preview_left > 0:
+                self._observe(">" * d)
             if self._stream:
                 self._parts.append(">" * d)
                 self._pending += d
@@ -136,6 +169,8 @@ class BF:
                 self.max_addr = p
         elif d < 0:
             n = -d
+            if self._preview_left > 0:
+                self._observe("<" * n)
             if self._stream:
                 self._parts.append("<" * n)
                 self._pending += n
@@ -168,6 +203,8 @@ class BF:
             if self._stream:
                 self._emit(_PLUS_S[n])
             else:
+                if self._preview_left > 0:
+                    self._observe(_PLUS_S[n])
                 self._buf.extend(_PLUS[n])
                 self.n_cmds += n
         else:
@@ -175,6 +212,8 @@ class BF:
             if self._stream:
                 self._emit(_MINUS_S[k])
             else:
+                if self._preview_left > 0:
+                    self._observe(_MINUS_S[k])
                 self._buf.extend(_MINUS[k])
                 self.n_cmds += k
         return self

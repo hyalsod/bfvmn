@@ -17,6 +17,7 @@
     python compiler.py --arch rv32im --run hello.c  # 启用 M 扩展
     python compiler.py --keep hello.c         # 保留中间文件
     python compiler.py --asm-heatmap hello.c  # 汇编级热力映射 + HTML 报告
+    python compiler.py --explain hello.c      # BF 编译解释 HTML（不运行）
 
 ## 说明
 本编译器支持的 C 子集由 **gcc -O2 生成的 RV32I 指令**决定。
@@ -137,14 +138,18 @@ def image_to_stage1(bin_path: Path, sym_path: Path, s1_path: Path,
 
 def stage1_to_bf(s1_path: Path, bf_path: Path | None,
                  line_owners: list[str] | None = None,
-                 segments_out: list[tuple[int, int, str]] | None = None) -> str:
+                 segments_out: list[tuple[int, int, str]] | None = None,
+                 explain: bool = False,
+                 details_out: list[dict] | None = None) -> str:
     """stage1 → 标准 BF 文本。bf_path 为 None 时**不落盘**，只在内存里返回。"""
     from s1_to_bf import Translator, LowerError
     src = s1_path.read_text(encoding="utf-8")
-    tr = Translator(line_owners=line_owners)
+    tr = Translator(line_owners=line_owners, explain=explain)
     code = tr.run(src)
     if segments_out is not None:
         segments_out.extend(tr.segments)
+    if details_out is not None:
+        details_out.extend(tr.details)
     if bf_path is not None:
         bf_path.write_text(code, encoding="utf-8")
     return code
@@ -152,13 +157,16 @@ def stage1_to_bf(s1_path: Path, bf_path: Path | None,
 
 def stage1_to_bfc(s1_path: Path, bfc_path: Path,
                   line_owners: list[str] | None = None,
-                  segments_out: list[tuple[int, int, str]] | None = None
-                  ) -> tuple[int, int]:
+                  segments_out: list[tuple[int, int, str]] | None = None,
+                  explain: bool = False,
+                  details_out: list[dict] | None = None,
+                  probe=None) -> tuple[int, int]:
     """stage1 → BF 文本流 → .bfc：流式翻译 + 流式 LZMA 压缩。
 
     Translator 每生成约 1 MiB BF 字节就交给 bfc.Compressor，不保留完整
     BF 字符串/字节串；压缩输出只有百 KB 级，最后一次性写盘。
     返回 (原始 BF 字节数, .bfc 字节数)。
+    ``probe`` 非空时每个未压缩字节块先交给它（编译解释统计字符用）。
     """
     from s1_to_bf import Translator
     sys.path.insert(0, str(HERE / "stage0"))
@@ -166,10 +174,20 @@ def stage1_to_bfc(s1_path: Path, bfc_path: Path,
 
     src = s1_path.read_text(encoding="utf-8")
     comp = bfc.Compressor()
-    tr = Translator(sink=comp.write, line_owners=line_owners)
+    if probe is None:
+        sink = comp.write
+    else:
+        write = comp.write
+
+        def sink(chunk):
+            probe(chunk)
+            write(chunk)
+    tr = Translator(sink=sink, line_owners=line_owners, explain=explain)
     raw = tr.stream(src)
     if segments_out is not None:
         segments_out.extend(tr.segments)
+    if details_out is not None:
+        details_out.extend(tr.details)
     blob = comp.finish()
     bfc_path.write_bytes(blob)
     return raw, len(blob)
@@ -213,9 +231,16 @@ def main(argv: list[str]) -> int:
                          "运行程序并生成自包含 HTML 报告（隐含 --run）")
     ap.add_argument("--asm-heatmap-dir", default=None,
                     help="--asm-heatmap 输出目录（默认 <输出程序名>_heatmap/）")
+    ap.add_argument("--explain", action="store_true",
+                    help="生成 BF 编译解释 HTML：逐段说明编译出的 BF 每一部分"
+                         "对应哪些汇编指令、stage1 微指令与功能（不运行程序）")
+    ap.add_argument("--explain-out", default=None,
+                    help="--explain 输出的 HTML 路径（默认 <输出程序名>_explain.html）")
     args = ap.parse_args(argv)
     if args.asm_heatmap_dir and not args.asm_heatmap:
         ap.error("--asm-heatmap-dir requires --asm-heatmap")
+    if args.explain_out and not args.explain:
+        ap.error("--explain-out requires --explain")
 
     src = Path(args.source)
     if not src.exists():
@@ -270,23 +295,74 @@ def main(argv: list[str]) -> int:
         line_owners = image_to_stage1(bin_path, sym_path, s1_path, args.entry,
                                       args.ram_bytes, args.linux_syscalls)
         segments: list[tuple[int, int, str]] = []
-        map_owners = line_owners if args.asm_heatmap else None
-        map_segments = segments if args.asm_heatmap else None
+        details: list[dict] = []
+        want_map = args.asm_heatmap or args.explain
+        map_owners = line_owners if want_map else None
+        map_segments = segments if want_map else None
+        map_details = details if args.explain else None
+
+        bf_counts = ({ch: 0 for ch in "+-<>[].,"}
+                     if args.explain else None)
+        probe = None
+        if bf_counts is not None:
+            pairs = [(ch, ch.encode("ascii")) for ch in bf_counts]
+
+            def probe(chunk):
+                for ch, enc in pairs:
+                    bf_counts[ch] += chunk.count(enc)
+
+        prog_path = bfc_path if want_bfc else bf_path
 
         if want_bfc:
             print(f"[4/4] stage1 → Brainfuck → .bfc (流式翻译 + 压缩)", file=sys.stderr)
-            raw, comp = stage1_to_bfc(s1_path, bfc_path, map_owners, map_segments)
+            raw, comp = stage1_to_bfc(
+                s1_path, bfc_path, map_owners, map_segments,
+                explain=args.explain, details_out=map_details,
+                probe=probe)
             ratio = (comp / raw * 100.0) if raw else 0.0
             print(f"[ok] {bfc_path}  ({comp} 字节, {ratio:.3f}%"
                   f"{', x%.1f' % (raw / comp) if comp else ''})", file=sys.stderr)
         else:
             print(f"[4/4] stage1 → Brainfuck", file=sys.stderr)
-            stage1_to_bf(s1_path, bf_path, map_owners, map_segments)
+            bf_text = stage1_to_bf(
+                s1_path, bf_path, map_owners, map_segments,
+                explain=args.explain, details_out=map_details)
+            if bf_counts is not None:
+                for ch in bf_counts:
+                    bf_counts[ch] = bf_text.count(ch)
             raw = bf_path.stat().st_size
             print(f"[ok] {bf_path}  ({raw} 字节)", file=sys.stderr)
 
         if args.output and not args.run and not args.asm_heatmap:
             print(bfc_path if want_bfc else bf_path)
+
+        meta = None
+        entry_name = None
+        if args.explain or args.asm_heatmap:
+            meta = json.loads(sym_path.read_text(encoding="utf-8"))
+            entry_name, _entry_addr = resolve_entry(meta, args.entry)
+
+        if args.explain:
+            import bf_explain as BE
+            if args.explain_out:
+                explain_path = Path(args.explain_out)
+            else:
+                explain_path = prog_path.with_name(
+                    prog_path.stem + "_explain.html")
+            s1_lines = s1_path.read_text(encoding="utf-8").splitlines()
+            report = BE.write_explain(
+                out_path=explain_path, source=src, program=prog_path,
+                entry=entry_name, arch=args.arch,
+                ram_bytes=(args.ram_bytes if args.ram_bytes is not None else 256),
+                linux_syscalls=args.linux_syscalls,
+                bf_commands=raw, bf_counts=bf_counts,
+                compressed_size=(comp if want_bfc else None),
+                segments=segments, details=details,
+                instructions=meta.get("instructions", []),
+                symbols=meta.get("symbols", {}),
+                sections=meta.get("sections"), s1_lines=s1_lines)
+            print(f"[explain] BF 编译解释: {report}  "
+                  f"({len(segments)} 个片段)", file=sys.stderr)
 
         if args.run or args.asm_heatmap:
             sys.path.insert(0, str(HERE / "stage0"))
@@ -303,7 +379,6 @@ def main(argv: list[str]) -> int:
                     return 1
                 runner = tmpdir / "bf_run.exe"
                 bfbuild.build(runner, opt="-O3", stdout=sys.stderr)
-            prog_path = bfc_path if want_bfc else bf_path
             cmd = [str(runner), "--max-steps", args.max_steps]
             if args.linux_syscalls:
                 cmd.append("--linux-syscalls")
@@ -314,9 +389,6 @@ def main(argv: list[str]) -> int:
 
             # ---- 汇编级代码热力图：确定性映射 + 运行采集 + HTML 报告 ----
             import asm_heatmap as AH
-            meta = __import__("json").loads(
-                sym_path.read_text(encoding="utf-8"))
-            entry_name, _entry_addr = resolve_entry(meta, args.entry)
             map_entries, regions, rows = AH.build_mapping(
                 segments, raw, meta.get("instructions", []),
                 meta.get("symbols", {}), meta.get("sections"))

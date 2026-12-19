@@ -71,7 +71,7 @@ T_SPARE = [30, 31]               # 零散备用
 
 
 class Translator:
-    def __init__(self, sink=None, line_owners=None):
+    def __init__(self, sink=None, line_owners=None, explain=False):
         self.b = Gen(sink=sink)         # sink 非空时流式输出 BF 字节块
         self.P = [0, 0, 0]            # 三条磁带的当前指针（编译期常量）
         self.n_ins = 0
@@ -82,6 +82,12 @@ class Translator:
         self.line_owners = line_owners
         self._record = line_owners is not None
         self.segments: list[tuple[int, int, str]] = []
+        # 编译解释（可选）：与 segments 一一对应的明细（stage1 操作构成、
+        # 源码行范围和 BF 片段预览）。只有 explain=True 时才采集。
+        self.explain = bool(explain)
+        self.details: list[dict] = []
+
+    PREVIEW_CHARS = 160
 
     # ---------------- 地址 ----------------
     def W(self, tape: int) -> list[int]:
@@ -635,6 +641,51 @@ class Translator:
         else:
             segs.append((start, end, owner))
 
+    @staticmethod
+    def _s1_op_key(it: Ins) -> str:
+        mark = "#" if it.form == "imm" else ("@" if it.form == "abs" else "")
+        return f"{it.op}{it.tape + 1}{mark}"
+
+    def _record_detail(self, start: int, end: int, owner: str,
+                       items: list[Ins], head: str) -> None:
+        """记录与 BF 片段对应的单个 stage1 翻译项明细（相邻同归属合并）。"""
+        if end <= start:
+            return
+        ops: dict[str, int] = {}
+        lo = hi = items[0].pos
+        for it in items:
+            key = self._s1_op_key(it)
+            ops[key] = ops.get(key, 0) + 1
+            if it.pos < lo:
+                lo = it.pos
+            if it.pos > hi:
+                hi = it.pos
+        ds = self.details
+        if ds and ds[-1]["end"] == start and ds[-1]["owner"] == owner:
+            prev = ds[-1]
+            prev["end"] = end
+            prev["line_lo"] = min(prev["line_lo"], lo)
+            prev["line_hi"] = max(prev["line_hi"], hi)
+            prev_ops = prev["ops"]
+            for k, v in ops.items():
+                prev_ops[k] = prev_ops.get(k, 0) + v
+            prev["n_ops"] += len(items)
+            if len(prev["head"]) < self.PREVIEW_CHARS:
+                prev["head"] = (prev["head"] + head)[:self.PREVIEW_CHARS]
+        else:
+            ds.append({
+                "start": start, "end": end, "owner": owner,
+                "line_lo": lo, "line_hi": hi,
+                "ops": ops, "n_ops": len(items), "head": head,
+            })
+
+    def _finish_item(self, start: int, owner: str, items: list[Ins]) -> None:
+        end = len(self.b)
+        head = self.b.end_preview() if self.explain else ""
+        self._record_segment(start, end, owner)
+        if self.explain:
+            self._record_detail(start, end, owner, items, head)
+
     def _translate(self, src: str) -> None:
         prog = parse(src)
         if self._record:
@@ -653,6 +704,8 @@ class Translator:
             if self._record:
                 owner = self.line_owners[it.pos - 1]
                 start = len(self.b)
+                if self.explain:
+                    self.b.begin_preview(self.PREVIEW_CHARS)
             # (word XOR k) <u 1 is equality. Test bytes destructively since
             # both instructions overwrite the original word with a boolean.
             nxt = prog[i+1] if i+1 < len(prog) else None
@@ -662,17 +715,17 @@ class Translator:
                 self._equal_const(it.tape, it.arg)
                 self.n_ins += 2
                 if self._record:
-                    self._record_segment(start, len(self.b), owner)
+                    self._finish_item(start, owner, [it, nxt])
                 skip = True
             elif it.op == 'L' and it.form == 'imm' and it.arg == 1:
                 self._equal_const(it.tape, 0)
                 self.n_ins += 1
                 if self._record:
-                    self._record_segment(start, len(self.b), owner)
+                    self._finish_item(start, owner, [it])
             else:
                 self.translate_ins(it)
                 if self._record:
-                    self._record_segment(start, len(self.b), owner)
+                    self._finish_item(start, owner, [it])
         if self._loop_depth != 0:
             raise LowerError("内部错误：循环深度不平衡")
 
