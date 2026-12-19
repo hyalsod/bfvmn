@@ -195,8 +195,7 @@ _enc("sra", "R", 0x33, 5, 0x20)
 _enc("or", "R", 0x33, 6, 0x00)
 _enc("and", "R", 0x33, 7, 0x00)
 # --- M 扩展（funct7 = 0x01）---
-# 本项目只在有 `-march=rv32im` 时用到 mul；其余 M 指令一并编码，
-# 但 stage2 目前只实现 MUL（div/rem 会显式报错）。RV32I 程序不受影响。
+# `-march=rv32im` 可生成以下指令，stage2 支持全部 RV32M 运算。
 _enc("mul", "R", 0x33, 0, 0x01)
 _enc("mulh", "R", 0x33, 1, 0x01)
 _enc("mulhsu", "R", 0x33, 2, 0x01)
@@ -292,8 +291,7 @@ def _undefined_symbol_hint(name: str) -> str:
     return ""
 _UNSUPPORTED_MNEMONICS: Dict[str, str] = {
     "fence.i": "fence.i 属于 Zifencei 扩展，RV32I 基础指令集不含它",
-    # M 扩展已支持编码（见 ENCODINGS）；stage2 只实现 MUL，
-    # 其余 M 指令会由 stage2 显式报错，因此这里不再拦截。
+    # M 扩展已支持编码（见 ENCODINGS）。
     "csrr": "不支持 CSR 指令（镜像里没有 CSR 状态寄存器的模型）",
     "csrw": "不支持 CSR 指令（镜像里没有 CSR 状态寄存器的模型）",
     "csrs": "不支持 CSR 指令（镜像里没有 CSR 状态寄存器的模型）",
@@ -1437,7 +1435,7 @@ _ENCODERS: Dict[str, Callable[["InstrItem", Env, int], bytes]] = {
     "slli": _e_shift_imm, "srli": _e_shift_imm, "srai": _e_shift_imm,
     "add": _e_r, "sub": _e_r, "sll": _e_r, "slt": _e_r, "sltu": _e_r,
     "xor": _e_r, "srl": _e_r, "sra": _e_r, "or": _e_r, "and": _e_r,
-    # M 扩展（funct7=0x01）。stage2 只实现 mul，其余会由 stage2 报错。
+    # M 扩展（funct7=0x01）。
     "mul": _e_r, "mulh": _e_r, "mulhsu": _e_r, "mulhu": _e_r,
     "div": _e_r, "divu": _e_r, "rem": _e_r, "remu": _e_r,
     "fence": _e_fence,

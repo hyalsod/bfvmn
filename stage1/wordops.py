@@ -308,3 +308,91 @@ class WordOpsMixin:
         self.clear(tmp)
         self.move_val(cnt, a)
         return self
+
+    def w_mul_hi_var(self, a: list[int], b: list[int], out: list[int],
+                     T: list[int]) -> "BF":
+        """out = high32(a * b), unsigned. T needs 38 private byte cells.
+
+        A:Q holds the 64-bit product under construction. Each round adds b
+        to A when Q's low bit is set, then shifts the 65-bit carry:A:Q right.
+        Inputs remain intact until the final copy, including when out aliases one.
+        """
+        assert len(T) >= 38
+        q, acc, old, work = T[:4], T[4:8], T[8:12], T[12:34]
+        carry, bit, count, low = T[34:38]
+        self.w_copy(q, a, work[0])
+        self.w_set_const(acc, 0)
+        self.setv(count, 32)
+        self.at(count).raw("[")
+        self.dec(count)
+        self.clear(carry)
+        self._byte_lsb(q[0], bit, work[:10])
+        self.at(bit).raw("[")
+        self.dec(bit)
+        self.w_copy(old, acc, work[0])
+        self.w_add_var(acc, b, work, keep_src=True)
+        self.w_lt_var(acc, old, old, work)
+        self.move_val(old[0], carry)
+        self.at(bit).raw("]")
+        self._byte_lsb(acc[0], low, work[:10])
+        self.w_shr_const(acc, 1, work)
+        self.at(carry).raw("[")
+        self.dec(carry)
+        self.add(acc[3], 128)
+        self.at(carry).raw("]")
+        self.w_shr_const(q, 1, work)
+        self.at(low).raw("[")
+        self.dec(low)
+        self.add(q[3], 128)
+        self.at(low).raw("]")
+        self.at(count).raw("]")
+        self.w_copy(out, acc, work[0])
+        for cell in T:
+            self.clear(cell)
+        return self
+
+    def w_divmod_var(self, a: list[int], b: list[int], out: list[int],
+                     T: list[int], remainder: bool = False) -> "BF":
+        """Unsigned restoring division; T needs 42 private byte cells.
+
+        The extra carry keeps the shifted remainder at 33 bits. For b == 0
+        every quotient bit is set and the remainder is the original dividend.
+        """
+        assert len(T) >= 42
+        q, rem, flag, work = T[:4], T[4:8], T[8:12], T[12:34]
+        carry, bit, count, cond, neg_b = T[34], T[35], T[36], T[37], T[38:42]
+        self.w_copy(q, a, work[0])
+        self.w_set_const(rem, 0)
+        self.w_copy(neg_b, b, work[0])
+        for byte in neg_b:
+            self.setv(work[0], 255)
+            self.b_sub(work[0], byte)
+            self.move_val(work[0], byte)
+        self.w_inc(neg_b, work)
+        self.setv(count, 32)
+        self.at(count).raw("[")
+        self.dec(count)
+        self._byte_msb(q[3], bit, work[:10])
+        self._byte_msb(rem[3], carry, work[:10])
+        self.w_shl_const(q, 1, work)
+        self.w_shl_const(rem, 1, work)
+        self.at(bit).raw("[")
+        self.dec(bit)
+        self.inc(rem[0])
+        self.at(bit).raw("]")
+        self.w_lt_var(rem, b, flag, work)
+        self.at(carry).raw("[")
+        self.dec(carry)
+        self.clear(flag[0])
+        self.at(carry).raw("]")
+        self.iszero(flag[0], cond, work[0])
+        self.at(cond).raw("[")
+        self.dec(cond)
+        self.w_add_var(rem, neg_b, work, keep_src=True)
+        self.inc(q[0])
+        self.at(cond).raw("]")
+        self.at(count).raw("]")
+        self.w_copy(out, rem if remainder else q, work[0])
+        for cell in T:
+            self.clear(cell)
+        return self

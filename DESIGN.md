@@ -60,8 +60,8 @@
   可配置。`sp` 从工作区顶部下方 64 字节开始，按 16 字节对齐；
 - 已实现指令：`lui auipc jal jalr`、6 条分支、`lb/lh/lw/lbu/lhu` 与 `sb/sh/sw`、
   全部 OP-IMM 与 OP、`fence`（空操作）、`ecall`（服务 1=exit / 2=putc / 3=getc）、
-  `ebreak`、M 扩展的 `mul`；
-- 未实现：`div/divu/rem/remu/mulh*`、CSR、异常、中断、F/D/A/C 扩展。
+  `ebreak`、M 扩展的全部乘除指令；
+- 未实现：CSR、异常、中断、F/D/A/C 扩展。
 
 ## 3. 为什么把 RV32I 直接编译，而不是写解释器
 
@@ -102,7 +102,7 @@ RV32I 是任意 CFG，stage1 只有循环、没有 `goto`。做法：
 | --- | --- |
 | polyfill 过大，BF 文件爆炸 | 生成器按宏复用；运行期折叠（`bf_run` 把相邻 `+ - > <` 折成计数操作） |
 | C 程序用到未实现的 RV32I 指令 | `rv32i_to_s1.py` 对未实现指令**报错并列出**，不静默生成错码 |
-| gcc 生成 `__mulsi3` 等 libgcc 调用 | `-nostdlib -ffreestanding`；用 `-march=rv32im` 让乘法内联成 `mul` |
+| gcc 生成 `__mulsi3` 等 libgcc 调用 | `-nostdlib -ffreestanding`；用 `--arch rv32im` 让 32 位乘除内联为 M 指令 |
 | 执行太慢 | 分阶段可测：先用 stage1 参考解释器（快），再用 stage0；`--max-steps` 限步 |
 | 栈 / 堆越界 | RAM 容量可配置；静态非法访问报错，动态地址未映射时读零、写入无效 |
 

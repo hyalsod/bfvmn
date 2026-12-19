@@ -41,13 +41,13 @@ compiler.py            端到端 CLI，产出可运行 .bf
 | stage0 = 标准 BF | ✅ | `stage0/bf_run.c`（折叠优化，步数与 `--no-fold` 逐位一致） |
 | stage1 = 三磁带 32 位 BF + 4×8bit 字节通道 | ✅ | `stage1/SPEC.md`；通道是内部表示 |
 | 中间 stage | ✅ | `stage2/`（RV32I 汇编 + 编译到 stage1） |
-| 倒数第二层「接近完整 RV32I」 | ✅ | 含 load/store、分支、跳转、`mul`、ecall |
+| 倒数第二层 RV32I + M | ✅ | 含 load/store、分支、跳转、全部 M 指令、ecall |
 | 前端 = 真 GCC (rv32i) | ✅ | riscv-none-elf-gcc 15.2.0 |
 | 每层可在下一层运行 | ✅ | 三份翻译器 + 差分测试 |
 | 性能作为一等约束 | ✅ | 见 `FINDINGS.md` |
 | 端到端 CLI 产出可运行 .bf | ✅ | `compiler.py`（`--run` 直接执行） |
 | 设计文档 + 可行性论证 | ✅ | DESIGN / REPRESENTATION / LOWERING / LIMITATIONS |
-| 测试套件 | ✅ | 232 项 |
+| 测试套件 | ✅ | 239 项；启用可选的 MD5 Brainfuck 测试时共 240 项 |
 
 ## 三、已知边界
 
@@ -58,8 +58,8 @@ compiler.py            端到端 CLI，产出可运行 .bf
 示例输入以 CR、LF、NUL 或 EOF 结束，终止符不参与哈希。精简 `printf` 支持
 `%s`、`%c`、`%%`，不含完整 libc 的数值格式化与宽度控制。
 
-M 扩展仅实现 `mul`；`div/divu/rem/remu/mulh*` 未实现。
-stage1 polyfill 亦未实现 `g/h/i/n`、`d/e`、`M/D/E`、`p/P`（均显式报错）。
+RV32M 的八条乘除指令已实现，并有跨层对拍测试。
+stage1 polyfill 尚未实现 `g/h/i/n`、`M`、`p/P`（均显式报错）。
 
 详见 [LIMITATIONS.md](LIMITATIONS.md)。
 

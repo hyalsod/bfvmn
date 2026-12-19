@@ -256,5 +256,6 @@ python tests/run_all.py
 [精简 I/O](examples/vm_stdio.h) 使用 ecall 实现 `getc` / `putc`；`printf` 支持普通
 文本、`%%`、`%s`、`%c`。VM 中 EOF 和 NUL 的返回值均为零。
 
-M 扩展仅实现 `mul`；`div/divu/rem/remu/mulh*` 未实现。完整清单见
-[LIMITATIONS.md](LIMITATIONS.md)。
+RV32M 的八条乘除指令均已实现。编译 C 时可用 `--arch rv32im` 启用 M 扩展，
+默认仍为 `rv32i`。示例见 [m_extension.c](examples/m_extension.c)，运行方法见
+[示例说明](examples/README.md)。完整清单见 [LIMITATIONS.md](LIMITATIONS.md)。

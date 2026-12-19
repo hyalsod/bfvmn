@@ -14,7 +14,7 @@
 
 ## 支持的指令
 RV32I 基本整数指令全集（不含 load/store 以外的 CSR/异常），加上 M 扩展的
-`mul`。`ecall` 按本项目约定：a7=1 退出（a0 为退出码）、a7=2 输出 a0 低字节、
+RV32M。`ecall` 按本项目约定：a7=1 退出（a0 为退出码）、a7=2 输出 a0 低字节、
 a7=3 读入一字节到 a0。
 
 ## 约定
@@ -189,10 +189,26 @@ class RV32Sim:
             sa = a - (1 << 32) if a & 0x80000000 else a
             sb = b - (1 << 32) if b & 0x80000000 else b
             if f7 == 0x01:                               # M 扩展
-                f3m = {0: "mul"}.get(f3)
-                if f3m is None:
-                    raise SimError(f"未实现 M 指令 f3={f3} @0x{self.pc:x}")
-                self.wr(rd, a * b)
+                if f3 == 0:
+                    value = a * b
+                elif f3 == 1:
+                    value = (sa * sb) >> 32
+                elif f3 == 2:
+                    value = (sa * b) >> 32
+                elif f3 == 3:
+                    value = (a * b) >> 32
+                elif f3 in (4, 6):
+                    if b == 0:
+                        value = MASK32 if f3 == 4 else a
+                    else:
+                        quotient = abs(sa) // abs(sb)
+                        if (sa < 0) != (sb < 0):
+                            quotient = -quotient
+                        value = quotient if f3 == 4 else sa - quotient * sb
+                else:
+                    value = (MASK32 if f3 == 5 else a) if b == 0 else \
+                        (a // b if f3 == 5 else a % b)
+                self.wr(rd, value)
             elif f3 == 0:
                 self.wr(rd, a - b if f7 == 0x20 else a + b)
             elif f3 == 1:

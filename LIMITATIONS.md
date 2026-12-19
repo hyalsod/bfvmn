@@ -6,7 +6,7 @@
 ## 一、端到端：C → Brainfuck
 
 ```
-C 源码 --gcc(riscv-none-elf-gcc 15.2.0, -march=rv32i)--> .s
+C 源码 --gcc(riscv-none-elf-gcc 15.2.0, rv32i 或 rv32im)--> .s
        --stage2/rvasm.py--> 平坦镜像 + 符号表
        --stage2/rv32i_to_s1.py--> stage1 程序
        --stage1/s1_to_bf.py--> 标准 Brainfuck
@@ -45,14 +45,13 @@ C 源码 --gcc(riscv-none-elf-gcc 15.2.0, -march=rv32i)--> .s
 | OP | `add` `sub` `sll` `slt` `sltu` `xor` `srl` `sra` `or` `and` |
 | 访存 | `lb` `lh` `lw` `lbu` `lhu` `sb` `sh` `sw` |
 | 系统 | `ecall`（1=exit / 2=putc / 3=getc）、`ebreak` |
-| M 扩展 | `mul`（32 位低乘） |
+| M 扩展 | `mul` `mulh` `mulhsu` `mulhu` `div` `divu` `rem` `remu` |
 | 其它 | `fence`（空操作） |
 
 ### 未实现
 
 | 项 | 原因 |
 | --- | --- |
-| M 扩展的 `div/divu/rem/remu/mulh/mulhsu/mulhu` | 需要除法宏（可用移位减法），未做 |
 | `fence.i`、CSR、异常、中断 | 不在 RV32I 基本整数子集内 |
 | F / D / A / C / Zbb 扩展 | 超出本项目范围 |
 
@@ -73,10 +72,10 @@ C 源码 --gcc(riscv-none-elf-gcc 15.2.0, -march=rv32i)--> .s
 | 类别 | 已实现 |
 | --- | --- |
 | 基础 | `+ - > < [ ] . , z ~` |
-| 立即数 | `k a b A O X q r & \| ^ L J G H I` + `#imm` |
-| 绝对下标 | `q r & \| ^ * s t c w` + `@k` |
-| 双操作数 | `q r & \| ^ * s t c w x`（操作数在 P+1） |
-| **未实现** | `g h i n`（一元移位 / 判零）、`d e`（除 / 取余）、`M D E`（立即数乘除）、`p P`（字节通道） |
+| 立即数 | `k a b A O X q r & \| ^ L J G H I u d e D E` + `#imm` |
+| 绝对下标 | `q r & \| ^ * u d e s t c w` + `@k` |
+| 双操作数 | `q r & \| ^ * u d e s t c w x`（操作数在 P+1） |
+| **未实现** | `g h i n`（一元移位 / 判零）、`M`（立即数乘法）、`p P`（字节通道） |
 
 未实现的指令**显式报错**（`LowerError`），不会静默生成错码。
 `stage2/rv32i_to_s1.py` **不生成**这些指令，因此端到端链路不受影响；

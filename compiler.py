@@ -4,7 +4,7 @@
 
 ## 流水线
 
-    C 源码  --(真实 gcc: riscv-none-elf-gcc -march=rv32i)-->  .s
+    C 源码  --(真实 gcc: riscv-none-elf-gcc -march=rv32i / rv32im)-->  .s
     .s      --(stage2/rvasm.py)-->  平坦镜像 + 符号表
     镜像    --(stage2/rv32i_to_s1.py)-->  stage1 程序
     stage1  --(stage1/s1_to_bf.py)-->  标准 Brainfuck
@@ -14,6 +14,7 @@
 
     python compiler.py hello.c -o hello.bf
     python compiler.py --run hello.c          # 编译并直接运行
+    python compiler.py --arch rv32im --run hello.c  # 启用 M 扩展
     python compiler.py --keep hello.c         # 保留中间文件
 
 ## 说明
@@ -65,11 +66,11 @@ def find_gcc() -> Path:
         "或把 riscv-none-elf-gcc 加入 PATH。")
 
 
-def compile_c_to_asm(c_path: Path, s_path: Path) -> None:
+def compile_c_to_asm(c_path: Path, s_path: Path, arch: str = "rv32i") -> None:
     gcc = find_gcc()
-    cmd = [str(gcc), "-march=rv32i", "-mabi=ilp32", "-O2",
+    cmd = [str(gcc), f"-march={arch}", "-mabi=ilp32", "-O2",
            "-nostdlib", "-ffreestanding", "-mno-relax",
-           "-S", "-o", str(s_path), str(c_path)]
+           "-S", "-o", str(s_path), str(c_path), "-lgcc"]
     r = subprocess.run(cmd, capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
     if r.returncode != 0:
@@ -145,6 +146,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--run", action="store_true", help="编译后直接运行")
     ap.add_argument("--keep", action="store_true", help="保留中间文件")
     ap.add_argument("--entry", default="_start", help="入口符号（默认 _start）")
+    ap.add_argument("--arch", choices=("rv32i", "rv32im"), default="rv32i",
+                    help="GCC 目标架构（默认 rv32i）")
     ap.add_argument("--max-steps", default="0",
                     help="运行时步数上限（默认 0，不限）")
     ap.add_argument("--ram-bytes", type=ram_size, default=None,
@@ -199,7 +202,7 @@ def main(argv: list[str]) -> int:
             bfc_path = None
 
         print(f"[1/4] gcc 编译 {src.name} → {s_path.name}", file=sys.stderr)
-        compile_c_to_asm(src, s_path)
+        compile_c_to_asm(src, s_path, args.arch)
         print(f"[2/4] 汇编 → 镜像", file=sys.stderr)
         asm_to_image(s_path, bin_path, sym_path, args.entry)
         print(f"[3/4] RV32I → stage1", file=sys.stderr)

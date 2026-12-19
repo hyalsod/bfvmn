@@ -22,10 +22,11 @@ stage1 的 `>N`/`<N` 每次只移动 1 格，且 `[N`/`]N` 必须配对、循环
     `AN#v ON#v XN#v`                    与/或/异或常量
     `~N`                                取反
     `LN#v JN#v GN#v HN#v IN#v`          与常量比较、移位
-    `q r & | ^ * s t c w`               邻接或绝对下标，另有邻接交换 x
+    `q r & | ^ * u d e s t c w`         邻接或绝对下标，另有邻接交换 x
+    `uN#v dN#v eN#v DN#v EN#v`          无符号高位乘法、除法和取余
 
 未实现（显式报错，不会静默生成错码）：
-    `M/D/E`（立即数乘除）、`d e`（除法和取余）、
+    `M`（立即数乘法）、
     `pN=j PN=j`（字节通道指令）、`g h i n`（一元操作）
 
 未实现的原因是**工作量**而非不可能：这些都需要在字节通道下逐位展开，
@@ -211,6 +212,14 @@ class Translator:
         if op in ("k",):
             self.b.w_set_const(W, v)
             self._tick("set")
+        elif op in "dDeEu":
+            # 立即数放在下一个槽的私有暂存区，与运算工作区分开。
+            operand = [scratch(self.P[it.tape] + 1, i) for i in range(8, 12)]
+            self.b.w_set_const(operand, v)
+            self._mul_div(op.lower(), W, operand, S, it.tape)
+            for cell in operand:
+                self.b.clear(cell)
+            self._tick(op.lower() + "-imm")
         elif op in ("a", "q"):
             self.b.w_add_const(W, v, [S[i] for i in T_ADD])
             self._tick("add-imm")
@@ -307,11 +316,23 @@ class Translator:
             # w_bitop 保留源字。直接读 O，避免源副本与字节输出 S[T_OUT] 重叠。
             self.b.w_bitop(W, O, kind, GT, S[T_OUT])
             self._tick(kind + "@")
+        elif op in "due":
+            self._mul_div(op, W, O, S, it.tape)
+            self._tick(op + "@")
         elif op in "*st":
             self._mul_or_cmp(op, W, O, S)
             self._tick("mul@" if op == "*" else "cmp@")
         else:
             raise LowerError(f"第 {it.pos} 行：@ 形态的 {op} 尚未实现")
+
+    def _mul_div(self, op: str, W: list[int], O: list[int], S: list[int],
+                 tape: int) -> None:
+        # 两个槽的私有暂存格；不占用任何 stage1 数据单元。
+        temps = S + [scratch(self.P[tape] + 1, i) for i in range(6)]
+        if op == "u":
+            self.b.w_mul_hi_var(W, O, W, temps)
+        else:
+            self.b.w_divmod_var(W, O, W, temps, remainder=(op == "e"))
 
     def _mul_or_cmp(self, op: str, W: list[int], O: list[int], S: list[int]) -> None:
         """乘法与比较都保留输入，独立计算结果后再写回，允许 W 与 O 同址。"""
@@ -528,7 +549,7 @@ class Translator:
             self._loop_depth -= 1
             ok = self._emit_flag(W, S)
             self.b.endloop(ok); self._tick("endloop")
-        elif op in "qr&|^*destcwx":
+        elif op in "qr&|^*duestcwx":
             # 双操作数指令：操作数 O 在 P+1
             O = bytes_of(self.P[t] + 1, t)
             self._emit_binop(op, it, W, O, S)
@@ -543,7 +564,7 @@ class Translator:
 
         语义严格按 `stage1/SPEC.md`：
             q +=   r -=   & and   | or   ^ xor
-            * mul  d divu e remu  s slt  t sltu
+            * mul  u mulhu  d divu e remu  s slt  t sltu
             c copy（C=O，O 保持）   w write（O=C，C 保持）   x swap
         除 `c`/`w`/`x` 外，`O` 在运算后**被清零**。
         """
@@ -577,6 +598,11 @@ class Translator:
             for j in range(4):
                 self.b.clear(O[j])
             self._tick(kind)
+        elif op in "due":
+            self._mul_div(op, W, O, S, it.tape)
+            for cell in O:
+                self.b.clear(cell)
+            self._tick(op)
         elif op in "*st":
             self._mul_or_cmp(op, W, O, S)
             for cell in O:

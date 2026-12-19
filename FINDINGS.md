@@ -65,7 +65,7 @@ BF 字符。这是理解的钥匙 —— 任何「stage1 层面看起来很小�
 | RV32I → stage1 编译器 | `stage2/rv32i_to_s1.py` | ✅ |
 | stage0 高速 BF 解释器 | `stage0/bf_run.c` | ✅ |
 | 端到端 CLI | `compiler.py` | ✅ |
-| 全指令集 RV32I → BF | — | ⚠️ M 扩展仅 `mul`，见 `LIMITATIONS.md` |
+| RV32I + M → BF | — | 支持全部 M 指令，见 `LIMITATIONS.md` |
 
 ## 4. 支持的 C 子集
 

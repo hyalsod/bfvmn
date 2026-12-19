@@ -882,13 +882,7 @@ class RV32Compiler:
         if rd == 0:
             return
         if f7 == 1:                                   # M 扩展
-            if f3 != 0:
-                raise LowerError(f"0x{addr:08x}: 未实现的 M 指令 f3={f3}")
-            # MUL 先在独立单元求低 32 位，允许 rd 与任意源寄存器重叠。
-            e.copy(e.T7, e.reg(rs1))
-            e.raw(f"*1@{e.reg(rs2)}")
-            self.set_reg(rd, e.T7)
-            e.zero(e.T7)
+            self.gen_m_op(rd, rs1, rs2, f3)
         elif f3 == 0 and f7 == 0x20:                  # SUB
             e.copy(e.T7, e.reg(rs2))                  # 先保存 rs2（防别名）
             self.set_reg(rd, e.reg(rs1))
@@ -924,6 +918,74 @@ class RV32Compiler:
             self.gen_shift_var(d, left=False, arith=bool(f7 & 0x20))
         else:
             raise LowerError(f"0x{addr:08x}: 未实现的 OP f3={f3}")
+
+    def gen_m_op(self, rd: int, rs1: int, rs2: int, f3: int) -> None:
+        """RV32M；先保存两个源，再写回 rd，支持所有寄存器别名。"""
+        e = self.e
+        a, b, result = e.T0, e.T1, e.T2
+        sa, sb, flag, nonzero, adjust = e.T3, e.T4, e.T5, e.T6, e.T8
+        e.copy(a, e.reg(rs1))
+        e.copy(b, e.reg(rs2))
+
+        def negate(cell: int) -> None:
+            e.not_(cell)
+            e.addi(cell, 1)
+
+        def if_negative(src: int, dst: int) -> None:
+            e.copy(flag, src)
+            e.at(0, flag)
+            e.raw("J1#0")
+            e.loop_open(flag)
+            e.raw("-1")
+            negate(dst)
+            e.loop_close(flag)
+
+        if f3 <= 3:
+            e.copy(result, a)
+            e.at(0, result)
+            e.raw(f"{'*' if f3 == 0 else 'u'}1@{b}")
+            # Signed high = unsigned high minus the opposite operand for
+            # each signed input whose sign bit is set.
+            for src, other in ((a, b), (b, a))[:(2 if f3 == 1 else 1 if f3 == 2 else 0)]:
+                e.copy(flag, src)
+                e.at(0, flag)
+                e.raw("J1#0")
+                e.loop_open(flag)
+                e.raw("-1")
+                e.sub_from(result, other)
+                e.loop_close(flag)
+        elif f3 in (4, 5, 6, 7):
+            signed = f3 in (4, 6)
+            remainder = f3 in (6, 7)
+            if signed:
+                for dst, sign in ((a, sa), (b, sb)):
+                    e.copy(sign, dst)
+                    e.at(0, sign)
+                    e.raw("J1#0")
+                    if_negative(dst, dst)
+            e.copy(result, a)
+            e.at(0, result)
+            e.raw(f"{'e' if remainder else 'd'}1@{b}")
+            if signed:
+                if remainder:
+                    e.copy(adjust, sa)
+                else:
+                    # Division by zero returns all ones regardless of signs.
+                    e.copy(flag, sa)
+                    e.xor_to(flag, sb)
+                    e.is_nonzero(nonzero, b)
+                    e.zero(adjust)
+                    e.loop_open(nonzero)
+                    e.raw("-1")
+                    e.copy(adjust, flag)
+                    e.loop_close(nonzero)
+                e.loop_open(adjust)
+                e.raw("-1")
+                negate(result)
+                e.loop_close(adjust)
+        else:
+            raise LowerError(f"非法 M 指令 f3={f3}")
+        self.set_reg(rd, result)
 
     # ---------------- LOAD / STORE ----------------
     _LOAD_WIDTH = {0: 1, 1: 2, 2: 4, 4: 1, 5: 2}

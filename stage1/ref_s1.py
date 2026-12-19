@@ -26,11 +26,11 @@ MASK32 = 0xFFFFFFFF
 # 带「#立即数」或「@绝对下标」后缀的操作符（§2 §4）
 _IMM_OPS = set("kabAOXMDEGHILJ")
 # 支持操作数形态的指令（含二元 + 传送）
-_OPERAND_OPS = _IMM_OPS | set("qr&|^*destcwx")
+_OPERAND_OPS = _IMM_OPS | set("qr&|^*duestcwx")
 # 带「=字节下标」后缀的操作符（§5）
 _LANE_OPS = set("pP")
 # 普通一字指令的操作符（§1.1 §3）
-_PLAIN_OPS = set("+-<>[].,qr&|^*dest~ghinzcwx")
+_PLAIN_OPS = set("+-<>[].,qr&|^*duest~ghinzcwx")
 
 
 class S1Error(Exception):
@@ -214,7 +214,7 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
             tp[p] = b & 0xFF
 
         # ---- §3.1 二元，O 按 form 处理 ----
-        elif op in "qr&|^*dest":
+        elif op in "qr&|^*duest":
             p = cur(t)
             if it.form == "imm":                 # 立即数形态：直接算
                 h = it.arg
@@ -225,6 +225,7 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
                 elif op == "|": tp[p] = c | h
                 elif op == "^": tp[p] = c ^ h
                 elif op == "*": tp[p] = (c * h) & MASK32
+                elif op == "u": tp[p] = (c * h) >> 32
                 elif op == "d": tp[p] = MASK32 if h == 0 else (c // h) & MASK32
                 elif op == "e": tp[p] = c if h == 0 else (c % h) & MASK32
                 elif op == "s": tp[p] = 1 if _s32(c) < _s32(h) else 0
@@ -245,6 +246,7 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
                 elif op == "|": tp[p] = tp[p] | o
                 elif op == "^": tp[p] = tp[p] ^ o
                 elif op == "*": tp[p] = (tp[p] * o) & MASK32
+                elif op == "u": tp[p] = (tp[p] * o) >> 32
                 elif op == "d": tp[p] = MASK32 if o == 0 else (tp[p] // o) & MASK32
                 elif op == "e": tp[p] = tp[p] if o == 0 else (tp[p] % o) & MASK32
                 elif op == "s": tp[p] = 1 if _s32(tp[p]) < _s32(o) else 0
