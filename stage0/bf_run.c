@@ -171,6 +171,35 @@
  *   终端逐字符渲染已移除：颜色在多数控制台里不可靠，且分辨率太低，实际没法看。
  *
  * ----------------------------------------------------------------------------
+ * 六B、热力图（--heatmap-code / --heatmap-mem / --heatmap-ptr）
+ * ----------------------------------------------------------------------------
+ *   三项可选统计，只在显式给出对应选项时才分配计数数组并在热循环里记数，
+ *   关闭时热循环不付出任何计数成本（代价是每步多一次可预测的指针判空）。
+ *
+ *     --heatmap-code FILE   代码执行次数：每个**原始 BF 指令字符**执行几次
+ *     --heatmap-mem  FILE   内存访问次数：每个磁带地址被 + - . , [ ] 访问几次
+ *     --heatmap-ptr  FILE   指针热力：每一步执行后数据指针落在哪个地址
+ *     --heatmap-data FILE   上述已启用统计的原始计数 TSV（供精确分析/测试）
+ *     --heatmap             一键启用三项；默认目录 <程序名>_heatmap/
+ *                           （code.bmp / memory.bmp / pointer.bmp）
+ *
+ *   计数口径与折叠无关（与步数、快照同一条原则）：
+ *     - 折叠操作 `+`×N 执行一次 == N 个原始字符各执行一次：代码热力展开为
+ *       N 个字符同计数，内存访问记 N 次，指针驻留记 N 步；
+ *     - 折叠移动 `>`×N 的 N 步依次落在 N 个相邻目的地址上，用差分数组
+ *       一次区间加完成，既保持 O(1) 又与 --no-fold 逐位一致；
+ *     - 指针热力统计「每一步之后指针所在地址」（移动记目的地，非移动记当前
+ *       地址），所有地址的计数之和恒等于总步数；内存访问只统计读写单元的
+ *       指令，`>` `<` 不算访问。
+ *   `--max-steps` 中止时最后跨过上限的折叠操作按实际执行计入，与磁带状态一致。
+ *
+ *   输出为 24 位 BMP：按行主序排列成网格，每行 --heatmap-width 格；未指定时
+ *   自动取 ceil(sqrt(格数)) 使图片大概呈正方形（最后一行不足补纯黑）。颜色用 log(计数+1) 归一化到 0..1024 后
+ *   查暖色渐变（黑 -> 紫 -> 品红 -> 红 -> 橙 -> 近白），全整数运算不依赖数学库。
+ *   代码热力图按折叠操作数组反向流式展开，O(1) 额外内存，不需要逐命令数组。
+ *   内存/指针热力只画 [min_addr..max_addr] 已触及区间，地址可为负。
+ *
+ * ----------------------------------------------------------------------------
  * 六、压缩程序文件（.bfc）
  * ----------------------------------------------------------------------------
  *   bf_run 能直接执行**压缩后的 BF 文件**。按内容识别（魔数 + 版本），不看
@@ -885,7 +914,8 @@ static int scan_program(Src *s, int fold, ParseInfo *pi)
  * 前提：scan_program 已确认括号配对、且 n_ops 与折叠规则一致。
  * 源码需要重新读一遍（.bfc 会再解压一次），所以会在开头重新 src_open。
  */
-static void build_program(Src *s, int fold, Op *ops, size_t n_ops, int32_t *bstack)
+static void build_program(Src *s, int fold, Op *ops, size_t n_ops, int32_t *bstack,
+                          uint32_t *op_len)
 {
     size_t o = 0;           /* 已发射操作数 */
     size_t sp = 0;          /* 括号栈深度 */
@@ -904,9 +934,15 @@ static void build_program(Src *s, int fold, Op *ops, size_t n_ops, int32_t *bsta
             if (fold && last == c && o > 0 && run_len < (int64_t)INT32_MAX) {
                 ops[o - 1].v += d; /* 折叠进上一个操作 */
                 run_len++;
+                if (op_len != NULL) {
+                    op_len[o - 1]++; /* 该折叠操作代表的原始指令字符数 */
+                }
             } else {
                 ops[o].v = d;
                 ops[o].op = (uint8_t)((c == '+' || c == '-') ? OP_ADD : OP_MOVE);
+                if (op_len != NULL) {
+                    op_len[o] = 1;
+                }
                 o++;
                 last = c;
                 run_len = 1;
@@ -914,18 +950,27 @@ static void build_program(Src *s, int fold, Op *ops, size_t n_ops, int32_t *bsta
         } else if (c == '.') {
             ops[o].v = 0;
             ops[o].op = (uint8_t)OP_OUT;
+            if (op_len != NULL) {
+                op_len[o] = 1;
+            }
             o++;
             last = 0;
             run_len = 0;
         } else if (c == ',') {
             ops[o].v = 0;
             ops[o].op = (uint8_t)OP_IN;
+            if (op_len != NULL) {
+                op_len[o] = 1;
+            }
             o++;
             last = 0;
             run_len = 0;
         } else if (c == '[') {
             ops[o].v = 0;
             ops[o].op = (uint8_t)OP_JZ;
+            if (op_len != NULL) {
+                op_len[o] = 1;
+            }
             bstack[sp++] = (int32_t)o;
             o++;
             last = 0;
@@ -936,6 +981,9 @@ static void build_program(Src *s, int fold, Op *ops, size_t n_ops, int32_t *bsta
             open = bstack[sp];
             ops[o].v = open + 1; /* 跳到 '[' 的下一条：条件已被 ']' 验证过 */
             ops[o].op = (uint8_t)OP_JNZ;
+            if (op_len != NULL) {
+                op_len[o] = 1;
+            }
             ops[open].v = (int32_t)(o + 1);
             o++;
             last = 0;
@@ -2303,6 +2351,582 @@ static void pixel_close(PixelView *pv)
 }
 
 /* ==========================================================================
+ * 9b. 热力图（--heatmap-code / --heatmap-mem / --heatmap-ptr）
+ * ==========================================================================
+ *
+ * 三项可选统计，只在命令行显式要求时才分配计数数组、才在热循环里记数：
+ *
+ *   code（执行次数）
+ *     统计每一条**原始 BF 指令字符**被执行的次数。折叠只改变派发粒度：
+ *     一个折叠操作（例如 `+++`）整体执行一次，代表其中每个字符各执行一次，
+ *     所以 op_exec[pc]++ 后再按各折叠操作代表的原始字符数展开，得到的逐字符
+ *     计数与 --no-fold 完全一致。每步/每个 --max-steps 等口径同前。
+ *
+ *   mem（内存访问次数）
+ *     统计每个磁带地址被「访问」的次数：以当前单元为操作数的指令字符
+ *     `+ - . , [ ]` 每执行一个字符记 1 次（`>` `<` 只是移动指针不计）。
+ *     折叠游程 `+`×N 记 N 次，同样与 --no-fold 一致。
+ *
+ *   ptr（内存指针热力）
+ *     统计每一步执行**之后**数据指针所在的地址：每个原始指令字符记 1 步
+ *     （移动指令记在目的地，非移动指令记在当前地址）。折叠的移动 `>`×N
+ *     等价于依次落到 N 个相邻目的地址各 1 次，用差分数组做一次区间加，
+ *     所以仍是 O(1) 且与 --no-fold 逐位一致。
+ *
+ * 计数数组按「已覆盖地址区间」几何增长，与磁带一样双向可扩；移动步的区间加
+ * 写在 pdiff（长度 cap+1，最后一个槽是差分哨兵），收尾时前缀和并入 ptr。
+ *
+ * 图像输出：24 位 BMP，网格按行主序回绕（每行 --heatmap-width 格，默认 256），
+ * 颜色映射用 log(计数+1) 归一化到 0..1024 后查暖色渐变表：0 为纯黑，越大越亮
+ * （黑 -> 紫 -> 品红 -> 红 -> 橙 -> 近白）。整幅图只用整数运算，不依赖 libm。
+ * --heatmap-data FILE 另写原始计数 TSV（只含已启用的节），方便精确分析/测试。
+ */
+
+typedef struct {
+    int want_code;
+    int want_mem;
+    int want_ptr;
+    uint64_t *op_exec; /* [n_ops] 每个折叠操作的执行次数 */
+    uint32_t *op_len;  /* [n_ops] 每个折叠操作代表的原始指令字符数 */
+    size_t n_ops;
+    uint64_t *acc;     /* 地址 [lo, lo+cap) 的内存访问次数 */
+    uint64_t *ptr;     /* 地址 [lo, lo+cap) 的指针驻留步数（非移动步） */
+    uint64_t *pdiff;   /* 移动步区间加的差分数组，长度 cap+1（含哨兵） */
+    int64_t lo;        /* 计数数组覆盖的首地址 */
+    size_t cap;        /* 计数数组覆盖的地址数 */
+} Heat;
+
+/* 打印内存不足并返回 -1；成功扩展后返回 0 */
+static int heat_grow(Heat *h, int64_t addr)
+{
+    int64_t old_lo;
+    int64_t old_hi;
+    int64_t need_lo;
+    int64_t need_hi;
+    int64_t span;
+    int64_t new_lo;
+    size_t newcap;
+    uint64_t *nacc = NULL;
+    uint64_t *nptr = NULL;
+    uint64_t *npd = NULL;
+
+    if (h->cap != 0) {
+        if (addr >= h->lo && addr < h->lo + (int64_t)h->cap) {
+            return 0; /* 已覆盖 */
+        }
+        old_lo = h->lo;
+        old_hi = h->lo + (int64_t)h->cap;
+        need_lo = (addr < old_lo) ? addr : old_lo;
+        need_hi = (addr + 1 > old_hi) ? (addr + 1) : old_hi;
+    } else {
+        old_lo = 0;
+        old_hi = 0;
+        /* 首次分配把地址 0 包进来，方便初始指针在 0 就记数 */
+        need_lo = (addr < 0) ? addr : 0;
+        need_hi = (addr + 1 > 1) ? (addr + 1) : 1;
+    }
+    span = need_hi - need_lo;
+    if (span <= 0 || need_lo > need_hi) {
+        fprintf(stderr, "[bf_run] error: heatmap address span overflow\n");
+        return -1;
+    }
+
+    if (h->cap == 0) {
+        newcap = 4096;
+        while ((int64_t)newcap < span) {
+            if (newcap > ((size_t)-1) / 2) {
+                fprintf(stderr, "[bf_run] error: heatmap address span too large\n");
+                return -1;
+            }
+            newcap *= 2;
+        }
+        new_lo = need_lo;
+    } else {
+        newcap = h->cap;
+        while ((int64_t)newcap < span) {
+            if (newcap > ((size_t)-1) / 2) {
+                fprintf(stderr, "[bf_run] error: heatmap address span too large\n");
+                return -1;
+            }
+            newcap *= 2;
+        }
+        new_lo = old_lo - ((int64_t)newcap - (int64_t)h->cap) / 2;
+        if (new_lo > need_lo) {
+            new_lo = need_lo;
+        }
+        if (new_lo < need_hi - (int64_t)newcap) {
+            new_lo = need_hi - (int64_t)newcap;
+        }
+    }
+    if (newcap > ((size_t)-1) / sizeof(uint64_t) - 1) {
+        fprintf(stderr, "[bf_run] error: heatmap too large (%llu addresses)\n",
+                (unsigned long long)newcap);
+        return -1;
+    }
+
+    if (h->want_mem) {
+        nacc = (uint64_t *)calloc(newcap + 1, sizeof(uint64_t));
+        if (nacc == NULL) {
+            fprintf(stderr, "[bf_run] error: out of memory (heatmap %llu addresses)\n",
+                    (unsigned long long)newcap);
+            return -1;
+        }
+    }
+    if (h->want_ptr) {
+        nptr = (uint64_t *)calloc(newcap + 1, sizeof(uint64_t));
+        npd = (uint64_t *)calloc(newcap + 1, sizeof(uint64_t));
+        if (nptr == NULL || npd == NULL) {
+            fprintf(stderr, "[bf_run] error: out of memory (heatmap %llu addresses)\n",
+                    (unsigned long long)newcap);
+            free(nacc);
+            free(nptr);
+            free(npd);
+            return -1;
+        }
+    }
+
+    if (h->cap != 0) {
+        size_t shift = (size_t)(old_lo - new_lo);
+        size_t oldn = h->cap + 1; /* 含差分哨兵 */
+        /* 哨兵代表 old_hi 处的「区间结束」差分，扩张后要搬到新下标，否则
+           新长出来的右侧地址会被错误地继续加 1 */
+        if (nacc != NULL) {
+            memcpy(nacc + shift, h->acc, oldn * sizeof(uint64_t));
+        }
+        if (nptr != NULL) {
+            memcpy(nptr + shift, h->ptr, oldn * sizeof(uint64_t));
+            memcpy(npd + shift, h->pdiff, oldn * sizeof(uint64_t));
+        }
+    }
+    free(h->acc);
+    free(h->ptr);
+    free(h->pdiff);
+    h->acc = nacc;
+    h->ptr = nptr;
+    h->pdiff = npd;
+    h->lo = new_lo;
+    h->cap = newcap;
+    return 0;
+}
+
+/* 记一次「不移动指针的步骤」：ptr_steps 记指针驻留，accesses 记内存访问 */
+static void heat_note(Heat *h, size_t pc, int64_t a, uint64_t ptr_steps,
+                      uint64_t accesses)
+{
+    size_t idx;
+
+    if (h == NULL) {
+        return;
+    }
+    if (h->op_exec != NULL) {
+        h->op_exec[pc]++;
+    }
+    if (ptr_steps == 0 && accesses == 0) {
+        return;
+    }
+    idx = (size_t)(a - h->lo);
+    if (h->acc != NULL && accesses != 0) {
+        h->acc[idx] += accesses;
+    }
+    if (h->ptr != NULL && ptr_steps != 0) {
+        h->ptr[idx] += ptr_steps;
+    }
+}
+
+/* 记一次折叠移动操作：op 执行一次，指针步数落在 [min, max] 整段地址上 */
+static void heat_note_move(Heat *h, size_t pc, int64_t a, int64_t na)
+{
+    if (h == NULL) {
+        return;
+    }
+    if (h->op_exec != NULL) {
+        h->op_exec[pc]++;
+    }
+    if (h->pdiff != NULL && na != a) {
+        int64_t l = (na > a) ? (a + 1) : na;
+        int64_t r = (na > a) ? na : (a - 1);
+        /* 区间 [l, r] 每个地址 +1；r <= lo+cap-1，r+1 最多落在哨兵 cap 上 */
+        h->pdiff[(size_t)(l - h->lo)] += 1;
+        h->pdiff[(size_t)(r + 1 - h->lo)] -= 1;
+    }
+}
+
+/* 把移动步的差分数组前缀和并入 ptr（原地改写，幂等由 pdiff 释放保证） */
+static void heat_finalize(Heat *h)
+{
+    size_t i;
+    uint64_t run = 0;
+
+    if (h == NULL || h->pdiff == NULL) {
+        return;
+    }
+    for (i = 0; i < h->cap; i++) {
+        run += h->pdiff[i];
+        h->ptr[i] += run;
+    }
+    free(h->pdiff);
+    h->pdiff = NULL;
+}
+
+/* log2(v+1) 的 Q16 定点近似（整数运算，避免引入 libm） */
+static uint32_t heat_log_q16(uint64_t v)
+{
+    uint64_t x;
+    uint64_t base;
+    uint64_t frac;
+    uint32_t e = 0;
+
+    if (v == 0) {
+        return 0;
+    }
+    if (v == UINT64_MAX) {
+        return (uint32_t)64 << 16;
+    }
+    x = v + 1;
+    while (x >>= 1) {
+        e++;
+    }
+    base = (uint64_t)1 << e;
+    if (e >= 16) {
+        frac = ((v + 1 - base) >> (e - 16)) & 0xFFFFu;
+    } else {
+        frac = ((v + 1 - base) << (16 - e)) & 0xFFFFu;
+    }
+    return (e << 16) | (uint32_t)frac;
+}
+
+/* 计数 v 归一化到 0..1024 的强度（0 恒为 0，最大值恒为 1024） */
+static uint32_t heat_intensity(uint64_t v, uint64_t vmax)
+{
+    uint32_t lv;
+    uint32_t lm;
+
+    if (v == 0 || vmax == 0) {
+        return 0;
+    }
+    lv = heat_log_q16(v);
+    lm = heat_log_q16(vmax);
+    if (lm == 0 || lv >= lm) {
+        return 1024;
+    }
+    return (uint32_t)(((uint64_t)lv * 1024u + lm / 2) / lm);
+}
+
+/* 暖色渐变：t=0 黑，t=1024 近白 */
+static void heat_color(uint32_t t, unsigned char *r, unsigned char *g,
+                       unsigned char *b)
+{
+    static const int stops[6] = {0, 205, 410, 614, 819, 1024};
+    static const int cr[6] = {0, 48, 158, 230, 255, 255};
+    static const int cg[6] = {0, 10, 10, 60, 178, 255};
+    static const int cb[6] = {0, 110, 150, 30, 0, 225};
+    int i;
+
+    if (t > 1024) {
+        t = 1024;
+    }
+    for (i = 0; i < 5; i++) {
+        if ((int)t <= stops[i + 1]) {
+            int span = stops[i + 1] - stops[i];
+            int d = (int)t - stops[i];
+            *r = (unsigned char)(cr[i] + (cr[i + 1] - cr[i]) * d / span);
+            *g = (unsigned char)(cg[i] + (cg[i + 1] - cg[i]) * d / span);
+            *b = (unsigned char)(cb[i] + (cb[i + 1] - cb[i]) * d / span);
+            return;
+        }
+    }
+    *r = (unsigned char)cr[5];
+    *g = (unsigned char)cg[5];
+    *b = (unsigned char)cb[5];
+}
+
+/* ceil(sqrt(n)) 的整数版本：自动选每行格数，使 n 个格子排成大概正方形 */
+static size_t heat_auto_cols(size_t n)
+{
+    size_t x;
+    size_t y;
+
+    if (n <= 1) {
+        return 1;
+    }
+    /* 牛顿法求 floor(sqrt(n)) */
+    x = n;
+    y = (x + 1) / 2;
+    while (y < x) {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    if ((uint64_t)x * (uint64_t)x < (uint64_t)n) {
+        x++;
+    }
+    return x;
+}
+
+/* cols == 0 表示未指定 --heatmap-width：按 n 自动取近似正方形宽度 */
+static size_t heat_effective_cols(size_t n, size_t cols)
+{
+    return (cols != 0) ? cols : heat_auto_cols(n);
+}
+
+/* 校验热力图尺寸，避免 BMP 头 32 位文件大小溢出 */
+static int heat_check_dims(const char *path, const char *what, size_t n,
+                           size_t cols, size_t *out_rows, size_t *out_row_bytes)
+{
+    size_t rows;
+    size_t row_bytes;
+    uint64_t total;
+
+    if (cols == 0) {
+        fprintf(stderr, "[bf_run] error: invalid heatmap width 0\n");
+        return -1;
+    }
+    rows = (n == 0) ? 1 : (n + cols - 1) / cols;
+    row_bytes = (cols * 3 + 3) & ~(size_t)3;
+    if (cols > (size_t)INT_MAX || rows > (size_t)INT_MAX) {
+        fprintf(stderr, "[bf_run] error: %s heatmap %s too large (%llu cells)\n",
+                what, path, (unsigned long long)n);
+        return -1;
+    }
+    total = (uint64_t)row_bytes * (uint64_t)rows + 54u;
+    if (total > 0xFFFFFFFFu) {
+        fprintf(stderr,
+                "[bf_run] error: %s heatmap %s exceeds 24-bit BMP size limit "
+                "(%llu cells; reduce --heatmap-width or data size)\n",
+                what, path, (unsigned long long)n);
+        return -1;
+    }
+    *out_rows = rows;
+    *out_row_bytes = row_bytes;
+    return 0;
+}
+
+/* 写一格像素：三个字节依次是 BMP 的 B、G、R */
+static void heat_put_pixel(unsigned char *row, size_t col, uint64_t v,
+                           uint64_t vmax)
+{
+    uint32_t t = heat_intensity(v, vmax);
+    unsigned char r;
+    unsigned char g;
+    unsigned char b;
+    heat_color(t, &r, &g, &b);
+    row[col * 3 + 0] = b;
+    row[col * 3 + 1] = g;
+    row[col * 3 + 2] = r;
+}
+
+/* 把一段计数数组（n 个格）按 cols 列回绕写成 24 位 BMP */
+static int heatmap_write_bmp_cells(const char *path, const char *what,
+                                   const uint64_t *cells, size_t n, size_t cols)
+{
+    size_t rows;
+    size_t row_bytes;
+    uint64_t vmax = 0;
+    size_t i;
+    unsigned char *row;
+    FILE *f;
+    size_t r;
+
+    cols = heat_effective_cols(n, cols);
+    for (i = 0; i < n; i++) {
+        if (cells[i] > vmax) {
+            vmax = cells[i];
+        }
+    }
+    if (heat_check_dims(path, what, n, cols, &rows, &row_bytes) != 0) {
+        return -1;
+    }
+    f = fopen(path, "wb");
+    if (f == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot create %s heatmap '%s': %s\n", what,
+                path, strerror(errno));
+        return -1;
+    }
+    if (bmp_write_header(f, (int)cols, (int)rows) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot write BMP header to '%s'\n", path);
+        fclose(f);
+        return -1;
+    }
+    row = (unsigned char *)xmalloc(row_bytes);
+    for (r = rows; r-- > 0;) { /* BMP 自底向上 */
+        size_t base = r * cols;
+        size_t c;
+        memset(row, 0, row_bytes);
+        for (c = 0; c < cols; c++) {
+            size_t idx = base + c;
+            heat_put_pixel(row, c, idx < n ? cells[idx] : 0, vmax);
+        }
+        if (fwrite(row, 1, row_bytes, f) != row_bytes) {
+            fprintf(stderr, "[bf_run] error: cannot write BMP pixels to '%s'\n",
+                    path);
+            free(row);
+            fclose(f);
+            return -1;
+        }
+    }
+    free(row);
+    if (fclose(f) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot close heatmap file '%s'\n", path);
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * 代码热力图：按折叠操作数组**反向流式**遍历原始指令字符，O(1) 额外内存。
+ * 每个操作代表 op_len[k] 个相邻命令字符，值都是 op_exec[k]；从最后一行
+ * （对应命令流末尾）往前填，正好符合 BMP 自底向上的存储顺序。
+ */
+static int heatmap_write_bmp_code(const char *path, const Heat *h, size_t n_cmd,
+                                  size_t cols)
+{
+    size_t rows;
+    size_t row_bytes;
+    uint64_t vmax = 0;
+    size_t k;
+    size_t i;
+    uint64_t rem = 0;
+    uint64_t cur = 0;
+    unsigned char *row;
+    FILE *f;
+    size_t r;
+
+    cols = heat_effective_cols(n_cmd, cols);
+    for (i = 0; i < h->n_ops; i++) {
+        if (h->op_exec[i] > vmax) {
+            vmax = h->op_exec[i];
+        }
+    }
+    if (heat_check_dims(path, "code", n_cmd, cols, &rows, &row_bytes) != 0) {
+        return -1;
+    }
+    f = fopen(path, "wb");
+    if (f == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot create code heatmap '%s': %s\n",
+                path, strerror(errno));
+        return -1;
+    }
+    if (bmp_write_header(f, (int)cols, (int)rows) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot write BMP header to '%s'\n", path);
+        fclose(f);
+        return -1;
+    }
+    row = (unsigned char *)xmalloc(row_bytes);
+    k = h->n_ops;
+    for (r = rows; r-- > 0;) {
+        size_t start = r * cols;
+        size_t valid = 0;
+        size_t p;
+        if (start < n_cmd) {
+            valid = n_cmd - start;
+            if (valid > cols) {
+                valid = cols;
+            }
+        }
+        memset(row, 0, row_bytes);
+        for (p = valid; p-- > 0;) {
+            while (rem == 0) {
+                if (k == 0) {
+                    fprintf(stderr,
+                            "[bf_run] error: internal code heatmap length mismatch\n");
+                    free(row);
+                    fclose(f);
+                    return -1;
+                }
+                k--;
+                cur = h->op_exec[k];
+                rem = h->op_len[k];
+            }
+            rem--;
+            heat_put_pixel(row, p, cur, vmax);
+        }
+        if (fwrite(row, 1, row_bytes, f) != row_bytes) {
+            fprintf(stderr, "[bf_run] error: cannot write BMP pixels to '%s'\n",
+                    path);
+            free(row);
+            fclose(f);
+            return -1;
+        }
+    }
+    free(row);
+    if (fclose(f) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot close heatmap file '%s'\n", path);
+        return -1;
+    }
+    return 0;
+}
+
+/* 写原始计数 TSV（只写已启用的节）；返回 0 成功，-1 失败 */
+static int heat_write_data(const char *path, const Heat *h, int64_t amin,
+                           int64_t amax)
+{
+    FILE *f;
+    size_t i;
+    size_t idx;
+
+    f = fopen(path, "wb");
+    if (f == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot create heatmap data '%s': %s\n", path,
+                strerror(errno));
+        return -1;
+    }
+    if (h->want_code) {
+        fprintf(f, "#code\tindex\texec\n");
+        idx = 0;
+        for (i = 0; i < h->n_ops; i++) {
+            uint32_t j;
+            for (j = 0; j < h->op_len[i]; j++) {
+                if (fprintf(f, "%llu\t%llu\n", (unsigned long long)idx++,
+                            (unsigned long long)h->op_exec[i]) < 0) {
+                    goto io_fail;
+                }
+            }
+        }
+    }
+    if (h->want_mem && h->acc != NULL) {
+        fprintf(f, "#memory\taddr\taccesses\n");
+        for (i = 0; i < (size_t)(amax - amin + 1); i++) {
+            int64_t addr = amin + (int64_t)i;
+            size_t at = (size_t)(addr - h->lo);
+            if (fprintf(f, "%lld\t%llu\n", (long long)addr,
+                        (unsigned long long)h->acc[at]) < 0) {
+                goto io_fail;
+            }
+        }
+    }
+    if (h->want_ptr && h->ptr != NULL) {
+        fprintf(f, "#pointer\taddr\tsteps\n");
+        for (i = 0; i < (size_t)(amax - amin + 1); i++) {
+            int64_t addr = amin + (int64_t)i;
+            size_t at = (size_t)(addr - h->lo);
+            if (fprintf(f, "%lld\t%llu\n", (long long)addr,
+                        (unsigned long long)h->ptr[at]) < 0) {
+                goto io_fail;
+            }
+        }
+    }
+    if (fclose(f) != 0) {
+        fprintf(stderr, "[bf_run] error: cannot close heatmap data '%s'\n", path);
+        return -1;
+    }
+    return 0;
+
+io_fail:
+    fprintf(stderr, "[bf_run] error: failed writing heatmap data '%s'\n", path);
+    fclose(f);
+    return -1;
+}
+
+static void heat_free(Heat *h)
+{
+    free(h->op_exec);
+    free(h->op_len);
+    free(h->acc);
+    free(h->ptr);
+    free(h->pdiff);
+    memset(h, 0, sizeof(*h));
+}
+
+/* ==========================================================================
  * 10. 运行期统计
  * ========================================================================== */
 
@@ -2311,7 +2935,8 @@ typedef enum {
     STOP_LIMIT, /* 超过 --max-steps → 退出码 3 */
     STOP_TAPE,  /* 磁带越界 / 分配失败 → 退出码 1 */
     STOP_IO,    /* 输入输出错误 → 退出码 1 */
-    STOP_SNAP   /* 快照写盘失败 → 退出码 1 */
+    STOP_SNAP,  /* 快照写盘失败 → 退出码 1 */
+    STOP_HEAT   /* 热力图计数内存分配失败 → 退出码 1 */
 } StopReason;
 
 typedef struct {
@@ -2350,17 +2975,24 @@ typedef struct {
     const char *dump_path;
     const char *snapshot_dir;  /* NULL = 不快照 */
     const char *pixel_bmp;     /* NULL = 不写 BMP */
+    const char *heat_code;     /* 代码执行次数热力图 BMP；NULL = 关闭 */
+    const char *heat_mem;      /* 内存访问热力图 BMP */
+    const char *heat_ptr;      /* 内存指针热力图 BMP */
+    const char *heat_data;     /* 原始计数 TSV */
+    char *heat_dir;            /* --heatmap 默认输出目录（堆分配，可 NULL） */
     uint64_t prog_bytes;       /* 程序文件字节数（统计用） */
     uint64_t max_steps;        /* 0 = 无限 */
     uint64_t snapshot_every;   /* 每多少个磁带写操作拍一张；0 = 关闭 */
     uint64_t pixel_every;      /* 每多少个磁带写操作刷新一次 */
     int64_t pixel_base;        /* 像素 0 对应的磁带地址 */
+    size_t heat_width;         /* 热力图每行格数；0 = 自动≈正方形 */
     size_t max_tape;           /* 0 = 不限制 */
     int fold;                  /* 1 = 折叠（默认） */
     int quiet;
     int stats_json;
     int check_only;
     int allow_negative;
+    int heatmap_all;           /* --heatmap：默认在 <程序名>_heatmap/ 写三张 */
     int pixel;                 /* 1 = 启用像素视图 */
     int pixel_window;
     int pixel_cols;
@@ -2403,6 +3035,23 @@ static void usage(FILE *f)
         "      --pixel-bmp FILE  write the pixel view to FILE as a 24-bit BMP on exit\n"
         "      --pixel-base N    tape address of the first byte shown (default 0)\n"
         "      --pixel-every N   refresh every N tape-write ops (default 1000000)\n"
+        "      --heatmap         enable code + memory + pointer heatmaps; default\n"
+        "                        outputs go to <program-stem>_heatmap/ next to the\n"
+        "                        program (code.bmp, memory.bmp, pointer.bmp)\n"
+        "      --heatmap-code FILE\n"
+        "                        at exit write a code execution-count heatmap BMP\n"
+        "                        (one cell per original BF command character)\n"
+        "      --heatmap-mem FILE\n"
+        "                        at exit write a memory access-count heatmap BMP\n"
+        "                        (one cell per tape address touched by + - . , [ ])\n"
+        "      --heatmap-ptr FILE\n"
+        "                        at exit write a pointer-position heatmap BMP\n"
+        "                        (steps spent with the data pointer at each address)\n"
+        "      --heatmap-width N  cells per heatmap row (default auto: roughly\n"
+        "                        square, width = ceil(sqrt(cells)))\n"
+        "      --heatmap-data FILE\n"
+        "                        at exit write raw heatmap counts as TSV\n"
+        "                        (sections for enabled heatmaps)\n"
         "      --stats-json      print run statistics as JSON on stderr\n"
         "      --quiet           suppress human-readable statistics (--stats-json\n"
         "                        still emits its JSON line when explicitly given)\n"
@@ -2441,7 +3090,8 @@ static void usage(FILE *f)
         "  bf_run --no-fold --quiet prog.bf\n"
         "  bf_run build/md5.bfc input.bin      # compressed, same steps\n"
         "  bf_run --pixel 64x32 --pixel-window --pixel-every 500000 prog.bf\n"
-        "  bf_run --pixel 128x64 --pixel-window --pixel-bmp mem.bmp prog.bf\n",
+        "  bf_run --pixel 128x64 --pixel-window --pixel-bmp mem.bmp prog.bf\n"
+        "  bf_run --heatmap prog.bf   # -> prog_heatmap/{code,memory,pointer}.bmp\n",
         f);
 }
 
@@ -2500,6 +3150,7 @@ static void parse_args(int argc, char **argv, Config *cfg)
     cfg->fold = 1;
     cfg->pixel_every = PIXEL_DEFAULT_EVERY;
     cfg->pixel_base = 0;
+    cfg->heat_width = 0; /* 0 = 自动选每行格数，使图像大概呈正方形 */
 
     for (i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -2526,6 +3177,10 @@ static void parse_args(int argc, char **argv, Config *cfg)
         }
         if (strcmp(arg, "--allow-negative") == 0) {
             cfg->allow_negative = 1;
+            continue;
+        }
+        if (strcmp(arg, "--heatmap") == 0) {
+            cfg->heatmap_all = 1;
             continue;
         }
         if (strcmp(arg, "--pixel-window") == 0) {
@@ -2569,6 +3224,31 @@ static void parse_args(int argc, char **argv, Config *cfg)
             }
             cfg->pixel_every = n;
             cfg->pixel = 1;
+            continue;
+        }
+        if ((v = opt_value(arg, "--heatmap-code", argc, argv, &i)) != NULL) {
+            cfg->heat_code = v;
+            continue;
+        }
+        if ((v = opt_value(arg, "--heatmap-mem", argc, argv, &i)) != NULL) {
+            cfg->heat_mem = v;
+            continue;
+        }
+        if ((v = opt_value(arg, "--heatmap-ptr", argc, argv, &i)) != NULL) {
+            cfg->heat_ptr = v;
+            continue;
+        }
+        if ((v = opt_value(arg, "--heatmap-data", argc, argv, &i)) != NULL) {
+            cfg->heat_data = v;
+            continue;
+        }
+        if ((v = opt_value(arg, "--heatmap-width", argc, argv, &i)) != NULL) {
+            uint64_t n = parse_u64(v, "--heatmap-width");
+            if (n == 0 || n > 1000000) {
+                die(1, "--heatmap-width must be in 1..1000000 (got %llu)",
+                    (unsigned long long)n);
+            }
+            cfg->heat_width = (size_t)n;
             continue;
         }
         if ((v = opt_value(arg, "-o", argc, argv, &i)) != NULL ||
@@ -2636,6 +3316,60 @@ static void parse_args(int argc, char **argv, Config *cfg)
         cfg->input_path = pos[1];
     }
 
+    /*
+     * --heatmap：一键开启三项热力图。默认输出目录是程序文件同级的
+     * <去扩展名程序名>_heatmap/；用户显式给出的 --heatmap-* 路径优先。
+     */
+    if (cfg->heatmap_all) {
+        const char *p = cfg->prog_path;
+        const char *base = p;
+        const char *dot = NULL;
+        const char *q;
+        size_t prefix_len;
+        size_t stem_len;
+        size_t dir_len;
+        char *dir;
+        static const char suffix[] = "_heatmap";
+
+        for (q = p; *q != '\0'; q++) {
+            if (*q == '/' || *q == '\\') {
+                base = q + 1;
+            }
+        }
+        for (q = base; *q != '\0'; q++) {
+            if (*q == '.') {
+                dot = q;
+            }
+        }
+        prefix_len = (size_t)(base - p);
+        stem_len = (dot != NULL && dot > base) ? (size_t)(dot - base) : strlen(base);
+        dir_len = prefix_len + stem_len + strlen(suffix);
+        dir = (char *)xmalloc(dir_len + 1);
+        memcpy(dir, p, prefix_len);
+        memcpy(dir + prefix_len, base, stem_len);
+        memcpy(dir + prefix_len + stem_len, suffix, strlen(suffix) + 1);
+        cfg->heat_dir = dir;
+
+        if (cfg->heat_code == NULL) {
+            size_t n = dir_len + 1 + sizeof("code.bmp");
+            char *path = (char *)xmalloc(n);
+            snprintf(path, n, "%s/code.bmp", dir);
+            cfg->heat_code = path;
+        }
+        if (cfg->heat_mem == NULL) {
+            size_t n = dir_len + 1 + sizeof("memory.bmp");
+            char *path = (char *)xmalloc(n);
+            snprintf(path, n, "%s/memory.bmp", dir);
+            cfg->heat_mem = path;
+        }
+        if (cfg->heat_ptr == NULL) {
+            size_t n = dir_len + 1 + sizeof("pointer.bmp");
+            char *path = (char *)xmalloc(n);
+            snprintf(path, n, "%s/pointer.bmp", dir);
+            cfg->heat_ptr = path;
+        }
+    }
+
     /* 快照的两个选项必须同时给出：只有频率没有目录无处可写，只有目录没有
        频率则永远不触发。与其猜一个默认值，不如要求调用方把话说清楚。 */
     if (cfg->snapshot_every != 0 && cfg->snapshot_dir == NULL) {
@@ -2661,6 +3395,26 @@ static void parse_args(int argc, char **argv, Config *cfg)
         if (cfg->pixel_bmp != NULL && cfg->pixel_bmp[0] == '\0') {
             die(1, "--pixel-bmp must not be empty");
         }
+    }
+
+    /* 热力图：路径不能为空；--heatmap-data 必须配合至少一个热力图 */
+    if (cfg->heat_code != NULL && cfg->heat_code[0] == '\0') {
+        die(1, "--heatmap-code path must not be empty");
+    }
+    if (cfg->heat_mem != NULL && cfg->heat_mem[0] == '\0') {
+        die(1, "--heatmap-mem path must not be empty");
+    }
+    if (cfg->heat_ptr != NULL && cfg->heat_ptr[0] == '\0') {
+        die(1, "--heatmap-ptr path must not be empty");
+    }
+    if (cfg->heat_data != NULL && cfg->heat_data[0] == '\0') {
+        die(1, "--heatmap-data path must not be empty");
+    }
+    if (cfg->heat_data != NULL && cfg->heat_code == NULL && cfg->heat_mem == NULL &&
+        cfg->heat_ptr == NULL) {
+        die(1,
+            "--heatmap-data requires at least one of --heatmap-code, "
+            "--heatmap-mem, --heatmap-ptr");
     }
 }
 
@@ -2713,7 +3467,7 @@ static uint64_t transfer_loop(const Op *ip, size_t count, unsigned char *cell,
 
 static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tape,
                        OutBuf *ob, FILE *in, RunStats *st, Snapper *snap,
-                       PixelView *pix)
+                       PixelView *pix, Heat *prof)
 {
     double t0;
     size_t pc = 0;
@@ -2748,6 +3502,13 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
     cap = tape->cap;
     lo = tape->lo;
     off = (size_t)(0 - lo);
+
+    if (prof != NULL && (prof->want_mem || prof->want_ptr)) {
+        if (heat_grow(prof, 0) != 0) {
+            st->stop = STOP_HEAT;
+            return 1;
+        }
+    }
 
     t0 = now_seconds();
 
@@ -2840,6 +3601,9 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
                 steps += cnt;
                 wops += cnt;
             }
+            if (prof != NULL) {
+                heat_note(prof, pc, a, cnt, cnt);
+            }
             dispatched++;
             pc++;
             if (steps > max_steps) {
@@ -2875,6 +3639,18 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
                 lo = tape->lo;
                 off = (size_t)(na - lo);
             }
+            if (prof != NULL && (prof->want_mem || prof->want_ptr)) {
+                if (prof->cap == 0 || na < prof->lo ||
+                    na >= prof->lo + (int64_t)prof->cap) {
+                    if (heat_grow(prof, na) != 0) {
+                        st->stop = STOP_HEAT;
+                        goto stop_loop;
+                    }
+                }
+            }
+            if (prof != NULL) {
+                heat_note_move(prof, pc, a, na);
+            }
             a = na;
             if (a < amin) {
                 amin = a;
@@ -2900,6 +3676,9 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
             }
             ob->buf[ob->len++] = mem[off];
             ob->total++;
+            if (prof != NULL) {
+                heat_note(prof, pc, a, 1, 1);
+            }
             steps++;
             dispatched++;
             pc++;
@@ -2916,6 +3695,9 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
              */
             int ch = pixel_getc(pix, in);
             mem[off] = (unsigned char)((ch < 0) ? 0 : ch);
+            if (prof != NULL) {
+                heat_note(prof, pc, a, 1, 1);
+            }
             steps++;
             dispatched++;
             wops++; /* ',' 写当前单元，算一个磁带写操作 */
@@ -2930,8 +3712,10 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
         }
         case OP_JZ:
             /* 像素视图必须逐操作执行：transfer_loop 把整个循环折叠成一次
-               派发，跳过了中间的磁带状态，画面上就看不到循环内部的演化。 */
-            if (cfg->fold && snap == NULL && pix == NULL && mem[off] > 1) {
+               派发，跳过了中间的磁带状态，画面上就看不到循环内部的演化。
+               热力图同理：需要逐操作精确记数，因此同样禁用该快速路径。 */
+            if (cfg->fold && snap == NULL && pix == NULL && prof == NULL &&
+                mem[off] > 1) {
                 uint64_t cost = transfer_loop(ip, (size_t)ip->v - pc, mem + off,
                                               amin - a, amax - a, max_steps - steps);
                 if (cost) {
@@ -2942,6 +3726,9 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
                 }
             }
             /* '[' ：单元为 0 就跳到匹配 ']' 之后 */
+            if (prof != NULL) {
+                heat_note(prof, pc, a, 1, 1);
+            }
             if (mem[off] == 0) {
                 pc = (size_t)ip->v;
             } else {
@@ -2956,6 +3743,9 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
             break;
         case OP_JNZ:
             /* ']' ：单元非 0 就跳回匹配 '[' 的下一条（循环体开头） */
+            if (prof != NULL) {
+                heat_note(prof, pc, a, 1, 1);
+            }
             if (mem[off] != 0) {
                 pc = (size_t)ip->v;
             } else {
@@ -3020,6 +3810,8 @@ stop_loop:
                 "(--snapshot-dir '%s')\n",
                 (unsigned long long)snap->count, snap->dir);
         rc = 1;
+    } else if (st->stop == STOP_HEAT) {
+        rc = 1; /* 具体原因已由 heat_grow 打印 */
     } else if (st->stop == STOP_TAPE) {
         rc = 1;
     }
@@ -3136,7 +3928,10 @@ static void print_stats(const Config *cfg, const ParseInfo *pi, const RunStats *
                            ? "max_steps"
                            : (st->stop == STOP_TAPE
                                   ? "tape"
-                                  : (st->stop == STOP_SNAP ? "snapshot" : "io"))));
+                                  : (st->stop == STOP_SNAP
+                                         ? "snapshot"
+                                         : (st->stop == STOP_HEAT ? "heatmap"
+                                                                  : "io")))));
         return;
     }
 
@@ -3231,6 +4026,8 @@ int main(int argc, char **argv)
     Snapper *snap_p = NULL;
     PixelView pix;
     PixelView *pix_p = NULL;
+    Heat heat;
+    Heat *heat_p = NULL;
     FILE *outf = stdout;
     FILE *inf = stdin;
     double t_load0;
@@ -3246,6 +4043,14 @@ int main(int argc, char **argv)
 #endif
 
     parse_args(argc, argv, &cfg);
+
+    memset(&heat, 0, sizeof(heat));
+    if (cfg.heat_code != NULL || cfg.heat_mem != NULL || cfg.heat_ptr != NULL) {
+        heat.want_code = (cfg.heat_code != NULL);
+        heat.want_mem = (cfg.heat_mem != NULL);
+        heat.want_ptr = (cfg.heat_ptr != NULL);
+        heat_p = &heat;
+    }
 
     /* ---- 载入程序 ---- */
     t_load0 = now_seconds();
@@ -3307,13 +4112,25 @@ int main(int argc, char **argv)
     if (pi.max_depth > 0) {
         bstack = (int32_t *)xmalloc((size_t)pi.max_depth * sizeof(int32_t));
     }
+    heat.n_ops = pi.n_ops;
+    if (heat_p != NULL && heat.want_code) {
+        if (pi.n_ops > 0) {
+            heat.op_len = (uint32_t *)xmalloc(pi.n_ops * sizeof(uint32_t));
+            memset(heat.op_len, 0, pi.n_ops * sizeof(uint32_t));
+            heat.op_exec = (uint64_t *)calloc(pi.n_ops, sizeof(uint64_t));
+            if (heat.op_exec == NULL) {
+                die(1, "out of memory (code heatmap: %llu ops)",
+                    (unsigned long long)pi.n_ops);
+            }
+        }
+    }
     /*
      * 第二遍要从头再读一次源码。先把第一遍持有的资源放掉（`.bfc` 那块
      * RLE 缓冲），再重开 —— 否则两次解压的缓冲会叠加，白白多占几十 MB。
      */
     src_close(&src);
     src_open(&src, blob.data, blob.size);
-    build_program(&src, cfg.fold, ops, pi.n_ops, bstack);
+    build_program(&src, cfg.fold, ops, pi.n_ops, bstack, heat.op_len);
     if (bstack != NULL) {
         free(bstack);
         bstack = NULL;
@@ -3323,6 +4140,14 @@ int main(int argc, char **argv)
     /* 程序正文已经不需要了：几百 MB 的映射立刻还给系统 */
     src_close(&src);
     blob_free(&blob);
+
+    /* --heatmap 的默认输出目录尽早建好：别等跑完几十分钟才报目录错误 */
+    if (cfg.heatmap_all && cfg.heat_dir != NULL) {
+        if (mkdir_p(cfg.heat_dir) != 0) {
+            die(1, "cannot create heatmap directory '%s': %s", cfg.heat_dir,
+                strerror(errno));
+        }
+    }
 
     /* ---- 准备输入输出 ---- */
     if (cfg.output_path != NULL) {
@@ -3394,7 +4219,8 @@ int main(int argc, char **argv)
     }
 
     /* ---- 执行 ---- */
-    exit_code = run_program(&cfg, ops, pi.n_ops, &tape, &ob, inf, &st, snap_p, pix_p);
+    exit_code = run_program(&cfg, ops, pi.n_ops, &tape, &ob, inf, &st, snap_p, pix_p,
+                            heat_p);
 
     /* ---- 收尾：刷新输出 ---- */
     if (ob_flush(&ob) != 0 && exit_code == 0) {
@@ -3407,6 +4233,65 @@ int main(int argc, char **argv)
         if (dump_tape(&tape, st.min_addr, st.max_addr, cfg.dump_path) != 0) {
             if (exit_code == 0) {
                 exit_code = 1;
+            }
+        }
+    }
+
+    /* ---- 可选：热力图收尾（合并指针差分，写 BMP / TSV） ---- */
+    if (heat_p != NULL) {
+        int heat_err = 0;
+        heat_finalize(heat_p);
+        if (cfg.heat_code != NULL) {
+            if (heatmap_write_bmp_code(cfg.heat_code, heat_p, pi.n_cmd,
+                                       cfg.heat_width) != 0) {
+                heat_err = 1;
+            }
+        }
+        if (cfg.heat_mem != NULL && heat_p->cap != 0) {
+            size_t span = (size_t)(st.max_addr - st.min_addr + 1);
+            const uint64_t *cells =
+                heat_p->acc + (size_t)(st.min_addr - heat_p->lo);
+            if (heatmap_write_bmp_cells(cfg.heat_mem, "memory", cells, span,
+                                        cfg.heat_width) != 0) {
+                heat_err = 1;
+            }
+        }
+        if (cfg.heat_ptr != NULL && heat_p->cap != 0) {
+            size_t span = (size_t)(st.max_addr - st.min_addr + 1);
+            const uint64_t *cells =
+                heat_p->ptr + (size_t)(st.min_addr - heat_p->lo);
+            if (heatmap_write_bmp_cells(cfg.heat_ptr, "pointer", cells, span,
+                                        cfg.heat_width) != 0) {
+                heat_err = 1;
+            }
+        }
+        if (cfg.heat_data != NULL) {
+            if (heat_write_data(cfg.heat_data, heat_p, st.min_addr, st.max_addr) !=
+                0) {
+                heat_err = 1;
+            }
+        }
+        if (heat_err != 0 && exit_code == 0) {
+            exit_code = 1;
+        }
+        if (!cfg.quiet && !cfg.stats_json) {
+            if (cfg.heat_code != NULL) {
+                fprintf(stderr,
+                        "[bf_run] heatmap   : code %llu commands -> '%s'\n",
+                        (unsigned long long)pi.n_cmd, cfg.heat_code);
+            }
+            if (cfg.heat_mem != NULL) {
+                fprintf(stderr, "[bf_run] heatmap   : memory %lld..%lld -> '%s'\n",
+                        (long long)st.min_addr, (long long)st.max_addr,
+                        cfg.heat_mem);
+            }
+            if (cfg.heat_ptr != NULL) {
+                fprintf(stderr, "[bf_run] heatmap   : pointer %lld..%lld -> '%s'\n",
+                        (long long)st.min_addr, (long long)st.max_addr,
+                        cfg.heat_ptr);
+            }
+            if (cfg.heat_data != NULL) {
+                fprintf(stderr, "[bf_run] heatmap   : data -> '%s'\n", cfg.heat_data);
             }
         }
     }
@@ -3437,6 +4322,9 @@ int main(int argc, char **argv)
     /* ---- 清理 ---- */
     if (snap_p != NULL) {
         snap_close(snap_p);
+    }
+    if (heat_p != NULL) {
+        heat_free(heat_p);
     }
     free(ob.buf);
     free(tape.mem);

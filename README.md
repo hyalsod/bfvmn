@@ -35,7 +35,7 @@ demo.c                       示例：循环 + 函数调用 + printf
 examples/                    md5.c（真实程序）、vm_stdio.h（精简 I/O）
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
-  bf_run.c                   解释器：折叠优化、步数统计、磁带转储、快照、像素视图
+  bf_run.c                   解释器：折叠优化、步数统计、磁带转储、快照、像素视图、热力图
   bfc.py                     .bfc 压缩格式的编码器（解码器在 bf_run.c 里）
 
 stage1/                      三磁带 32 位 BF + 字级运算
@@ -203,6 +203,43 @@ scale×scale 个屏幕方格），所以放大后是干净的色块，不会被�
 
 > 终端逐字符渲染已移除：颜色在多数控制台里不可靠、分辨率也太低，实际没法看。
 > 要看实时画面请用 `--pixel-window`。
+
+### 热力图（代码 / 内存访问 / 内存指针）
+
+运行结束时把统计写成 24 位 BMP。最简用法是直接 `--heatmap`：一次开启三项，
+默认输出到程序同级的 `<程序名去扩展名>_heatmap/` 目录：
+
+```powershell
+.\build\bf_run.exe --heatmap build/md5.bfc
+# 生成 build/md5_heatmap/{code.bmp, memory.bmp, pointer.bmp}
+```
+
+需要自定路径时可用单独选项：
+
+```powershell
+.\build\bf_run.exe --heatmap-code build/code.bmp `
+                   --heatmap-mem  build/mem.bmp  `
+                   --heatmap-ptr  build/ptr.bmp  `
+                   --heatmap-data build/heat.tsv big.bf
+```
+
+- `--heatmap`：一键启用代码/内存/指针三张热力图；默认目录
+  `<程序文件名去掉扩展名>_heatmap/`，文件名为 `code.bmp`、`memory.bmp`、
+  `pointer.bmp`。显式给出的 `--heatmap-code` 等路径优先。
+- `--heatmap-code`：每个**原始 BF 指令字符**的执行次数（折叠游程展开后与
+  `--no-fold` 完全一致）。
+- `--heatmap-mem`：每个磁带地址被 `+ - . , [ ]` 访问的次数（`>` `<` 移动不计）。
+- `--heatmap-ptr`：每一步执行后数据指针所在的地址（移动记目的地，所有地址
+  计数之和恒等于总步数）。
+- `--heatmap-data`：把已启用统计的原始计数写成 TSV（`#code` / `#memory` /
+  `#pointer` 节），方便精确分析。`--heatmap-code` 等可单独使用。
+- `--heatmap-width N`：每行格数；**不指定时自动取 `ceil(sqrt(格数))`**，
+  让每张图大致呈正方形（最后一行不足补黑）。图像颜色为 log 归一化的暖色
+  渐变：黑→紫→红→橙→近白。
+
+热力图计数与折叠无关：折叠与 `--no-fold` 生成的 TSV 和 BMP 逐字节相同。
+计数数组按已覆盖地址区间几何增长（支持负地址）；折叠移动用差分数组做区间
+加，长距离移动仍是 O(1)。
 
 ### 逐层验证
 
