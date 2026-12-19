@@ -682,8 +682,11 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
 .seg-desc{color:#cbd5e1;font-size:11.8px;line-height:1.5;min-width:0;word-break:break-word}
 .seg-micro{text-align:right;font-family:var(--mono);font-size:11px;color:#cbd5e1;line-height:1.5}
 .seg-micro span{display:block;font-size:10px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.side{position:sticky;top:76px;display:flex;flex-direction:column;gap:14px;min-width:0}
-.side .panel{margin-bottom:0}
+.side{position:sticky;top:76px;display:flex;flex-direction:column;gap:14px;min-width:0;max-height:calc(100vh - 92px);overflow-y:auto;overscroll-behavior:contain;padding-right:4px;scrollbar-width:thin;scrollbar-color:rgba(148,163,184,.38) transparent}
+.side::-webkit-scrollbar{width:8px}
+.side::-webkit-scrollbar-thumb{background:rgba(148,163,184,.32);border-radius:99px}
+.side::-webkit-scrollbar-track{background:transparent}
+.side .panel{margin-bottom:0;flex:0 0 auto}
 .detail{padding:14px}
 .detail-empty{color:var(--muted);font-size:12.5px;line-height:1.75}
 .detail-title{font-family:var(--mono);font-size:14.5px;font-weight:700;color:#f8fafc;word-break:break-word;line-height:1.5}
@@ -710,7 +713,7 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
 .foot{margin-top:18px;color:var(--faint);font-size:11px;text-align:center}
 @media (max-width:1150px){
   .layout{grid-template-columns:1fr}
-  .side{position:static}
+  .side{position:static;max-height:none;overflow:visible;padding-right:0}
   .guide-grid{grid-template-columns:1fr}
   .cards{grid-template-columns:repeat(2,1fr)}
 }
@@ -1213,6 +1216,8 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
       document.getElementById('detailSub').textContent =
         (p ? p.label : '') + ' · 片段 #' + seg.id;
     }
+    const sideEl = document.querySelector('.side');
+    if (sideEl) sideEl.scrollTop = 0;
   }
   partsEl.addEventListener('click', evt => {
     const row = evt.target.closest('.seg-row[data-sid]');
