@@ -22,30 +22,92 @@ class BFError(Exception):
     pass
 
 
-class BF:
-    """Brainfuck 代码缓冲 + 绝对磁头位置追踪。"""
+# 单字节重复串（add/at 等热路径高频使用）
+_PLUS = [b"+" * i for i in range(129)]
+_MINUS = [b"-" * i for i in range(128)]
+_PLUS_S = ["+" * i for i in range(129)]
+_MINUS_S = ["-" * i for i in range(128)]
 
-    def __init__(self, strict: bool = True):
-        self.parts: list[str] = []
+
+class BF:
+    """Brainfuck 代码缓冲 + 绝对磁头位置追踪。
+
+    两套内部缓冲，对外行为一致：
+
+    - **普通模式**（无 sink）：输出累积进 `bytearray`，而不是「字符串碎片
+      列表」—— 上千万次 `_emit` 不会制造上千万个 Python 对象。`code()`
+      再解码成 str（仅测试/小输出用）。
+    - **流式模式**（传入 sink）：用短字符串列表攒到 `chunk_size`（默认
+      1 MiB），一次 join+encode 后交给 sink（如流式 LZMA 压缩器）并清空。
+      全程不保留完整 BF 文本，峰值内存只与块大小和压缩器状态有关；热路径
+      就是 `list.append`，比普通模式还快。
+
+    sink 必须同步消费传入的 bytes；`flush()` 把最后不足一块的部分送出。
+    """
+
+    def __init__(self, strict: bool = True, sink=None,
+                 chunk_size: int = 1 << 20):
+        self._stream = sink is not None
+        self._sink = sink
+        self._chunk_size = chunk_size
+        if self._stream:
+            self._parts: list[str] = []
+            self._pending = 0
+            self._emit = self._emit_stream
+        else:
+            self._buf = bytearray()
+            self._enc_cache: dict[str, bytes] = {}
+            self._move_cache: dict[int, bytes] = {}
+            self._emit = self._emit_buf
         self.pos = 0
         self.strict = strict
         self.max_addr = 0
-        self.n_cmds = 0          # 生成的指令字符数（用于成本统计）
+        self.n_cmds = 0          # 已输出的指令字节数（流式时含已 flush 的块）
 
     # ---------------- 输出 ----------------
+    def code_bytes(self) -> bytes:
+        if self._stream:
+            raise BFError("流式输出模式不能取完整 code，请使用 flush()")
+        return bytes(self._buf)
+
     def code(self) -> str:
-        return "".join(self.parts)
+        return self.code_bytes().decode("ascii")
+
+    def _flush_stream(self) -> None:
+        if self._parts:
+            data = "".join(self._parts).encode("ascii")
+            self._parts.clear()
+            self.n_cmds += self._pending
+            self._pending = 0
+            self._sink(data)
+
+    def flush(self) -> None:
+        """流式模式下把缓冲区剩余部分交给 sink；可重复调用。"""
+        if self._stream:
+            self._flush_stream()
 
     def __str__(self) -> str:
         return self.code()
 
     def __len__(self) -> int:
-        return sum(len(p) for p in self.parts)
+        return self.n_cmds + self._pending if self._stream else len(self._buf)
 
-    def _emit(self, s: str) -> None:
+    def _emit_stream(self, s: str) -> None:
         if s:
-            self.parts.append(s)
-            self.n_cmds += len(s)
+            self._parts.append(s)
+            self._pending += len(s)
+            if self._pending >= self._chunk_size:
+                self._flush_stream()
+
+    def _emit_buf(self, s: str) -> None:
+        if not s:
+            return
+        b = self._enc_cache.get(s)
+        if b is None:
+            b = s.encode("ascii")
+            self._enc_cache[s] = b
+        self._buf.extend(b)
+        self.n_cmds += len(b)
 
     # ---------------- 基础 ----------------
     def raw(self, s: str) -> "BF":
@@ -58,11 +120,34 @@ class BF:
             raise BFError(f"磁头移到负地址 {p}")
         d = p - self.pos
         if d > 0:
-            self._emit(">" * d)
+            if self._stream:
+                self._parts.append(">" * d)
+                self._pending += d
+                if self._pending >= self._chunk_size:
+                    self._flush_stream()
+            else:
+                mv = self._move_cache.get(d)
+                if mv is None:
+                    mv = b">" * d
+                    self._move_cache[d] = mv
+                self._buf.extend(mv)
+                self.n_cmds += d
             if p > self.max_addr:
                 self.max_addr = p
         elif d < 0:
-            self._emit("<" * (-d))
+            n = -d
+            if self._stream:
+                self._parts.append("<" * n)
+                self._pending += n
+                if self._pending >= self._chunk_size:
+                    self._flush_stream()
+            else:
+                mv = self._move_cache.get(d)
+                if mv is None:
+                    mv = b"<" * n
+                    self._move_cache[d] = mv
+                self._buf.extend(mv)
+                self.n_cmds += n
         self.pos = p
         return self
 
@@ -79,7 +164,19 @@ class BF:
             return self
         self.at(p)
         n &= 0xFF
-        self._emit("+" * n if n <= 128 else "-" * (256 - n))
+        if n <= 128:
+            if self._stream:
+                self._emit(_PLUS_S[n])
+            else:
+                self._buf.extend(_PLUS[n])
+                self.n_cmds += n
+        else:
+            k = 256 - n
+            if self._stream:
+                self._emit(_MINUS_S[k])
+            else:
+                self._buf.extend(_MINUS[k])
+                self.n_cmds += k
         return self
 
     def setv(self, p: int, n: int) -> "BF":

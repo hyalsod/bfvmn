@@ -296,7 +296,7 @@ python compiler.py examples/boundary_stack_deep.c --entry main_ --run
 # 900150983cd24fb0d6963f7d28e17f72
 ```
 
-压缩后 `.bfc` 约 1.2 MB，对应 BF 文本约 93 MB、输入 `abc` 约 558 亿步。
+压缩后 `.bfc` 约 161 KB，对应 BF 文本约 76 MB、输入 `abc` 约 558 亿步。
 
 ### md5_core.c —— MD5 压缩函数内核
 

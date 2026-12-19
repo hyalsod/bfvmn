@@ -225,11 +225,11 @@
  *     | LZMA1 裸流（无 13 字节 .lzma 头，带结束标记；长度由头部给）       |
  *     +--------------------------------------------------------------+
  *
- *   LZMA 是 7-Zip 的核心压缩算法，压缩率比 LZ4 高一个数量级：md5.bf
- *   （93,327,634 字节）压到约 103 KB（0.110%），而 LZ4 是 1.23 MB（1.32%）。
- *   编码端在 Python 侧用标准库 lzma（FORMAT_RAW + FILTER_LZMA1，preset 6、
- *   8 MiB 字典）；解码端是随仓库的 7-Zip LZMA SDK LzmaDec.c（Public domain，
- *   见 stage0/lzma/），同样只解不压。
+ *   LZMA 是 7-Zip 的核心压缩算法，压缩率比 LZ4 高：md5 的 BF 文本
+ *   （76,544,422 字节）压到约 161 KB（0.211%），而 LZ4 约 1.3%。编码端
+ *   在 Python 侧用标准库 lzma（FORMAT_RAW + FILTER_LZMA1，preset 3、
+ *   1 MiB 字典，流式写入）；解码端是随仓库的 7-Zip LZMA SDK LzmaDec.c
+ *   （Public domain，见 stage0/lzma/），同样只解不压。
  *
  *   文件头第 8..16 字节记录原始长度，解码时要求 LZMA 流正常读到结束标记且
  *   产出长度与之一致，否则报「文件损坏」。没有这道校验，一个被截断的 .bfc
@@ -552,8 +552,8 @@ static void blob_free(Blob *b)
  * 没有中间编码层。
  *
  * 加载就是一次 LZMA 解压：得到原始 BF 文本，之后走与 .bf 完全相同的路径。
- * 相比早先的 LZ4 版本，压缩产物从约 1.3% 降到约 0.11%（再小 12 倍）；
- * 编码端是 Python 标准库 lzma 一次调用，解码端是 7-Zip LZMA SDK。
+ * 相比早先的 LZ4 版本，压缩产物从约 1.3% 降到约 0.2%；编码端是 Python
+ * 标准库 lzma 流式写入，解码端是 7-Zip LZMA SDK。
  */
 
 #define BFC_HEADER_SIZE 24

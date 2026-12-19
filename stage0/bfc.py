@@ -14,17 +14,21 @@
       LZMA1 裸流（FORMAT_RAW + FILTER_LZMA1，没有 13 字节 .lzma 头，
       带结束标记；原始长度由头部给）
 
-为什么从 LZ4 换成 LZMA：
+压缩参数（preset 3，1 MiB 字典）：
 
-  LZ4 压 md5.bf（93,327,634 字节）得到 1,234,103 字节（1.32%）；
-  换成 7-Zip 的 LZMA（preset 6，8 MiB 字典）后只要 103,059 字节（0.110%），
-  再小 12 倍。编码端用 Python 标准库 lzma，不需要安装任何第三方模块；
-  解码端是随仓库的 7-Zip LZMA SDK（stage0/lzma/，Public domain）。
+  编码端用 Python 标准库 lzma，不需要安装任何第三方模块；解码端是随仓库
+  的 7-Zip LZMA SDK（stage0/lzma/，Public domain）。这里不套 .7z 归档容器：
+  bfc 永远是单个字节流，容器里的文件名/目录/CRC 等结构对执行没有意义。
 
-  这里不套 .7z 归档容器：bfc 永远是单个字节流，容器里的文件名/目录/CRC
-  等结构对执行没有意义，而且 LZMA1 裸流才是 7z 压缩率优势的来源。
+  为什么不用更高的 preset 6 / 8 MiB 字典：BF 文本有 76 MB 级，preset 6
+  的 BT4 匹配器要 2 秒左右、约 100 MB 内部状态，而 preset 3 + 1 MiB 字典
+  只要约 0.3 秒、约 10 MB，压缩率仍有 0.21%（LZ4 约 1.32%，体积小 6 倍
+  多）。对每次改代码都要跑的编译流程，时间和内存更值钱。字典大小写在头部
+  属性里，解码端不依赖编码时的选择。
 
-压缩全程在内存里完成：不产生中间文件，也不会先写一份大的 .bf 再读回来。
+  `Compressor` 支持流式写入：编译器每生成 1 MiB BF 文本就喂一块进来，不
+  必先在内存里拼出完整的 76 MB 字符串/字节串。输出仍收集在内存里（压缩后
+  只有百 KB 级），全程不产生中间文件。
 """
 
 from __future__ import annotations
@@ -39,30 +43,37 @@ HEADER_SIZE = 24
 PROPS_OFFSET = 16
 PROPS_SIZE = 5
 
-# LZMA1 参数：preset 6 的默认值显式写出来，编码/解码两边保持一致。
-# 属性字节 = (pb*5 + lp)*9 + lc = (2*5 + 0)*9 + 3 = 0x5D。
 LZMA_LC = 3
 LZMA_LP = 0
 LZMA_PB = 2
-LZMA_DICT_SIZE = 1 << 23  # 8 MiB
+LZMA_DICT_SIZE = 1 << 20   # 1 MiB
+LZMA_PRESET = 3
+PROPS_BYTE = (LZMA_PB * 5 + LZMA_LP) * 9 + LZMA_LC   # 0x5D
 
 CMDS = frozenset(b"+-<>[].,")
 
 
-def _encode_filters() -> list[dict]:
+def _encode_filters(preset: int = LZMA_PRESET,
+                    dict_size: int = LZMA_DICT_SIZE) -> list[dict]:
     return [{
         "id": lzma.FILTER_LZMA1,
-        "preset": 6,
-        "dict_size": LZMA_DICT_SIZE,
+        "preset": preset,
+        "dict_size": dict_size,
         "lc": LZMA_LC,
         "lp": LZMA_LP,
         "pb": LZMA_PB,
     }]
 
 
-def _props_bytes() -> bytes:
-    prop = (LZMA_PB * 5 + LZMA_LP) * 9 + LZMA_LC
-    return bytes([prop]) + struct.pack("<I", LZMA_DICT_SIZE)
+def _props_bytes(dict_size: int = LZMA_DICT_SIZE) -> bytes:
+    return bytes([PROPS_BYTE]) + struct.pack("<I", dict_size)
+
+
+def _header(size: int, props: bytes) -> bytes:
+    header = (MAGIC + bytes([VERSION]) + b"\x00" * 4 +
+              struct.pack("<Q", size) + props + b"\x00" * 3)
+    assert len(header) == HEADER_SIZE
+    return header
 
 
 def _decode_filters(props: bytes) -> list[dict]:
@@ -88,14 +99,39 @@ def _decode_filters(props: bytes) -> list[dict]:
     }]
 
 
-def compress_bytes(data: bytes) -> bytes:
+class Compressor:
+    """流式 .bfc 编码器：`write()` 喂 BF 文本块，`finish()` 返回完整 .bfc。"""
+
+    def __init__(self, preset: int = LZMA_PRESET,
+                 dict_size: int = LZMA_DICT_SIZE):
+        self._enc = lzma.LZMACompressor(
+            format=lzma.FORMAT_RAW,
+            filters=_encode_filters(preset, dict_size))
+        self._props = _props_bytes(dict_size)
+        self._parts: list[bytes] = []
+        self.size = 0
+
+    def write(self, data) -> None:
+        if not data:
+            return
+        self.size += len(data)
+        out = self._enc.compress(data)
+        if out:
+            self._parts.append(out)
+
+    def finish(self) -> bytes:
+        out = self._enc.flush()
+        if out:
+            self._parts.append(out)
+        return _header(self.size, self._props) + b"".join(self._parts)
+
+
+def compress_bytes(data, preset: int = LZMA_PRESET,
+                   dict_size: int = LZMA_DICT_SIZE) -> bytes:
     """BF 文本 -> 完整 .bfc 字节串。全程内存操作。"""
-    payload = lzma.compress(data, format=lzma.FORMAT_RAW,
-                            filters=_encode_filters())
-    header = (MAGIC + bytes([VERSION]) + b"\x00" * 4 +
-              struct.pack("<Q", len(data)) + _props_bytes() + b"\x00" * 3)
-    assert len(header) == HEADER_SIZE
-    return header + payload
+    comp = Compressor(preset, dict_size)
+    comp.write(data)
+    return comp.finish()
 
 
 def looks_like_bfc(blob: bytes) -> bool:
@@ -141,6 +177,8 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="把 .bf 压缩成 .bfc（7-Zip LZMA）")
     ap.add_argument("source", help="输入的 .bf 文件")
     ap.add_argument("-o", "--output", help="输出 .bfc（默认同名换扩展名）")
+    ap.add_argument("--preset", type=int, default=LZMA_PRESET,
+                    help=f"LZMA preset（默认 {LZMA_PRESET}；越大越慢越小）")
     ap.add_argument("--verify", action="store_true",
                     help="编码后解码回来逐字节比对，确认无损")
     args = ap.parse_args(argv)
@@ -151,7 +189,10 @@ def main(argv: list[str]) -> int:
         return 2
     dst = Path(args.output) if args.output else src.with_suffix(".bfc")
 
-    raw, comp = compress_file(src, dst)
+    data = src.read_bytes()
+    blob = compress_bytes(data, preset=args.preset)
+    dst.write_bytes(blob)
+    raw, comp = len(data), len(blob)
     ratio = (comp / raw * 100.0) if raw else 0.0
     print(f"{src} -> {dst}")
     print(f"  {raw} 字节 -> {comp} 字节  ({ratio:.3f}%"
@@ -159,7 +200,7 @@ def main(argv: list[str]) -> int:
 
     if args.verify:
         back, _ = decode(dst.read_bytes())
-        ok = back == src.read_bytes()
+        ok = back == data
         print("  verify:", "OK (逐字节一致)" if ok else "MISMATCH")
         return 0 if ok else 1
     return 0

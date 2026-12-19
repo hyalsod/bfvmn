@@ -143,18 +143,35 @@ def stage1_to_bf(s1_path: Path, bf_path: Path | None) -> str:
     return code
 
 
+def stage1_to_bfc(s1_path: Path, bfc_path: Path) -> tuple[int, int]:
+    """stage1 → BF 文本流 → .bfc：流式翻译 + 流式 LZMA 压缩。
+
+    Translator 每生成约 1 MiB BF 字节就交给 bfc.Compressor，不保留完整
+    BF 字符串/字节串；压缩输出只有百 KB 级，最后一次性写盘。
+    返回 (原始 BF 字节数, .bfc 字节数)。
+    """
+    from s1_to_bf import Translator
+    sys.path.insert(0, str(HERE / "stage0"))
+    import bfc
+
+    src = s1_path.read_text(encoding="utf-8")
+    comp = bfc.Compressor()
+    tr = Translator(sink=comp.write)
+    raw = tr.stream(src)
+    blob = comp.finish()
+    bfc_path.write_bytes(blob)
+    return raw, len(blob)
+
+
 def bf_text_to_bfc(code: str, bfc_path: Path) -> tuple[int, int]:
     """把内存里的 BF 文本直接压成 .bfc（整份文本过一遍 LZMA，格式见 bf_run.c 第六节）。
 
     bf_run 直接执行 .bfc，所以压缩对使用者是透明的：体积更小，语义与步数
     完全一致。返回 (原始字节数, 压缩后字节数)。
-
-    整个过程只在内存里转，不产生任何中间 .bf 文件 —— 压缩一个几百 MB 的
-    程序不该先往磁盘写一遍再读回来。
     """
     sys.path.insert(0, str(HERE / "stage0"))
     import bfc
-    data = code.encode("utf-8")
+    data = code.encode("utf-8") if isinstance(code, str) else bytes(code)
     blob = bfc.compress_bytes(data)
     bfc_path.write_bytes(blob)
     return len(data), len(blob)
@@ -235,9 +252,8 @@ def main(argv: list[str]) -> int:
                         args.linux_syscalls)
 
         if want_bfc:
-            print(f"[4/4] stage1 → Brainfuck → .bfc (内存压缩)", file=sys.stderr)
-            code = stage1_to_bf(s1_path, None)   # 不落盘
-            raw, comp = bf_text_to_bfc(code, bfc_path)
+            print(f"[4/4] stage1 → Brainfuck → .bfc (流式翻译 + 压缩)", file=sys.stderr)
+            raw, comp = stage1_to_bfc(s1_path, bfc_path)
             ratio = (comp / raw * 100.0) if raw else 0.0
             print(f"[ok] {bfc_path}  ({comp} 字节, {ratio:.3f}%"
                   f"{', x%.1f' % (raw / comp) if comp else ''})", file=sys.stderr)

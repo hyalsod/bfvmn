@@ -71,7 +71,7 @@ PROGRAMS = {
 
 class TestBfcRoundTrip(unittest.TestCase):
     def test_roundtrip_all(self):
-        """编码再解码，必须逐字节一致。"""
+        """编码再解码，必须逐字节一致；流式分块写入也要一致。"""
         for name, src in PROGRAMS.items():
             with self.subTest(prog=name):
                 raw = src.encode("utf-8")
@@ -80,6 +80,15 @@ class TestBfcRoundTrip(unittest.TestCase):
                 self.assertEqual(back, raw)
                 want = sum(1 for b in raw if b in bfc.CMDS)
                 self.assertEqual(cmds, want)
+
+                # 流式编码器（编译器 [4/4] 走这条路）分小块喂入
+                stream = bfc.Compressor()
+                for i in range(0, len(raw), 7):
+                    stream.write(raw[i:i + 7])
+                blob2 = stream.finish()
+                back2, cmds2 = bfc.decode(blob2)
+                self.assertEqual(back2, raw)
+                self.assertEqual(cmds2, want)
 
     def test_header_layout(self):
         """文件头：魔数、版本、保留位、原始长度、LZMA 属性。"""
@@ -90,9 +99,9 @@ class TestBfcRoundTrip(unittest.TestCase):
         self.assertEqual(blob[3], 0x04)
         self.assertEqual(blob[4:8], b"\x00" * 4)
         self.assertEqual(struct.unpack("<Q", blob[8:16])[0], len(raw))
-        # LZMA 属性：lc=3 lp=0 pb=2 -> (2*5+0)*9+3 = 0x5D；字典 8 MiB
+        # LZMA 属性：lc=3 lp=0 pb=2 -> (2*5+0)*9+3 = 0x5D；字典 1 MiB
         self.assertEqual(blob[16], 0x5D)
-        self.assertEqual(struct.unpack("<I", blob[17:21])[0], 8 << 20)
+        self.assertEqual(struct.unpack("<I", blob[17:21])[0], 1 << 20)
         self.assertEqual(blob[21:24], b"\x00" * 3)
         self.assertEqual(bfc.HEADER_SIZE, 24)
 

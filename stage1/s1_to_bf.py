@@ -71,8 +71,8 @@ T_SPARE = [30, 31]               # 零散备用
 
 
 class Translator:
-    def __init__(self):
-        self.b = Gen()
+    def __init__(self, sink=None):
+        self.b = Gen(sink=sink)         # sink 非空时流式输出 BF 字节块
         self.P = [0, 0, 0]            # 三条磁带的当前指针（编译期常量）
         self.n_ins = 0
         self.stats: dict[str, int] = {}
@@ -621,7 +621,7 @@ class Translator:
         self.b.move_val(flag, word[0])
         self._tick('eq-imm')
 
-    def run(self, src: str) -> str:
+    def _translate(self, src: str) -> None:
         prog = parse(src)
         skip = False
         for i, it in enumerate(prog):
@@ -644,7 +644,17 @@ class Translator:
                 self.translate_ins(it)
         if self._loop_depth != 0:
             raise LowerError("内部错误：循环深度不平衡")
+
+    def run(self, src: str) -> str:
+        """返回完整 BF 文本（一次性路径，测试与 --no-compress 使用）。"""
+        self._translate(src)
         return self.b.code()
+
+    def stream(self, src: str) -> int:
+        """流式翻译：BF 字节块直接交给构造时的 sink，返回总字节数。"""
+        self._translate(src)
+        self.b.flush()
+        return self.b.n_cmds
 
 
 def translate(src: str) -> str:
