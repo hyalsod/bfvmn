@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tests/test_bfc.py —— .bfc 压缩格式（LZ4）的往返与执行一致性测试。
+"""tests/test_bfc.py —— .bfc 压缩格式（7-Zip LZMA）的往返与执行一致性测试。
 
 验证四件事：
   1. 编码/解码往返无损（逐字节一致）；
@@ -24,16 +24,6 @@ sys.path.insert(0, str(ROOT / "stage0"))
 import bfc  # noqa: E402
 
 BF_RUN = ROOT / "build" / "bf_run.exe"
-LZ4_C = ROOT / "stage0" / "lz4" / "lz4.c"
-
-# lz4 是生成 .bfc 才需要的依赖；缺了就别把整套测试标红
-try:
-    import lz4.block  # noqa: F401
-    HAVE_LZ4 = True
-except ImportError:
-    HAVE_LZ4 = False
-
-requires_lz4 = unittest.skipUnless(HAVE_LZ4, "需要 lz4 模块：pip install lz4")
 
 
 def ensure_runner() -> Path:
@@ -79,7 +69,6 @@ PROGRAMS = {
 }
 
 
-@requires_lz4
 class TestBfcRoundTrip(unittest.TestCase):
     def test_roundtrip_all(self):
         """编码再解码，必须逐字节一致。"""
@@ -93,14 +82,19 @@ class TestBfcRoundTrip(unittest.TestCase):
                 self.assertEqual(cmds, want)
 
     def test_header_layout(self):
-        """文件头：魔数、版本、保留位、原始长度。"""
+        """文件头：魔数、版本、保留位、原始长度、LZMA 属性。"""
         raw = b"+++[>+<-]" * 100
         blob = bfc.compress_bytes(raw)
         self.assertEqual(blob[:3], b"BFC")
         self.assertEqual(blob[3], bfc.VERSION)
+        self.assertEqual(blob[3], 0x04)
         self.assertEqual(blob[4:8], b"\x00" * 4)
         self.assertEqual(struct.unpack("<Q", blob[8:16])[0], len(raw))
-        self.assertEqual(bfc.HEADER_SIZE, 16)
+        # LZMA 属性：lc=3 lp=0 pb=2 -> (2*5+0)*9+3 = 0x5D；字典 8 MiB
+        self.assertEqual(blob[16], 0x5D)
+        self.assertEqual(struct.unpack("<I", blob[17:21])[0], 8 << 20)
+        self.assertEqual(blob[21:24], b"\x00" * 3)
+        self.assertEqual(bfc.HEADER_SIZE, 24)
 
     def test_compresses_well(self):
         """真实 BF 的冗余极高，必须压得下来（防止改坏压缩还绿着）。"""
@@ -111,7 +105,7 @@ class TestBfcRoundTrip(unittest.TestCase):
 
     def test_fast_enough(self):
         """压缩必须快 —— 之前那版 RLE 要 18 秒，这里划一条底线。"""
-        raw = (b"+>-<." * 200000)      # 1.6 MB 真实冗余度偏低的输入
+        raw = (b"+>-<." * 200000)      # 1.2 MB 真实冗余度偏低的输入
         t = time.perf_counter()
         bfc.compress_bytes(raw)
         dt = time.perf_counter() - t
@@ -121,6 +115,12 @@ class TestBfcRoundTrip(unittest.TestCase):
         self.assertFalse(bfc.looks_like_bfc(b"NOTBFC" + b"\x00" * 40))
         with self.assertRaises(ValueError):
             bfc.decode(b"XXXX" + b"\x00" * 40)
+        # 旧版 LZ4 的 0x03 文件不再被当作 .bfc
+        old = bytearray(bfc.compress_bytes(b"+++[>+<-]."))
+        old[3] = 0x03
+        self.assertFalse(bfc.looks_like_bfc(bytes(old)))
+        with self.assertRaises(ValueError):
+            bfc.decode(bytes(old))
 
     def test_truncated_rejected(self):
         blob = bfc.compress_bytes(b"+++[>+<-]." * 50)
@@ -133,8 +133,6 @@ class TestBfcExecutes(unittest.TestCase):
     """bf_run 执行 .bfc 与执行 .bf 必须完全等价。"""
 
     def _compare(self, name: str, src: str):
-        if not HAVE_LZ4:
-            self.skipTest("需要 lz4 模块")
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             bf = td / f"{name}.bf"
@@ -165,8 +163,6 @@ class TestBfcExecutes(unittest.TestCase):
 
     def test_check_mode_on_bfc(self):
         """--check 对 .bfc 同样可用。"""
-        if not HAVE_LZ4:
-            self.skipTest("需要 lz4 模块")
         runner = ensure_runner()
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "x.bfc"
@@ -179,13 +175,11 @@ class TestBfcExecutes(unittest.TestCase):
 
     def test_corrupt_bfc_reports_corruption(self):
         """损坏的 .bfc 应报「损坏」，而不是被误报成「括号不配对」。"""
-        if not HAVE_LZ4:
-            self.skipTest("需要 lz4 模块")
         runner = ensure_runner()
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "t.bfc"
             blob = bfc.compress_bytes(b"+++[>+<-]." * 50)
-            p.write_bytes(blob[:-8])  # 砍掉 LZ4 尾部
+            p.write_bytes(blob[:-8])  # 砍掉 LZMA 尾部
             r = subprocess.run([str(runner), str(p)],
                                capture_output=True, timeout=60)
             self.assertNotEqual(r.returncode, 0)

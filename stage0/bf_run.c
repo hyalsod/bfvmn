@@ -212,26 +212,29 @@
  *   bf_run 能直接执行**压缩后的 BF 文件**。按内容识别（魔数 + 版本），不看
  *   扩展名，约定扩展名 `.bfc`。
  *
- *   格式就是「整份 BF 文本过一次 LZ4」，没有中间编码层：
+ *   格式就是「整份 BF 文本过一次 LZMA（7-Zip 的 LZMA1）」，没有中间编码层：
  *
  *     +--------------------------------------------------------------+
- *     | 文件头（16 字节）                                              |
- *     |   'B' 'F' 'C' 0x03     魔数 + 版本                             |
- *     |   u32 保留（全 0）                                             |
- *     |   u64 原始字节数（LE）  BF 文本解压后的长度，用于校验           |
+ *     | 文件头（24 字节）                                              |
+ *     |   0..3   'B' 'F' 'C' 0x04    魔数 + 版本                        |
+ *     |   4..7   u32 保留（全 0）                                       |
+ *     |   8..15  u64 原始字节数（LE）  解压后的 BF 文本长度，用于校验      |
+ *     |   16..20 LZMA 属性（5 字节）  1 字节 lc/lp/pb + u32 字典大小     |
+ *     |   21..23 保留（全 0）                                           |
  *     +--------------------------------------------------------------+
- *     | LZ4 block（LZ4_compress_default，无长度前缀，长度由头部给）     |
+ *     | LZMA1 裸流（无 13 字节 .lzma 头，带结束标记；长度由头部给）       |
  *     +--------------------------------------------------------------+
  *
- *   为什么不用更复杂的方案：早先版本在 LZ4 前面加过一层 RLE（把长游程折叠成
- *   计数），能把 md5.bf 从 0.911% 再压到 0.243%。但那层是纯 Python 逐字节
- *   循环，压 276 MB 要 18 秒，而 LZ4 本身只要 0.03 秒 —— 慢 600 倍只换来
- *   3.7 倍体积。对每次改代码都要跑的编译流程，这笔交易不划算，所以去掉。
- *   现在的体积已经够小（约 1%），编码端是一次 LZ4 调用。
+ *   LZMA 是 7-Zip 的核心压缩算法，压缩率比 LZ4 高一个数量级：md5.bf
+ *   （93,327,634 字节）压到约 103 KB（0.110%），而 LZ4 是 1.23 MB（1.32%）。
+ *   编码端在 Python 侧用标准库 lzma（FORMAT_RAW + FILTER_LZMA1，preset 6、
+ *   8 MiB 字典）；解码端是随仓库的 7-Zip LZMA SDK LzmaDec.c（Public domain，
+ *   见 stage0/lzma/），同样只解不压。
  *
- *   文件头第 8..16 字节记录原始长度，解码结束时核对：对不上就报「文件损坏」。
- *   没有这道校验，一个被截断的 .bfc 会「正常结束」，然后因为 '[' 等不到 ']'
- *   而被报成「括号不配对」—— 把文件损坏误判成程序写错，最容易让人查错方向。
+ *   文件头第 8..16 字节记录原始长度，解码时要求 LZMA 流正常读到结束标记且
+ *   产出长度与之一致，否则报「文件损坏」。没有这道校验，一个被截断的 .bfc
+ *   会「正常结束」，然后因为 '[' 等不到 ']' 而被报成「括号不配对」——
+ *   把文件损坏误判成程序写错，最容易让人查错方向。
  *
  *   解压得到的就是原始 BF 文本，之后走与 `.bf` 完全相同的解析路径。步数口径
  *   一如既往按原始指令字符计，与是否压缩无关（`--no-fold` 也一样）。
@@ -274,9 +277,9 @@
 #include <sys/types.h>
 #include <time.h>
 
-/* LZ4 解压（只解不压：.bfc 由 Python 侧生成）。
-   源码在 stage0/lz4/，是本项目自带的第三方代码，见那里的许可头。 */
-#include "lz4/lz4.h"
+/* LZMA 解压（只解不压：.bfc 由 Python 侧生成）。
+   源码是 7-Zip 的 LZMA SDK（Public domain），放在 stage0/lzma/。 */
+#include "lzma/LzmaDec.h"
 
 #ifdef _WIN32
 /* 只取需要的 Windows API，并禁用 min/max 宏以免污染代码 */
@@ -545,20 +548,19 @@ static void blob_free(Blob *b)
  * ========================================================================== */
 
 /*
- * 格式见文件头第六节：整份 BF 文本直接过 LZ4，没有中间编码层。
+ * 格式见文件头第六节：整份 BF 文本直接过一遍 LZMA（7-Zip 的 LZMA1），
+ * 没有中间编码层。
  *
- * 加载就是一次 LZ4 解压：得到原始 BF 文本，之后走与 .bf 完全相同的路径。
- *
- * 早先这里还有一层 RLE（把长游程折叠成计数），能把 md5.bf 从 0.911%
- * 再压到 0.243%。但那一层是纯 Python 逐字节循环，压 276 MB 要 18 秒，
- * 而 LZ4 只要 0.03 秒 —— 慢 600 倍换 3.7 倍体积，对每次改代码都要跑的
- * 编译流程不划算，因此去掉。现在编码端是 LZ4 一次调用，秒级完成。
+ * 加载就是一次 LZMA 解压：得到原始 BF 文本，之后走与 .bf 完全相同的路径。
+ * 相比早先的 LZ4 版本，压缩产物从约 1.3% 降到约 0.11%（再小 12 倍）；
+ * 编码端是 Python 标准库 lzma 一次调用，解码端是 7-Zip LZMA SDK。
  */
 
-#define BFC_HEADER_SIZE 16
+#define BFC_HEADER_SIZE 24
+#define BFC_PROPS_OFFSET 16
 
 typedef struct {
-    unsigned char *data; /* LZ4 解压出的 BF 文本（由 bfc_open 分配） */
+    unsigned char *data; /* LZMA 解压出的 BF 文本（由 bfc_open 分配） */
     size_t size;         /* 文本字节数 */
     size_t pos;          /* 当前读位置 */
     int bad;             /* 非 0 = 解析出错，见 err 字段 */
@@ -569,7 +571,7 @@ typedef struct {
 static int bfc_probe(const unsigned char *data, size_t size)
 {
     return size >= BFC_HEADER_SIZE && data[0] == 'B' && data[1] == 'F' &&
-           data[2] == 'C' && data[3] == 0x03;
+           data[2] == 'C' && data[3] == 0x04;
 }
 
 /* 从 8 字节小端读 u64 */
@@ -583,8 +585,23 @@ static uint64_t bfc_u64le(const unsigned char *p)
     return v;
 }
 
+/* LZMA SDK 的分配器回调（只用于解码器内部的概率表） */
+static void *bfc_lzma_alloc(ISzAllocPtr p, size_t n)
+{
+    (void)p;
+    return malloc(n);
+}
+
+static void bfc_lzma_free(ISzAllocPtr p, void *addr)
+{
+    (void)p;
+    free(addr);
+}
+
+static const ISzAlloc bfc_lzma_allocator = { bfc_lzma_alloc, bfc_lzma_free };
+
 /*
- * 初始化读取器：把整个数据段 LZ4 解压成 BF 文本。
+ * 初始化读取器：把整个数据段 LZMA 解压成 BF 文本。
  *
  * 成功返回 0；失败返回 -1（r->err 里给出原因）。
  * 成功时 r->data 指向一块**由本函数分配**的缓冲，由 bfc_close 释放。
@@ -593,7 +610,9 @@ static int bfc_open(BfcReader *r, const unsigned char *data, size_t size)
 {
     uint64_t want;
     unsigned char *text;
-    int got;
+    SizeT dest_len, src_len;
+    ELzmaStatus status;
+    SRes res;
 
     memset(r, 0, sizeof(*r));
     if (!bfc_probe(data, size)) {
@@ -602,7 +621,7 @@ static int bfc_open(BfcReader *r, const unsigned char *data, size_t size)
     }
     want = bfc_u64le(data + 8);
 
-    if (want > (uint64_t)SIZE_MAX || want > (uint64_t)INT_MAX) {
+    if (want > (uint64_t)SIZE_MAX) {
         r->err = "corrupt .bfc (declared size too large)";
         return -1;
     }
@@ -615,12 +634,17 @@ static int bfc_open(BfcReader *r, const unsigned char *data, size_t size)
     }
 
     text = (unsigned char *)xmalloc((size_t)want);
-    got = LZ4_decompress_safe((const char *)(data + BFC_HEADER_SIZE),
-                              (char *)text, (int)(size - BFC_HEADER_SIZE),
-                              (int)want);
-    if (got < 0 || (uint64_t)got != want) {
+    dest_len = (SizeT)want;
+    src_len = (SizeT)(size - BFC_HEADER_SIZE);
+    res = LzmaDecode(text, &dest_len,
+                     data + BFC_HEADER_SIZE, &src_len,
+                     data + BFC_PROPS_OFFSET, 5,
+                     LZMA_FINISH_END, &status, &bfc_lzma_allocator);
+    if (res != SZ_OK || dest_len != (SizeT)want ||
+        (status != LZMA_STATUS_FINISHED_WITH_MARK &&
+         status != LZMA_STATUS_MAYBE_FINISHED_WITHOUT_MARK)) {
         free(text);
-        r->err = "corrupt .bfc (LZ4 decompression failed)";
+        r->err = "corrupt .bfc (LZMA decompression failed)";
         return -1;
     }
 
@@ -743,7 +767,7 @@ static void src_open(Src *s, const unsigned char *data, size_t size)
     s->pos = 0;
 }
 
-/* 释放源码持有的资源（.bfc 的 RLE 缓冲）；可重复调用 */
+/* 释放源码持有的资源（.bfc 的解压缓冲）；可重复调用 */
 static void src_close(Src *s)
 {
     if (s->is_bfc) {
@@ -4313,7 +4337,7 @@ int main(int argc, char **argv)
     }
     /*
      * 第二遍要从头再读一次源码。先把第一遍持有的资源放掉（`.bfc` 那块
-     * RLE 缓冲），再重开 —— 否则两次解压的缓冲会叠加，白白多占几十 MB。
+     * LZMA 解压缓冲），再重开 —— 否则两次解压的缓冲会叠加，白白多占几十 MB。
      */
     src_close(&src);
     src_open(&src, blob.data, blob.size);

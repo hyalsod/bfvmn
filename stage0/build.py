@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """stage0/build.py —— 编译 bf_run.exe 的唯一入口。
 
-bf_run 依赖 stage0/lz4/ 里的 LZ4 解压代码，所以「编译 bf_run」不再是
-单文件一条命令。把命令行集中在这里，测试与 compiler.py 都从这里取，
-就不会出现「某处忘了加 lz4.c 导致链接失败」这种事了。
+bf_run 依赖 stage0/lzma/ 里的 LZMA 解码器（7-Zip LZMA SDK），所以「编译
+bf_run」不再是单文件一条命令。把命令行集中在这里，测试与 compiler.py 都从
+这里取，就不会出现「某处忘了加 LzmaDec.c 导致链接失败」这种事了。
 
 用法：
     python stage0/build.py                 # 编到 build/bf_run.exe
@@ -21,13 +21,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SRC = HERE / "bf_run.c"
-LZ4_C = HERE / "lz4" / "lz4.c"
+LZMA_DIR = HERE / "lzma"
+LZMA_C = LZMA_DIR / "LzmaDec.c"
 DEFAULT_OUT = ROOT / "build" / "bf_run.exe"
 
 
 def sources() -> list[Path]:
     """bf_run 需要的所有 .c 文件。"""
-    return [SRC, LZ4_C]
+    return [SRC, LZMA_C]
 
 
 def compile_argv(out: Path, opt: str = "-O2") -> list[str]:
@@ -37,18 +38,18 @@ def compile_argv(out: Path, opt: str = "-O2") -> list[str]:
         level = "/Od" if opt == "-O0" else "/O1" if opt in ("-O1", "-Os") else "/O2"
         return [cc, "/nologo", "/utf-8", "/std:c11", level,
                 "/D_CRT_SECURE_NO_WARNINGS", "/Fo" + str(out.parent) + os.sep,
-                "/Fe" + str(out), str(SRC), str(LZ4_C),
+                "/Fe" + str(out), str(SRC), str(LZMA_C),
                 "/link", "user32.lib", "gdi32.lib"]
-    return [cc, "-std=c99", opt, str(SRC), str(LZ4_C), "-o", str(out)]
+    return [cc, "-std=c99", opt, str(SRC), str(LZMA_C), "-o", str(out)]
 
 
 def needs_rebuild(out: Path) -> bool:
-    """out 不存在、或比任一源文件旧，就需要重建。"""
+    """out 不存在、或比任一源文件/头文件旧，就需要重建。"""
     if not out.exists():
         return True
     t = out.stat().st_mtime
-    return any(s.stat().st_mtime > t for s in [*sources(), HERE / "linux_syscalls.h"]
-               if s.exists())
+    deps = [SRC, HERE / "linux_syscalls.h", *LZMA_DIR.glob("*")]
+    return any(s.exists() and s.stat().st_mtime > t for s in deps)
 
 
 def build(out: Path = DEFAULT_OUT, opt: str = "-O2", *, stdout=None) -> Path:
@@ -67,7 +68,7 @@ def ensure(out: Path = DEFAULT_OUT, opt: str = "-O2") -> Path:
 
 def main(argv: list[str]) -> int:
     import argparse
-    ap = argparse.ArgumentParser(description="编译 bf_run.exe（含 LZ4）")
+    ap = argparse.ArgumentParser(description="编译 bf_run.exe（含 LZMA 解码器）")
     ap.add_argument("-o", "--output", default=str(DEFAULT_OUT))
     ap.add_argument("-O", "--opt", default="-O2")
     args = ap.parse_args(argv)

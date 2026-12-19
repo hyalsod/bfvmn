@@ -144,7 +144,7 @@ def stage1_to_bf(s1_path: Path, bf_path: Path | None) -> str:
 
 
 def bf_text_to_bfc(code: str, bfc_path: Path) -> tuple[int, int]:
-    """把内存里的 BF 文本直接压成 .bfc（整份文本过一遍 LZ4，格式见 bf_run.c 第六节）。
+    """把内存里的 BF 文本直接压成 .bfc（整份文本过一遍 LZMA，格式见 bf_run.c 第六节）。
 
     bf_run 直接执行 .bfc，所以压缩对使用者是透明的：体积更小，语义与步数
     完全一致。返回 (原始字节数, 压缩后字节数)。

@@ -32,11 +32,12 @@
 ```
 compiler.py                  端到端 CLI：C → BF
 demo.c                       示例：循环 + 函数调用 + printf
-examples/                    md5.c（真实程序）、vm_stdio.h（精简 I/O）
+examples/                    md5.c（真实程序）、vm_stdio.h
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
   bf_run.c                   解释器：折叠优化、步数统计、磁带转储、快照、像素视图、热力图
   bfc.py                     .bfc 压缩格式的编码器（解码器在 bf_run.c 里）
+  lzma/                      7-Zip LZMA SDK 解码器（LzmaDec.c，Public domain）
 
 stage1/                      三磁带 32 位 BF + 字级运算
   SPEC.md                    语言规范（权威）
@@ -110,7 +111,7 @@ python compiler.py demo.c --entry main_ --ram-bytes 4096 --run
 ### 解释器
 
 `--run` 会在 `build/bf_run.exe` 缺失或比源文件旧时自动构建。也可手动构建后  
-复用同一个 BF（bf_run 依赖 `stage0/lz4/`，用统一的构建脚本即可）：
+复用同一个 BF（bf_run 依赖 `stage0/lzma/`，用统一的构建脚本即可）：
 
 ```powershell
 python stage0/build.py                             # -> build/bf_run.exe
@@ -133,17 +134,26 @@ python compiler.py examples/md5.c --no-compress      # 例外：未压缩 .bf
 python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf 并校验
 ```
 
-格式就是**整份 BF 文本过一次 LZ4**，没有中间编码层。实测：
+格式就是**整份 BF 文本过一次 7-Zip 的 LZMA（LZMA1）**，没有中间编码层。实测：
 
 | 文件           | 原始         | `.bfc`    | 比例    | 倍数  |
 | ------------ | ---------- | --------- | ----- | --- |
-| `md5` 产物     | 93,327,634 | 1,234,103 | 1.32% | 76x |
-| `fib(10)` 产物 | 86,986,846 | 1,159,385 | 1.33% | 75x |
+| `md5` 产物     | 93,327,634 | 103,083 | 0.110% | 905x |
+| `fib(10)` 产物 | 77,356,629 | 92,396 | 0.119% | 837x |
 
-> 早先版本在 LZ4 前面加过一层 RLE，能把 BF 压到约 0.24%（400x 以上）。但那层  
-> RLE 是纯 Python 逐字节循环，压几百 MB 要十几秒，而 LZ4 本身只要 **0.03 秒**  
-> ——慢几百倍只换来几倍体积。对每次改代码都要跑的编译流程不划算，  
-> 因此去掉了。现在压缩端是一次 LZ4 调用，整个流程的耗时基本就是读文件的时间。
+> 早先版本用 LZ4：`md5` 压出来 1,234,103 字节（1.32%，76x）。换成 7-Zip 的
+> LZMA 后同样内容只有 103,083 字节（0.110%，905x），**体积再小 12 倍**。
+> 代价是编码耗时：preset 6 下压 93 MB 约 2.3 秒（LZ4 约 0.03 秒）；decode
+> 在 C 侧仍很快（约 0.4 秒，跑程序时基本被解释器时间淹没）。
+>
+> 编码端直接用 Python 标准库 `lzma`（`FORMAT_RAW` + `FILTER_LZMA1`，无需
+> 安装任何第三方模块）；解码端是随仓库的 7-Zip LZMA SDK `LzmaDec.c`
+> （Public domain，见 `stage0/lzma/`）。没有套 `.7z` 归档容器：bfc 永远是
+> 单个字节流，容器里的文件名/CRC 等结构对执行没有意义，压缩率全部来自
+> LZMA1 裸流。
+>
+> 格式版本从 `0x03` 升到 `0x04`，旧的 LZ4 `.bfc` 文件不能直接执行，用
+> `compiler.py` 或 `stage0/bfc.py` 重新压缩即可。
 
 关键性质：
 
@@ -151,13 +161,14 @@ python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf �
   `program_commands`、磁带范围、输出全部逐项相同（`tests/test_bfc.py` 逐条验证）。
 - **压缩全程在内存里**。生成 `.bfc` 时不会先写一份几百 MB 的 `.bf` 再读回来，  
   也不会产生任何中间文件。
-- **压缩很快**。一次 LZ4 调用，没有逐字节的 Python 循环（测试里有一条 3 秒的  
-  性能底线，防止有人把慢实现加回来）。
-- 文件头记录原始长度，解码结束时核对，截断的文件会明确报「损坏」而不是被  
-  误判成「括号不配对」。`--check` 对 `.bfc` 同样可用。
+- **压缩很快**。编码端是标准库 `lzma` 的一次调用，没有逐字节的 Python 循环  
+  （测试里有一条 3 秒的性能底线，防止有人把慢实现加回来）。
+- 文件头记录原始长度，解码要求 LZMA 流完整读到结束标记且产出长度一致，
+  截断的文件会明确报「损坏」而不是被误判成「括号不配对」。`--check` 对
+  `.bfc` 同样可用。
 
-LZ4 源码（1.12.0）随仓库放在 `stage0/lz4/`，只用到解压。编译入口统一在  
-`stage0/build.py`，不用再记「要不要加 lz4.c」。
+LZMA SDK 源码随仓库放在 `stage0/lzma/`，只用到解码（`LzmaDec.c`）。编译
+入口统一在 `stage0/build.py`，不用再记「要不要加 LzmaDec.c」。
 
 ### 磁带快照
 

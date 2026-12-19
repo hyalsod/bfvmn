@@ -4,8 +4,9 @@
 输出，需要项目自带的 RISC-V GCC 工具链。除 `md5.c`（入口 `_start`）外，其余
 示例入口都是 `main_`。可省略 `--entry` 自动查找，也可显式写成 `--entry main_`。
 
-默认输出 `.bfc` 压缩产物需要 Python 的 `lz4` 模块（`pip install lz4`）；不想
-安装时可在命令中追加 `--no-compress` 生成未压缩 `.bf`（体积大几十到上百倍）。
+默认输出 `.bfc` 压缩产物使用 Python 标准库 `lzma`（7-Zip LZMA 算法），无需
+安装第三方模块；不想压缩时可在命令中追加 `--no-compress` 生成未压缩 `.bf`
+（体积大几十到上百倍）。
 
 命名约定：
 
