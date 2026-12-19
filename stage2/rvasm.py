@@ -2356,6 +2356,7 @@ class AssembleResult:
         self.base: int = 0
         self.sections: List[Dict[str, Any]] = []
         self.symbols: Dict[str, Dict[str, Any]] = {}
+        self.instructions: List[Dict[str, Any]] = []
         self.entry: Optional[str] = None
         self.entry_addr: Optional[int] = None
         self.image_size: int = 0
@@ -2373,6 +2374,7 @@ class AssembleResult:
             "image_size": self.image_size,
             "base": self.base,
             "mem_size": self.mem_size,
+            "instructions": self.instructions,
         }
 
 
@@ -2660,6 +2662,26 @@ class Assembler:
              "nobits": s.nobits, "flags": s.flags, "category": s.category()}
             for s in self._sorted_sections()
         ]
+        # 可执行节区里的汇编指令清单（地址 -> 源行号/文本/大小）。
+        # 代码热力图用它把生成的 BF 区间反查到具体汇编指令。
+        insns: List[Dict[str, Any]] = []
+        for sec in self._sorted_sections():
+            if not sec.is_exec:
+                continue
+            off = 0
+            for item in sec.items:
+                pc = sec.addr + off
+                if isinstance(item, InstrItem):
+                    insns.append({
+                        "addr": pc,
+                        "size": item.size,
+                        "line": item.line,
+                        "text": item.text,
+                        "section": sec.name,
+                    })
+                off += item.size
+        insns.sort(key=lambda x: (x["addr"], x["line"]))
+        res.instructions = insns
         res.warnings = list(self.warnings)
         res.symbol_json = res.to_json()
         if entry and res.entry_addr is None:

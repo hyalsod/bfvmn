@@ -31,6 +31,7 @@
 
 ```
 compiler.py                  端到端 CLI：C → BF
+asm_heatmap.py               汇编指令 ↔ BF 区间确定性映射与 HTML 热力报告生成
 demo.c                       示例：循环 + 函数调用 + printf
 examples/                    md5.c（真实程序）、vm_stdio.h、linux_syscall.h 与 linux_*.c 系统调用示例
 
@@ -100,6 +101,10 @@ python compiler.py examples/md5.c -o build/md5.bf --no-compress
 
 # 为栈和工作区配置 4096 字节 RAM
 python compiler.py demo.c --entry main_ --ram-bytes 4096 --run
+
+# 汇编级代码热力图：编译、运行并生成自包含 HTML 报告
+'abc' | python compiler.py examples/md5.c --asm-heatmap -o build/md5.bfc
+# 报告：build/md5_heatmap/report.html
 ```
 
 `--keep` 保留中间文件（`.s` / `.bin` / `.sym.json` / `.s1`），便于逐层验证。  
@@ -262,6 +267,56 @@ scale×scale 个屏幕方格），所以放大后是干净的色块，不会被�
 加，长距离移动仍是 O(1)。开启热力图**不会关闭** `transfer_loop` 短循环快速  
 路径：折叠循环按等价公式一次展开计数（代码、访问、指针均与逐操作逐位一致），  
 所以大程序开热力图的额外开销很小。
+
+### 汇编级代码热力图（`compiler.py --asm-heatmap`）
+
+`bf_run` 的 `code.bmp` 是逐 BF 指令字符的热力，但生成代码与汇编之间没有直接
+对应关系。`--asm-heatmap` 利用 Python 编译链的**确定性**补上这层映射：
+
+1. `stage2/rv32i_to_s1.py` 为每条发射的 stage1 行记录归属标签
+   （`insn:0x地址` / `guard:0x地址` / `init` / `dispatch` / `mem:load` 等）；
+2. `stage1/s1_to_bf.py` 在翻译时记录每条 stage1 指令生成的 BF 字节区间
+   `[start, end)`，相邻同归属合并；
+3. `compiler.py` 把 BF 区间按汇编指令归并成区域映射（`region_map.tsv`）；
+4. `bf_run` 用新增的 `--heatmap-region-map` / `--heatmap-region-data` 在运行
+   结束后按区间聚合逐字符执行次数，**不需要输出巨大的逐字符 TSV**；
+5. `asm_heatmap.py` 生成自包含的 `report.html`（无需联网、无外部资源）。
+
+```powershell
+# 默认输出到 <输出程序去扩展名>_heatmap/；--asm-heatmap 隐含 --run
+'abc' | python compiler.py examples/md5.c --asm-heatmap -o build/md5.bfc
+# build/md5_heatmap/
+#   report.html          交互式报告：左侧汇编热力表，右侧 BF 热力缩略图
+#   asm_heatmap.json     机器可读模型（每条指令的 BF 区间、计数、统计）
+#   region_map.tsv       BF 区间 -> 区域号映射（bf_run 输入）
+#   region_counts.tsv    每个区域的聚合执行次数
+#   program.s            对应的汇编源文件
+```
+
+`--asm-heatmap-dir DIR` 可改输出目录。报告支持：
+
+- 按地址顺序列出汇编指令、所属函数、`.s` 行号、热力（归因 BF 步数）、
+  占比、生成的 BF 字符数与平均每字符执行次数；可按地址/热力排序和搜索；
+- 右侧 canvas 把 BF 指令按 `ceil(sqrt(N))` 自动近似正方形网格画出区域平均
+  热力缩略图；悬停查看所在汇编指令，点击锁定并在左侧定位；
+- 点击任意汇编指令后，右侧显示其对应的 **BF 区间 `#start–#end`** 以及
+  **按自动网格换算的行/列坐标**，同时在缩略图上高亮该区间；
+- 编译器生成的基本块守卫、外层调度、动态访存服务、系统调用引擎等开销
+  区域单独列出，可查看它们占总步数的比例。
+
+映射是编译确定性的：同一份源码重复编译得到逐字节相同的
+`region_map.tsv` 与 `region_counts.tsv`；BF 区间恰好无缝覆盖全部 BF 指令，
+区域计数之和恒等于 `bf_run` 统计的总步数（折叠与 `--no-fold` 一致）。
+
+`bf_run` 也可单独使用区域映射：映射文件是 TSV，`#` 开头为注释，每行
+`start<TAB>end<TAB>region`，区间左闭右开且必须恰好覆盖 `[0, n_cmd)`；
+输出为 `#region<TAB>id<TAB>exec` 与末尾 `#total`。
+
+```powershell
+.\build\bf_run.exe --quiet --heatmap-region-map build/md5_heatmap/region_map.tsv `
+                   --heatmap-region-data build/md5_heatmap/region_counts.tsv `
+                   build/md5.bfc
+```
 
 ### 逐层验证
 

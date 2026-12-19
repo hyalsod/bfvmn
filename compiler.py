@@ -16,6 +16,7 @@
     python compiler.py --run hello.c          # 编译并直接运行
     python compiler.py --arch rv32im --run hello.c  # 启用 M 扩展
     python compiler.py --keep hello.c         # 保留中间文件
+    python compiler.py --asm-heatmap hello.c  # 汇编级热力映射 + HTML 报告
 
 ## 说明
 本编译器支持的 C 子集由 **gcc -O2 生成的 RV32I 指令**决定。
@@ -26,6 +27,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -112,7 +114,7 @@ def resolve_entry(meta: dict, requested: str | None) -> tuple[str, int]:
 
 def image_to_stage1(bin_path: Path, sym_path: Path, s1_path: Path,
                     entry: str | None, ram_bytes: int | None = None,
-                    linux_syscalls: bool = False) -> None:
+                    linux_syscalls: bool = False) -> list[str]:
     from rv32i_to_s1 import RV32Compiler, LowerError
     image = bin_path.read_bytes()
     meta = {}
@@ -130,20 +132,28 @@ def image_to_stage1(bin_path: Path, sym_path: Path, s1_path: Path,
     if comp.warnings:
         for w in comp.warnings[:10]:
             print(f"[stage2] 警告: {w}", file=sys.stderr)
+    return list(comp.line_owners)
 
 
-def stage1_to_bf(s1_path: Path, bf_path: Path | None) -> str:
+def stage1_to_bf(s1_path: Path, bf_path: Path | None,
+                 line_owners: list[str] | None = None,
+                 segments_out: list[tuple[int, int, str]] | None = None) -> str:
     """stage1 → 标准 BF 文本。bf_path 为 None 时**不落盘**，只在内存里返回。"""
     from s1_to_bf import Translator, LowerError
     src = s1_path.read_text(encoding="utf-8")
-    tr = Translator()
+    tr = Translator(line_owners=line_owners)
     code = tr.run(src)
+    if segments_out is not None:
+        segments_out.extend(tr.segments)
     if bf_path is not None:
         bf_path.write_text(code, encoding="utf-8")
     return code
 
 
-def stage1_to_bfc(s1_path: Path, bfc_path: Path) -> tuple[int, int]:
+def stage1_to_bfc(s1_path: Path, bfc_path: Path,
+                  line_owners: list[str] | None = None,
+                  segments_out: list[tuple[int, int, str]] | None = None
+                  ) -> tuple[int, int]:
     """stage1 → BF 文本流 → .bfc：流式翻译 + 流式 LZMA 压缩。
 
     Translator 每生成约 1 MiB BF 字节就交给 bfc.Compressor，不保留完整
@@ -156,8 +166,10 @@ def stage1_to_bfc(s1_path: Path, bfc_path: Path) -> tuple[int, int]:
 
     src = s1_path.read_text(encoding="utf-8")
     comp = bfc.Compressor()
-    tr = Translator(sink=comp.write)
+    tr = Translator(sink=comp.write, line_owners=line_owners)
     raw = tr.stream(src)
+    if segments_out is not None:
+        segments_out.extend(tr.segments)
     blob = comp.finish()
     bfc_path.write_bytes(blob)
     return raw, len(blob)
@@ -196,7 +208,14 @@ def main(argv: list[str]) -> int:
                     help="栈和工作区大小，至少 64 且为 4 的倍数（默认 256）")
     ap.add_argument("--no-compress", action="store_true",
                     help="输出未压缩的 .bf（默认输出 .bfc，体积小几百倍）")
+    ap.add_argument("--asm-heatmap", action="store_true",
+                    help="汇编级代码热力图：记录汇编指令与 BF 区间的确定性映射，"
+                         "运行程序并生成自包含 HTML 报告（隐含 --run）")
+    ap.add_argument("--asm-heatmap-dir", default=None,
+                    help="--asm-heatmap 输出目录（默认 <输出程序名>_heatmap/）")
     args = ap.parse_args(argv)
+    if args.asm_heatmap_dir and not args.asm_heatmap:
+        ap.error("--asm-heatmap-dir requires --asm-heatmap")
 
     src = Path(args.source)
     if not src.exists():
@@ -248,25 +267,28 @@ def main(argv: list[str]) -> int:
         print(f"[2/4] 汇编 → 镜像", file=sys.stderr)
         asm_to_image(s_path, bin_path, sym_path, args.entry)
         print(f"[3/4] RV32I → stage1", file=sys.stderr)
-        image_to_stage1(bin_path, sym_path, s1_path, args.entry, args.ram_bytes,
-                        args.linux_syscalls)
+        line_owners = image_to_stage1(bin_path, sym_path, s1_path, args.entry,
+                                      args.ram_bytes, args.linux_syscalls)
+        segments: list[tuple[int, int, str]] = []
+        map_owners = line_owners if args.asm_heatmap else None
+        map_segments = segments if args.asm_heatmap else None
 
         if want_bfc:
             print(f"[4/4] stage1 → Brainfuck → .bfc (流式翻译 + 压缩)", file=sys.stderr)
-            raw, comp = stage1_to_bfc(s1_path, bfc_path)
+            raw, comp = stage1_to_bfc(s1_path, bfc_path, map_owners, map_segments)
             ratio = (comp / raw * 100.0) if raw else 0.0
             print(f"[ok] {bfc_path}  ({comp} 字节, {ratio:.3f}%"
                   f"{', x%.1f' % (raw / comp) if comp else ''})", file=sys.stderr)
         else:
             print(f"[4/4] stage1 → Brainfuck", file=sys.stderr)
-            stage1_to_bf(s1_path, bf_path)
-            size = bf_path.stat().st_size
-            print(f"[ok] {bf_path}  ({size} 字节)", file=sys.stderr)
+            stage1_to_bf(s1_path, bf_path, map_owners, map_segments)
+            raw = bf_path.stat().st_size
+            print(f"[ok] {bf_path}  ({raw} 字节)", file=sys.stderr)
 
-        if args.output and not args.run:
+        if args.output and not args.run and not args.asm_heatmap:
             print(bfc_path if want_bfc else bf_path)
 
-        if args.run:
+        if args.run or args.asm_heatmap:
             sys.path.insert(0, str(HERE / "stage0"))
             import build as bfbuild
 
@@ -281,10 +303,62 @@ def main(argv: list[str]) -> int:
                     return 1
                 runner = tmpdir / "bf_run.exe"
                 bfbuild.build(runner, opt="-O3", stdout=sys.stderr)
+            prog_path = bfc_path if want_bfc else bf_path
             cmd = [str(runner), "--max-steps", args.max_steps]
             if args.linux_syscalls:
                 cmd.append("--linux-syscalls")
-            r = subprocess.run([*cmd, str(bfc_path if bfc_path else bf_path)])
+
+            if not args.asm_heatmap:
+                r = subprocess.run([*cmd, str(prog_path)])
+                return r.returncode
+
+            # ---- 汇编级代码热力图：确定性映射 + 运行采集 + HTML 报告 ----
+            import asm_heatmap as AH
+            meta = __import__("json").loads(
+                sym_path.read_text(encoding="utf-8"))
+            entry_name, _entry_addr = resolve_entry(meta, args.entry)
+            map_entries, regions, rows = AH.build_mapping(
+                segments, raw, meta.get("instructions", []),
+                meta.get("symbols", {}), meta.get("sections"))
+            if args.asm_heatmap_dir:
+                out_dir = Path(args.asm_heatmap_dir)
+            else:
+                out_dir = prog_path.with_name(prog_path.stem + "_heatmap")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            map_path = out_dir / "region_map.tsv"
+            counts_path = out_dir / "region_counts.tsv"
+            AH.write_region_map(map_path, map_entries)
+            print(f"[asm-heatmap] 映射完成: {len(regions)} 个区域 / "
+                  f"{len(segments)} 段 BF 区间", file=sys.stderr)
+            print(f"[asm-heatmap] 运行并采集执行次数 ...", file=sys.stderr)
+            run_cmd = [*cmd, "--quiet", "--stats-json",
+                       "--heatmap-region-map", str(map_path),
+                       "--heatmap-region-data", str(counts_path),
+                       str(prog_path)]
+            r = subprocess.run(run_cmd, stderr=subprocess.PIPE, text=True,
+                               encoding="utf-8", errors="replace")
+            stats: dict = {}
+            for line in reversed((r.stderr or "").splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        stats = json.loads(line)
+                        break
+                    except ValueError:
+                        pass
+            if r.returncode != 0 or not counts_path.exists():
+                if r.stderr:
+                    print(r.stderr, end="", file=sys.stderr)
+                elif not counts_path.exists():
+                    print("[asm-heatmap] 错误: 未生成区域计数文件", file=sys.stderr)
+                return r.returncode or 1
+            counts, _total = AH.read_region_counts(counts_path)
+            model = AH.build_model(src, prog_path, entry_name, raw, stats,
+                                   rows, regions, counts)
+            report = AH.write_report(out_dir, model, asm_path=s_path)
+            print(f"[asm-heatmap] 报告: {report}", file=sys.stderr)
+            print(f"[asm-heatmap] 明细: {out_dir / 'asm_heatmap.json'} / "
+                  f"region_map.tsv / region_counts.tsv", file=sys.stderr)
             return r.returncode
         return 0
     finally:

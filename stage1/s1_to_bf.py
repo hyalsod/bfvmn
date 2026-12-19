@@ -71,12 +71,17 @@ T_SPARE = [30, 31]               # 零散备用
 
 
 class Translator:
-    def __init__(self, sink=None):
+    def __init__(self, sink=None, line_owners=None):
         self.b = Gen(sink=sink)         # sink 非空时流式输出 BF 字节块
         self.P = [0, 0, 0]            # 三条磁带的当前指针（编译期常量）
         self.n_ins = 0
         self.stats: dict[str, int] = {}
         self._loop_depth = 0
+        # 代码热力映射（可选）：line_owners[stage1 行号-1] 是归属标签。
+        # 记录每条 stage1 指令生成的 BF 字节区间 [start, end)，相邻同归属合并。
+        self.line_owners = line_owners
+        self._record = line_owners is not None
+        self.segments: list[tuple[int, int, str]] = []
 
     # ---------------- 地址 ----------------
     def W(self, tape: int) -> list[int]:
@@ -621,13 +626,33 @@ class Translator:
         self.b.move_val(flag, word[0])
         self._tick('eq-imm')
 
+    def _record_segment(self, start: int, end: int, owner: str) -> None:
+        if end <= start:
+            return
+        segs = self.segments
+        if segs and segs[-1][1] == start and segs[-1][2] == owner:
+            segs[-1] = (segs[-1][0], end, owner)
+        else:
+            segs.append((start, end, owner))
+
     def _translate(self, src: str) -> None:
         prog = parse(src)
+        if self._record:
+            owners = self.line_owners
+            nlines = len(src.splitlines())
+            if len(owners) != nlines:
+                raise LowerError(
+                    f"行归属映射长度 {len(owners)} 与 stage1 行数 {nlines} 不一致")
         skip = False
         for i, it in enumerate(prog):
             if skip:
                 skip = False
                 continue
+            owner = None
+            start = 0
+            if self._record:
+                owner = self.line_owners[it.pos - 1]
+                start = len(self.b)
             # (word XOR k) <u 1 is equality. Test bytes destructively since
             # both instructions overwrite the original word with a boolean.
             nxt = prog[i+1] if i+1 < len(prog) else None
@@ -636,12 +661,18 @@ class Translator:
                     and nxt.form == 'imm' and nxt.arg == 1):
                 self._equal_const(it.tape, it.arg)
                 self.n_ins += 2
+                if self._record:
+                    self._record_segment(start, len(self.b), owner)
                 skip = True
             elif it.op == 'L' and it.form == 'imm' and it.arg == 1:
                 self._equal_const(it.tape, 0)
                 self.n_ins += 1
+                if self._record:
+                    self._record_segment(start, len(self.b), owner)
             else:
                 self.translate_ins(it)
+                if self._record:
+                    self._record_segment(start, len(self.b), owner)
         if self._loop_depth != 0:
             raise LowerError("内部错误：循环深度不平衡")
 

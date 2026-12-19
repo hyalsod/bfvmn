@@ -134,8 +134,19 @@ class Emit:
 
     def __init__(self):
         self.lines: list[str] = []
+        # 与 lines 一一对应的归属标签（代码热力图映射用）：
+        # `insn:0x...` / `guard:0x...` / `init` / `dispatch` / `mem:load` ...
+        self.owners: list[str] = []
+        self.owner = "init"
         self.pos = [0, 0, 0]
         self.n = 0
+
+    def set_owner(self, owner: str) -> None:
+        self.owner = owner
+
+    def _append_line(self, s: str) -> None:
+        self.lines.append(s)
+        self.owners.append(self.owner)
 
     # ---------- 基础 ----------
     def at(self, tape: int, cell: int) -> None:
@@ -144,13 +155,13 @@ class Emit:
         d = cell - self.pos[tape]
         t = tape + 1
         if d > 0:
-            self.lines.append(f">{t}" * d)
+            self._append_line(f">{t}" * d)
         elif d < 0:
-            self.lines.append(f"<{t}" * (-d))
+            self._append_line(f"<{t}" * (-d))
         self.pos[tape] = cell
 
     def raw(self, s: str) -> None:
-        self.lines.append(s)
+        self._append_line(s)
 
     def unique(self, p: str) -> str:
         self.n += 1
@@ -158,6 +169,10 @@ class Emit:
 
     def code(self) -> str:
         return "\n".join(x for x in self.lines if x)
+
+    def owner_lines(self) -> list[str]:
+        """返回与 :meth:`code` 的每个非空行一一对应的归属标签。"""
+        return [o for x, o in zip(self.lines, self.owners) if x]
 
     # ---------- 寄存器 / 单元 ----------
     REG = 0          # x0..x31
@@ -561,6 +576,7 @@ class RV32Compiler(LinuxSyscallsMixin):
                         if self._mem_consts.get(addr) is None
                         and decode(word)['kind'] in ('load', 'store')}
         e = self.e
+        e.set_owner("init")
         # 初始化
         e.setc(e.reg(0), 0)                  # x0 恒为 0（RV32I 规定）
         # x1(ra) = 哨兵地址：main 的 `ret` 会跳到这里 ⇒ 不匹配任何块 ⇒ halt。
@@ -580,25 +596,35 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.setc(e.RUN, 1)
         e.setc(e.NEXT, self.block_of(self.entry) or 0)
         # 外层分发循环：RUN 被 halt 清零后自然退出
+        e.set_owner("dispatch")
         e.loop_open(e.RUN)
         for i, (start, _) in enumerate(self.blocks):
             self.gen_block_guard(i)
         if 'load' in mem_services:
+            e.set_owner("mem:load")
             self.gen_mem_service_guard(False)
         if 'store' in mem_services:
+            e.set_owner("mem:store")
             self.gen_mem_service_guard(True)
         if self.linux_syscalls:
+            e.set_owner("linux:service")
             self.gen_linux_service_guard()
+        e.set_owner("dispatch")
         e.loop_close(e.RUN)
+        self.line_owners = e.owner_lines()
         return e.code()
 
     def gen_block_guard(self, bid: int) -> None:
         """NEXT == bid 时执行一次块体。"""
         e = self.e
+        start = self.blocks[bid][0]
+        owner = f"guard:0x{start:08x}"
+        e.set_owner(owner)
         e.eq_const(e.NEXT, bid, e.GUARD, e.T5)
         e.loop_open(e.GUARD)
         e.zero(e.GUARD)
         self.gen_block_body(bid)
+        e.set_owner(owner)
         e.loop_close(e.GUARD)
         # 每个守卫结束都要把磁头拉回 RUN 的位置：外层 `[1 … ]1` 要求两端
         # 在同一 cell；块体内部移动过，不归位就会让下一轮从错误位置开始。
@@ -619,6 +645,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         """
         start, addrs = self.blocks[bid]
         for idx, a in enumerate(addrs):
+            self.e.set_owner(f"insn:0x{a:08x}")
             d = decode(self.words[a])
             if self.linux_syscalls and self.words[a] == 0x00000073:
                 if idx != len(addrs) - 1:
@@ -638,6 +665,7 @@ class RV32Compiler(LinuxSyscallsMixin):
                 self.gen_mem_call(d, a + 4)
                 return
             self.gen_ins(a, self.words[a])
+        self.e.set_owner(f"insn:0x{addrs[-1]:08x}")
         last = decode(self.words[addrs[-1]])
         if last["kind"] in ("jal", "jalr", "branch"):
             return

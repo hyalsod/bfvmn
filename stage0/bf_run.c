@@ -3026,6 +3026,225 @@ io_fail:
     return -1;
 }
 
+/*
+ * 按「BF 指令区间 -> 区域号」映射聚合代码热力（给汇编级热力图使用）。
+ *
+ * 映射文件是 TSV（`#` 开头为注释）：
+ *     start<TAB>end<TAB>region
+ * 区间为左闭右开 [start, end)，以**原始 BF 指令字符**（不是字节偏移；
+ * 生成器只输出 BF 指令字符，因此两者相等）计数，且必须恰好铺满
+ * [0, n_cmd) —— 不允许空洞或重叠，出现不一致就报错，避免静默给出错误热力。
+ *
+ * 输出 TSV：`#region<TAB>id<TAB>exec`，每行一个区域号（含 0 次），按 id 升序。
+ * 聚合在运行结束后一次完成：展开折叠操作 op_len，按区间重叠长度累加
+ * op_exec[i] * overlap，O(n_ops + 段数)。
+ */
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+    uint32_t region;
+} HeatRegionSeg;
+
+static int heat_write_regions(const char *map_path, const char *out_path,
+                              const Heat *h, size_t n_cmd)
+{
+    FILE *f = NULL;
+    FILE *out = NULL;
+    HeatRegionSeg *segs = NULL;
+    size_t nseg = 0;
+    size_t cap = 0;
+    uint64_t prev_end = 0;
+    uint64_t max_region = 0;
+    uint64_t total = 0;
+    char line[512];
+    size_t lineno = 0;
+    uint64_t *counts = NULL;
+    size_t i;
+    size_t si;
+    uint64_t pos;
+    int rc = -1;
+
+    f = fopen(map_path, "rb");
+    if (f == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot open heatmap region map '%s': %s\n",
+                map_path, strerror(errno));
+        return -1;
+    }
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char *p = line;
+        char *rest;
+        unsigned long long s, e, r;
+        int used = 0;
+        size_t len;
+
+        lineno++;
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#') {
+            continue;
+        }
+        len = strlen(line);
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n' && !feof(f)) {
+            fprintf(stderr, "[bf_run] error: %s line %llu too long\n", map_path,
+                    (unsigned long long)lineno);
+            goto done;
+        }
+        if (sscanf(p, "%llu %llu %llu %n", &s, &e, &r, &used) != 3) {
+            fprintf(stderr,
+                    "[bf_run] error: %s line %llu: expected 'start end region'\n",
+                    map_path, (unsigned long long)lineno);
+            goto done;
+        }
+        rest = p + used;
+        while (*rest == ' ' || *rest == '\t' || *rest == '\n' || *rest == '\r') {
+            rest++;
+        }
+        if (*rest != '\0') {
+            fprintf(stderr, "[bf_run] error: %s line %llu: trailing garbage\n",
+                    map_path, (unsigned long long)lineno);
+            goto done;
+        }
+        if (s > e || e > (unsigned long long)n_cmd || r > 0xffffffffULL) {
+            fprintf(stderr,
+                    "[bf_run] error: %s line %llu: range [%llu,%llu) or region "
+                    "%llu out of bounds\n",
+                    map_path, (unsigned long long)lineno, s, e, r);
+            goto done;
+        }
+        if (s != prev_end) {
+            fprintf(stderr,
+                    "[bf_run] error: %s line %llu: region map must cover "
+                    "[0,%llu) exactly (expected start %llu, got %llu)\n",
+                    map_path, (unsigned long long)lineno,
+                    (unsigned long long)n_cmd, (unsigned long long)prev_end, s);
+            goto done;
+        }
+        if (s == e) {
+            continue;
+        }
+        if (nseg == cap) {
+            size_t newcap = (cap == 0) ? 256 : cap * 2;
+            HeatRegionSeg *ns = (HeatRegionSeg *)realloc(
+                segs, newcap * sizeof(*segs));
+            if (ns == NULL) {
+                fprintf(stderr, "[bf_run] error: out of memory (region map)\n");
+                goto done;
+            }
+            segs = ns;
+            cap = newcap;
+        }
+        segs[nseg].start = s;
+        segs[nseg].end = e;
+        segs[nseg].region = (uint32_t)r;
+        nseg++;
+        if (r > max_region) {
+            max_region = r;
+        }
+        prev_end = e;
+    }
+    if (ferror(f)) {
+        fprintf(stderr, "[bf_run] error: cannot read heatmap region map '%s'\n",
+                map_path);
+        goto done;
+    }
+    if (prev_end != (uint64_t)n_cmd) {
+        fprintf(stderr,
+                "[bf_run] error: %s: region map covers %llu of %llu BF commands\n",
+                map_path, (unsigned long long)prev_end,
+                (unsigned long long)n_cmd);
+        goto done;
+    }
+
+    counts = (uint64_t *)calloc((size_t)max_region + 1, sizeof(uint64_t));
+    if (counts == NULL) {
+        fprintf(stderr, "[bf_run] error: out of memory (region counts)\n");
+        goto done;
+    }
+
+    si = 0;
+    pos = 0;
+    for (i = 0; i < h->n_ops; i++) {
+        uint64_t op_len = h->op_len[i];
+        uint64_t op_end = pos + op_len;
+        uint64_t cnt = h->op_exec[i];
+        while (si < nseg && segs[si].end <= pos) {
+            si++;
+        }
+        while (pos < op_end) {
+            uint64_t upto;
+            uint64_t overlap;
+            if (si >= nseg || segs[si].start > pos) {
+                fprintf(stderr,
+                        "[bf_run] error: internal region map mismatch at BF "
+                        "command %llu\n",
+                        (unsigned long long)pos);
+                goto done;
+            }
+            upto = (op_end < segs[si].end) ? op_end : segs[si].end;
+            overlap = upto - pos;
+            if (cnt != 0) {
+                counts[segs[si].region] += cnt * overlap;
+                total += cnt * overlap;
+            }
+            pos = upto;
+            if (pos >= segs[si].end) {
+                si++;
+            }
+        }
+    }
+    if (pos != (uint64_t)n_cmd) {
+        fprintf(stderr,
+                "[bf_run] error: internal region aggregation covered %llu of "
+                "%llu BF commands\n",
+                (unsigned long long)pos, (unsigned long long)n_cmd);
+        goto done;
+    }
+
+    out = fopen(out_path, "wb");
+    if (out == NULL) {
+        fprintf(stderr, "[bf_run] error: cannot create region heat data '%s': %s\n",
+                out_path, strerror(errno));
+        goto done;
+    }
+    if (fprintf(out, "#region\tid\texec\n") < 0) {
+        goto write_fail;
+    }
+    for (i = 0; i <= (size_t)max_region; i++) {
+        if (fprintf(out, "%llu\t%llu\n", (unsigned long long)i,
+                    (unsigned long long)counts[i]) < 0) {
+            goto write_fail;
+        }
+    }
+    if (fprintf(out, "#total\t%llu\n", (unsigned long long)total) < 0) {
+        goto write_fail;
+    }
+    if (fclose(out) != 0) {
+        out = NULL;
+        fprintf(stderr, "[bf_run] error: cannot close region heat data '%s'\n",
+                out_path);
+        goto done;
+    }
+    out = NULL;
+    rc = 0;
+    goto done;
+
+write_fail:
+    fprintf(stderr, "[bf_run] error: failed writing region heat data '%s'\n",
+            out_path);
+
+done:
+    if (out != NULL) {
+        fclose(out);
+    }
+    if (f != NULL) {
+        fclose(f);
+    }
+    free(counts);
+    free(segs);
+    return rc;
+}
+
 static void heat_free(Heat *h)
 {
     free(h->op_exec);
@@ -3090,6 +3309,8 @@ typedef struct {
     const char *heat_mem;      /* 内存访问热力图 BMP */
     const char *heat_ptr;      /* 内存指针热力图 BMP */
     const char *heat_data;     /* 原始计数 TSV */
+    const char *heat_region_map;  /* BF 区间 -> 区域号映射 TSV */
+    const char *heat_region_data; /* 按区域聚合的代码热力 TSV */
     char *heat_dir;            /* --heatmap 默认输出目录（堆分配，可 NULL） */
     uint64_t prog_bytes;       /* 程序文件字节数（统计用） */
     uint64_t max_steps;        /* 0 = 无限 */
@@ -3165,6 +3386,12 @@ static void usage(FILE *f)
         "      --heatmap-data FILE\n"
         "                        at exit write raw heatmap counts as TSV\n"
         "                        (sections for enabled heatmaps)\n"
+        "      --heatmap-region-map FILE\n"
+        "                        aggregate code heat over BF command ranges in\n"
+        "                        FILE (TSV: start, end, region; covers [0,N))\n"
+        "      --heatmap-region-data FILE\n"
+        "                        at exit write per-region code heat TSV\n"
+        "                        (#region\\tid\\texec; requires a region map)\n"
         "      --stats-json      print run statistics as JSON on stderr\n"
         "      --linux-syscalls  enable the Linux RV32 syscall transport (BFSC1/BFSC2)\n"
         "      --trace-syscalls  print syscall requests and replies to stderr\n"
@@ -3366,6 +3593,14 @@ static void parse_args(int argc, char **argv, Config *cfg)
             cfg->heat_data = v;
             continue;
         }
+        if ((v = opt_value(arg, "--heatmap-region-map", argc, argv, &i)) != NULL) {
+            cfg->heat_region_map = v;
+            continue;
+        }
+        if ((v = opt_value(arg, "--heatmap-region-data", argc, argv, &i)) != NULL) {
+            cfg->heat_region_data = v;
+            continue;
+        }
         if ((v = opt_value(arg, "--heatmap-width", argc, argv, &i)) != NULL) {
             uint64_t n = parse_u64(v, "--heatmap-width");
             if (n == 0 || n > 1000000) {
@@ -3545,6 +3780,15 @@ static void parse_args(int argc, char **argv, Config *cfg)
         die(1,
             "--heatmap-data requires at least one of --heatmap-code, "
             "--heatmap-mem, --heatmap-ptr");
+    }
+    if ((cfg->heat_region_map != NULL) != (cfg->heat_region_data != NULL)) {
+        die(1, "--heatmap-region-map and --heatmap-region-data must be given together");
+    }
+    if (cfg->heat_region_map != NULL && cfg->heat_region_map[0] == '\0') {
+        die(1, "--heatmap-region-map path must not be empty");
+    }
+    if (cfg->heat_region_data != NULL && cfg->heat_region_data[0] == '\0') {
+        die(1, "--heatmap-region-data path must not be empty");
     }
 }
 
@@ -4256,8 +4500,9 @@ int main(int argc, char **argv)
 #endif
 
     memset(&heat, 0, sizeof(heat));
-    if (cfg.heat_code != NULL || cfg.heat_mem != NULL || cfg.heat_ptr != NULL) {
-        heat.want_code = (cfg.heat_code != NULL);
+    if (cfg.heat_code != NULL || cfg.heat_mem != NULL || cfg.heat_ptr != NULL ||
+        cfg.heat_region_map != NULL) {
+        heat.want_code = (cfg.heat_code != NULL || cfg.heat_region_map != NULL);
         heat.want_mem = (cfg.heat_mem != NULL);
         heat.want_ptr = (cfg.heat_ptr != NULL);
         heat_p = &heat;
@@ -4486,6 +4731,12 @@ int main(int argc, char **argv)
                 heat_err = 1;
             }
         }
+        if (cfg.heat_region_data != NULL) {
+            if (heat_write_regions(cfg.heat_region_map, cfg.heat_region_data,
+                                   heat_p, pi.n_cmd) != 0) {
+                heat_err = 1;
+            }
+        }
         if (heat_err != 0 && exit_code == 0) {
             exit_code = 1;
         }
@@ -4507,6 +4758,10 @@ int main(int argc, char **argv)
             }
             if (cfg.heat_data != NULL) {
                 fprintf(stderr, "[bf_run] heatmap   : data -> '%s'\n", cfg.heat_data);
+            }
+            if (cfg.heat_region_data != NULL) {
+                fprintf(stderr, "[bf_run] heatmap   : regions -> '%s'\n",
+                        cfg.heat_region_data);
             }
         }
     }

@@ -139,7 +139,11 @@ foo.s: 错误(第 87 行): 未定义的符号: __mulsi3
   "entry": "main",
   "image_size": 484,
   "base": 0,
-  "mem_size": 808
+  "mem_size": 808,
+  "instructions": [
+    {"addr": 0, "size": 4, "line": 12, "text": "addi\tsp,sp,-32", "section": ".text"},
+    {"addr": 4, "size": 8, "line": 13, "text": "call\tfoo", "section": ".text"}
+  ]
 }
 ```
 
@@ -158,6 +162,7 @@ foo.s: 错误(第 87 行): 未定义的符号: __mulsi3
 | `image_size` | 二进制文件字节数（不含 `.bss`） |
 | `base` | 镜像基址 |
 | `mem_size` | 地址空间总需求（**含** `.bss`），应据此分配模拟器内存 |
+| `instructions` | 可执行节区的汇编指令清单：`addr` / `size`（伪指令可能为 8 字节）/ `line`（`.s` 行号）/ `text` / `section`；代码热力图用于把 BF 区间反查到汇编行 |
 
 符号按 `(addr, name)` 升序排列，便于二分查找。
 
