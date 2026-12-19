@@ -14,7 +14,7 @@
 | --- | --- |
 | `memory_*` | 内存模型示例：全局变量、链表指针、跨字访问、大栈缓冲区 |
 | `rv32m_*` | RV32M 乘除 / 64 位乘法示例，需 `--arch rv32im` |
-| `check_*` | 能力自检：运行成功并打印 `... ok`（或固定格式输出） |
+| `check_*` | 能力自检：运行成功并打印计算结果或格式化结果 |
 | `float_*` | 浮点示例：IEEE 754 位布局与编译期常量折叠可运行；运行期软浮点运算明确报错 |
 | `boundary_*` | 容量边界：默认配置下越界是预期行为，放宽参数后可通过 |
 | `md5*` | 真实程序与 MD5 压缩内核 |
@@ -103,9 +103,11 @@ python compiler.py examples/rv32m_extension.c --entry main_ --arch rv32im --run
 ### rv32m_div.c / rv32m_mul.c —— 变量除法与乘法
 
 ```powershell
-python compiler.py examples/rv32m_div.c --entry main_ --arch rv32im --run  # div ok
-python compiler.py examples/rv32m_mul.c --entry main_ --arch rv32im --run  # mul ok
+python compiler.py examples/rv32m_div.c --entry main_ --arch rv32im --run
+python compiler.py examples/rv32m_mul.c --entry main_ --arch rv32im --run
 ```
+
+输出分别为 `42 / 6 = 7, 43 % 6 = 1` 和 `6 * 7 = 42`。
 
 不带 `--arch rv32im` 时二者都会在汇编阶段明确报错（缺少 libgcc 辅助函数）。
 
@@ -115,7 +117,7 @@ python compiler.py examples/rv32m_mul.c --entry main_ --arch rv32im --run  # mul
 
 ```powershell
 python compiler.py examples/rv32m_wide_mul.c --entry main_ --arch rv32im --run
-# ll mul ok
+# 100000 * 100000 = 0x00000002540be400
 ```
 
 ## 能力自检（`check_*`）
@@ -124,14 +126,14 @@ python compiler.py examples/rv32m_wide_mul.c --entry main_ --arch rv32im --run
 
 ```powershell
 python compiler.py examples/check_core.c --entry main_ --run
-# core ok
+# sum=36 pick=17 apply=10 pair=42 total=105
 ```
 
 ### check_globals.c —— `.data` / `.bss` 可写全局
 
 ```powershell
 python compiler.py examples/check_globals.c --entry main_ --run
-# init42=1 zero0=1 write99=1 static7=1
+# init=42 zero=0 write=99 static=7
 ```
 
 ### check_input.c —— 输入边界与回显大写
@@ -168,8 +170,8 @@ python compiler.py examples/check_printf_format.c --entry main_ --run
 
 ```powershell
 python compiler.py examples/check_longlong.c --entry main_ --run
-# ll add ok
-# ll mul ok
+# add=0x0000000100000007
+# mul=0x0000000300000015
 ```
 
 ### check_recursion.c —— 递归 `fib(10)`
@@ -178,7 +180,7 @@ python compiler.py examples/check_longlong.c --entry main_ --run
 
 ```powershell
 python compiler.py examples/check_recursion.c --entry main_ --run
-# fib ok
+# fib(10)=55
 ```
 
 ## 浮点（`float_*`）
@@ -255,17 +257,17 @@ python compiler.py examples/boundary_bigarray.c --entry main_ --run
 # 预期失败：LowerError: 写地址 ... 不在可访问的映射中
 
 python compiler.py examples/boundary_bigarray.c --entry main_ --ram-bytes 1024 --run
-# big ok
+# array_count=100 sum=4950
 ```
 
 ### boundary_stack.c —— 递归栈深度
 
-栈帧约 32 字节。默认 256 字节工作区下深度 1..4 输出 `stack ok`；深度 5 起
+栈帧约 32 字节。默认 256 字节工作区下深度 1..4 可输出深度和；深度 5 起
 会超出栈容量破坏运行状态，此时请限制步数或增大 RAM：
 
 ```powershell
 '4' | python compiler.py examples/boundary_stack.c --entry main_ --run
-# stack ok
+# depth=4 sum=10 expected=10
 
 # 超出容量时的安全观察方式（被 --max-steps 中止，退出码 3）：
 '6' | python compiler.py examples/boundary_stack.c --entry main_ --max-steps 1000000000 --run
@@ -273,15 +275,15 @@ python compiler.py examples/boundary_bigarray.c --entry main_ --ram-bytes 1024 -
 
 ### boundary_stack_deep.c —— 大栈帧边界
 
-每层 `sumto` 栈帧约 80 字节。默认 256 字节工作区下深度 1 输出 `deep ok`，
-深度 2 起越界；用 `--ram-bytes 1024` 时深度 3 可通过：
+每层 `sumto` 栈帧约 80 字节。默认 256 字节工作区下深度 1 可输出深度和，
+深度 2 起越界；用 `--ram-bytes 1024` 时深度 3 可运行：
 
 ```powershell
 python compiler.py examples/boundary_stack_deep.c --entry main_ --run
-# deep ok（无输入默认深度 1）
+# depth=1 sum=1 expected=1（无输入默认深度 1）
 
 '3' | python compiler.py examples/boundary_stack_deep.c --entry main_ --ram-bytes 1024 --run
-# deep ok
+# depth=3 sum=6 expected=6
 ```
 
 ## 真实程序与 MD5 内核（`md5*`）
@@ -338,17 +340,17 @@ echo hello | python compiler.py examples/linux_echo.c --entry main_ --linux-sysc
 
 ```powershell
 python compiler.py examples/linux_fs.c --entry main_ --linux-syscalls --run
-# getcwd: absolute ok
-# chdir+getcwd: ok
+# getcwd: C:/Data/code/project
+# chdir+getcwd: C:/Data/code/project/bfvmn_fs_demo
 # fstat: size=0x0000000e regular=1
 # llseek+read: syscalls
 # pread+pwrite: HELLO
-# fchmod: ok
-# stat+access: ok
-# link+rename: ok
-# symlink+readlink: ok      （Windows 无权限时可能是 unsupported on host）
-# fchdir: ok
-# cleanup: ok
+# fchmod: ret=0x00000000 requested_mode=0600
+# stat+access: size=0x00000005 read=1
+# link+rename: moved=moved.bin size=0x00000005
+# symlink+readlink: target=data.bin      （Windows 无权限时可能是 unsupported on host）
+# fchdir: cwd=C:/Data/code/project/bfvmn_fs_demo
+# cleanup: removed=bfvmn_fs_demo
 ```
 
 ### linux_dir.c —— 目录枚举
@@ -359,9 +361,9 @@ python compiler.py examples/linux_fs.c --entry main_ --linux-syscalls --run
 ```powershell
 python compiler.py examples/linux_dir.c --entry main_ --linux-syscalls --run
 # getdents64: dot=1 alpha=1 beta=1 sub=1 dir=1 reg=1
-# fchdir: ok
-# unlinkat: ok
-# cleanup: ok
+# fchdir: cwd=C:/Data/code/project/bfvmn_dir_demo
+# unlinkat: removed=alpha.txt,beta.txt,sub
+# cleanup: removed=bfvmn_dir_demo
 ```
 
 ### linux_pipe.c —— 管道与描述符复制
@@ -372,9 +374,10 @@ python compiler.py examples/linux_dir.c --entry main_ --linux-syscalls --run
 ```powershell
 python compiler.py examples/linux_pipe.c --entry main_ --linux-syscalls --run
 # pipe2: pipe-data
-# dup: ok
+# dup: duplicated stdout
+# dup: saved_fd=3 flags=0x00000000 fd_flags=0x00000001
 # dup3: file=redirected
-# pipe+dup+fcntl: ok
+# pipe+dup+fcntl: sync_ret=0x00000000 removed=bfvmn_pipe_out.txt
 ```
 
 ### linux_sysinfo.c —— 身份、时间、随机数与杂项
@@ -387,13 +390,14 @@ python compiler.py examples/linux_pipe.c --entry main_ --linux-syscalls --run
 ```powershell
 python compiler.py examples/linux_sysinfo.c --entry main_ --linux-syscalls --run
 # uname: Linux riscv32
-# identity: pid>0 ids_consistent tid=pid
-# time: realtime=ok res=ok monotonic_advanced=1
-# gettimeofday: ok
-# getrandom: len=0x10 nonzero=1
-# umask: ok
-# ioctl: ENOTTY
-# sched_yield: ok
+# identity: pid=1234 ppid=1 uid=1000 euid=1000 gid=1000 egid=1000 tid=1234
+# time: realtime=1760000000.123456789 resolution_ns=1 monotonic_delta_ns=5000000
+# gettimeofday: sec=1760000000 usec=123456
+# getrandom: len=16 bytes=0x...
+# getrandom edge: zero_len_ret=0x00000000 bad_flags_ret=0xffffffee
+# umask: previous=0x00000012 restored_previous=0x0000001f
+# ioctl: ret=0xffffffe7 (ENOTTY)
+# sched_yield: ret=0x00000000
 ```
 
 ### linux_socketpair.c / linux_tcp.c / linux_udp.c / linux_message.c —— Socket
@@ -410,6 +414,11 @@ python compiler.py examples/linux_udp.c --entry main_ --linux-syscalls --run
 python compiler.py examples/linux_message.c --entry main_ --linux-syscalls --run
 ```
 
+输出示例为 `socketpair: received=ping eof_after_shutdown=1`、
+`tcp: port=xxxxx payload=ping family=inet`、
+`udp: port=xxxxx payload=data source_family=inet` 和
+`message: first=ab second=cdef total=6`。
+
 每次传输最多 4096 字节；消息最多包含 16 个 `iovec`，不支持辅助控制数据。
 Windows 上本地 socket 对通过回环连接模拟。详见 [SYSCALLS.md](../SYSCALLS.md)。
 
@@ -423,6 +432,30 @@ python compiler.py examples/linux_http.c --entry main_ --linux-syscalls --run
 ```
 
 浏览器访问 [http://127.0.0.1:8080/](http://127.0.0.1:8080/)。
+
+### https_client.c —— 从 TCP socket 发起 HTTPS GET
+
+这是独立的原生示例。客户端解析域名后调用 `socket` 和 `connect`，通过 `send` 和
+`recv` 给 BearSSL 提供 TCP 字节流。BearSSL 在进程内完成 TLS 1.2、SNI 和证书验证。
+BF 运行器及其系统调用协议无需改动。
+
+下载并解包 [BearSSL 0.6 源码](https://bearssl.org/bearssl-0.6.tar.gz)，准备目标网站
+信任链对应的 DER 根证书。在 Windows 的 Visual Studio 开发者 PowerShell 里运行：
+
+```powershell
+$env:BFVMN_CC = 'cl'
+python examples/build_https.py path/to/bearssl-0.6
+Invoke-WebRequest https://letsencrypt.org/certs/isrgrootx1.der -OutFile build/isrgrootx1.der
+.\build\https_client.exe www.bearssl.org / build/isrgrootx1.der
+```
+
+Linux 上用 GCC 运行同一构建命令，生成 `build/https_client`。参数依次为域名、以 `/`
+开头的请求路径、DER 根证书文件和可选端口，端口默认 443。若手上是 PEM 根证书，可用
+`openssl x509 -in root.pem -outform DER -out root.der` 转换。
+
+客户端发送 HTTP/1.0 GET，将响应状态行、头部和二进制正文写入 stdout。HTTP 重定向
+通过原始状态码和 `Location` 返回。客户端根据 `Content-Length` 或经过 TLS 认证的关闭
+确认正文读取完毕。证书验证失败、响应截断或传输失败均返回非零退出码。
 
 ## 公共头文件
 

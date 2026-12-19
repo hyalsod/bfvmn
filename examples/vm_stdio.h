@@ -31,6 +31,43 @@ static inline void vm_putbyte(int byte) {
 }
 #endif
 
+static void vm_puthex8(unsigned int value) {
+    static const char hex[] = "0123456789abcdef";
+    vm_putbyte(hex[(value >> 4) & 15]);
+    vm_putbyte(hex[value & 15]);
+}
+
+static void vm_puthex32(unsigned long value) {
+    static const char hex[] = "0123456789abcdef";
+    int shift;
+    for (shift = 28; shift >= 0; shift -= 4)
+        vm_putbyte(hex[(value >> shift) & 15u]);
+}
+
+static void vm_puthex64(unsigned long long value) {
+    vm_puthex32((unsigned long)(value >> 32));
+    vm_puthex32((unsigned long)value);
+}
+
+static void vm_putdec(unsigned long value) {
+    static const unsigned long powers[] = {
+        1000000000ul, 100000000ul, 10000000ul, 1000000ul,
+        100000ul, 10000ul, 1000ul, 100ul, 10ul, 1ul
+    };
+    int i, started = 0;
+    for (i = 0; i < 10; ++i) {
+        unsigned int digit = 0;
+        while (value >= powers[i]) {
+            value -= powers[i];
+            ++digit;
+        }
+        if (digit || started || i == 9) {
+            vm_putbyte('0' + digit);
+            started = 1;
+        }
+    }
+}
+
 /* Freestanding printf subset: literals, %%, %s and %c. */
 static int printf(const char *fmt, ...) {
     va_list args;

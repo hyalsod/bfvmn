@@ -1,5 +1,5 @@
 /* check_core.c —— 基础能力自检：数组 / 结构体 / switch / 函数指针 / 字符串常量。
- * 期望输出 "core ok"（返回 105）。
+ * 输出各个操作的结果（总和为 105）。
  * 注意：这里刻意不放 fib(10) —— 它单独有 check_recursion.c；把两者放一起会
  * 让 main 的 64 字节栈帧叠上 fib 的 144 字节栈帧，默认 256 字节工作区装不下。
  */
@@ -35,12 +35,21 @@ static int pick(int x) {
 int main_(void) {
     int arr[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     struct pair p = {20, 22};
-    int r = 0;
-    r += sum(arr, 8);        /* 36 */
-    r += pick(7);            /* 17 */
-    r += apply(twice, 5);    /* 10 */
-    r += p.a + p.b;          /* 42 */
-    /* r == 105 */
-    printf("%s", r == 105 ? "core ok\n" : "core bad\n");
+    int arr_sum = sum(arr, 8);
+    int picked = pick(7);
+    int applied = apply(twice, 5);
+    int pair_sum = p.a + p.b;
+    int r = arr_sum + picked + applied + pair_sum;
+    printf("sum=");
+    vm_putdec((unsigned long)arr_sum);
+    printf(" pick=");
+    vm_putdec((unsigned long)picked);
+    printf(" apply=");
+    vm_putdec((unsigned long)applied);
+    printf(" pair=");
+    vm_putdec((unsigned long)pair_sum);
+    printf(" total=");
+    vm_putdec((unsigned long)r);
+    vm_putbyte('\n');
     return r;
 }

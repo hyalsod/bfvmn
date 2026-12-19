@@ -1,4 +1,4 @@
-#include "linux_syscall.h"
+#include "vm_stdio.h"
 
 /* A local stream pair can be used through read/write as well as send/recv. */
 int main_(void)
@@ -14,6 +14,7 @@ int main_(void)
     if (linux_recv(pair[1], buf, 1, 0) != 0) return 6;
     linux_close(pair[0]);
     linux_close(pair[1]);
-    linux_write(1, "socketpair ok\n", 14);
+    linux_write(1, "socketpair: received=ping eof_after_shutdown=1\n",
+                sizeof("socketpair: received=ping eof_after_shutdown=1\n") - 1);
     return 0;
 }

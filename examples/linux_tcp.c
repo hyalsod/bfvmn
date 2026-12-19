@@ -1,4 +1,4 @@
-#include "linux_syscall.h"
+#include "linux_demo.h"
 
 /* Create a loopback listener and client in one process. Port 0 is assigned
  * by the host; getsockname supplies the actual port before connect. */
@@ -31,9 +31,16 @@ int main_(void)
     if (linux_send(client, "ping", 4, 0) != 4) return 9;
     if (linux_recv(stream, buf, 4, LINUX_MSG_WAITALL) != 4) return 10;
     if (buf[0] != 'p' || buf[3] != 'g') return 11;
+    demo_puts("tcp: port=");
+    vm_putdec((unsigned long)linux_htons(addr.sin_port));
+    demo_puts(" payload=");
+    vm_putbyte(buf[0]);
+    vm_putbyte(buf[1]);
+    vm_putbyte(buf[2]);
+    vm_putbyte(buf[3]);
+    demo_puts(" family=inet\n");
     linux_close(stream);
     linux_close(client);
     linux_close(listener);
-    linux_write(1, "tcp ok\n", 7);
     return 0;
 }

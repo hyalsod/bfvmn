@@ -10,6 +10,7 @@
 static char g_buf[64];
 static char g_path[] = "bfvmn_pipe_out.txt";
 static const char g_msg[] = "pipe-data";
+static const char g_dup[] = "dup: duplicated stdout\n";
 static const char g_redir[] = "redirected\n";
 
 int main_(void)
@@ -39,11 +40,17 @@ int main_(void)
     /* ---- dup: duplicate stdout, write through the copy ---- */
     saved = linux_dup(1);
     demo_check(saved >= 0, "dup stdout", 8);
-    r = linux_write((int)saved, "dup: ok\n", 8);
-    demo_check(r == 8, "write dup", 9);
-    demo_check(linux_fcntl((int)saved, LINUX_F_GETFL, 0) >= 0, "F_GETFL", 10);
+    r = linux_write((int)saved, g_dup, sizeof(g_dup) - 1);
+    demo_check(r == (long)(sizeof(g_dup) - 1), "write dup", 9);
+    r = linux_fcntl((int)saved, LINUX_F_GETFL, 0);
+    demo_check(r >= 0, "F_GETFL", 10);
     demo_check(linux_fcntl((int)saved, LINUX_F_SETFD, 1) == 0 &&
                linux_fcntl((int)saved, LINUX_F_GETFD, 0) == 1, "F_SETFD", 11);
+    demo_puts("dup: saved_fd=");
+    vm_putdec((unsigned long)saved);
+    demo_puts(" flags=0x");
+    demo_puthex32((unsigned long)r);
+    demo_puts(" fd_flags=0x00000001\n");
     demo_check(linux_close((int)saved) == 0, "close dup", 12);
 
     /* ---- dup3: redirect fd 1 to a file, then restore ---- */
@@ -82,6 +89,8 @@ int main_(void)
     demo_check(linux_sync() == 0, "sync", 27);
     r = linux_unlinkat(LINUX_AT_FDCWD, g_path, 0);
     demo_check(r == 0, "unlink redirect", 28);
-    demo_puts("pipe+dup+fcntl: ok\n");
+    demo_puts("pipe+dup+fcntl: sync_ret=0x00000000 removed=");
+    demo_puts(g_path);
+    demo_puts("\n");
     linux_exit(0);
 }

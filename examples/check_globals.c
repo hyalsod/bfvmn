@@ -1,6 +1,6 @@
 /* check_globals.c —— 可写全局自检：.data 初值、.bss 零初始化与静态全局写入。
  * 用 volatile 强制真正访存，避免 gcc -O2 常量折叠掩盖行为。
- * 期望输出 "init42=1 zero0=1 write99=1 static7=1"。
+ * 输出初始化值、写入后的值和静态全局值。
  */
 #include "vm_stdio.h"
 
@@ -14,7 +14,14 @@ int main_(void) {
     g_zero = 99;
     int c = g_zero;
     int d = s_init;
-    printf("init42=%c zero0=%c write99=%c static7=%c\n",
-           '0' + (a == 42), '0' + (b == 0), '0' + (c == 99), '0' + (d == 7));
+    printf("init=");
+    vm_putdec((unsigned long)a);
+    printf(" zero=");
+    vm_putdec((unsigned long)b);
+    printf(" write=");
+    vm_putdec((unsigned long)c);
+    printf(" static=");
+    vm_putdec((unsigned long)d);
+    vm_putbyte('\n');
     return 0;
 }

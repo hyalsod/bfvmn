@@ -36,10 +36,8 @@ int main_(void)
     r = linux_getcwd(g_cwd, sizeof(g_cwd));
     demo_check(r > 0, "getcwd", 1);
     demo_puts("getcwd: ");
-    demo_puts((g_cwd[0] == '/' ||
-               ((g_cwd[0] >= 'A' && g_cwd[0] <= 'Z') && g_cwd[1] == ':') ||
-               ((g_cwd[0] >= 'a' && g_cwd[0] <= 'z') && g_cwd[1] == ':'))
-                  ? "absolute ok\n" : "bad\n");
+    demo_puts(g_cwd);
+    demo_puts("\n");
 
     r = linux_mkdirat(LINUX_AT_FDCWD, g_dir, 0755);
     demo_check(r == 0, "mkdirat", 2);
@@ -47,7 +45,9 @@ int main_(void)
     demo_check(r == 0, "chdir", 3);
     r = linux_getcwd(g_cwd, sizeof(g_cwd));
     demo_check(r > 0 && demo_endswith(g_cwd, g_dir), "getcwd after chdir", 4);
-    demo_puts("chdir+getcwd: ok\n");
+    demo_puts("chdir+getcwd: ");
+    demo_puts(g_cwd);
+    demo_puts("\n");
 
     /* ---- create / write / stat / seek / pread / pwrite ---- */
     fd = linux_openat(LINUX_AT_FDCWD, "data.bin",
@@ -94,8 +94,9 @@ int main_(void)
     demo_check(r == 0, "fsync", 17);
     if (linux_fdatasync((int)fd) != 0) linux_exit(18);
     r = linux_fchmod((int)fd, 0600);
-    if (r == 0) demo_puts("fchmod: ok\n");
-    else demo_puts("fchmod: unsupported\n");
+    demo_puts("fchmod: ret=0x");
+    demo_puthex32((unsigned long)r);
+    demo_puts(" requested_mode=0600\n");
     linux_close((int)fd);
 
     /* ---- newfstatat / faccessat / faccessat2 ---- */
@@ -111,7 +112,9 @@ int main_(void)
                "fchmodat", 23);
     demo_check(linux_fchmodat2(LINUX_AT_FDCWD, "data.bin", 0644, 0) == 0,
                "fchmodat2", 24);
-    demo_puts("stat+access: ok\n");
+    demo_puts("stat+access: size=0x");
+    demo_puthex32((unsigned long)g_st.st_size);
+    demo_puts(" read=1\n");
 
     /* ---- hard link / rename / renameat2 NOREPLACE ---- */
     r = linux_linkat(LINUX_AT_FDCWD, "data.bin",
@@ -126,7 +129,9 @@ int main_(void)
                             LINUX_AT_FDCWD, "moved.bin",
                             LINUX_RENAME_NOREPLACE);
         demo_check(r == -17, "renameat2 NOREPLACE", 27);
-        demo_puts("link+rename: ok\n");
+        demo_puts("link+rename: moved=moved.bin size=0x");
+        demo_puthex32((unsigned long)g_st2.st_size);
+        demo_puts("\n");
     } else {
         demo_puts("link+rename: unsupported\n");
     }
@@ -139,7 +144,9 @@ int main_(void)
         if (n > 0) {
             g_readlink[n] = 0;
             demo_check(demo_streq(g_readlink, "data.bin"), "readlinkat", 28);
-            demo_puts("symlink+readlink: ok\n");
+            demo_puts("symlink+readlink: target=");
+            demo_puts(g_readlink);
+            demo_puts("\n");
         } else {
             demo_puts("symlink+readlink: readlink unsupported\n");
         }
@@ -155,7 +162,9 @@ int main_(void)
     demo_check(linux_fchdir((int)dirfd) == 0, "fchdir", 31);
     r = linux_getcwd(g_cwd, sizeof(g_cwd));
     demo_check(r > 0 && demo_endswith(g_cwd, g_dir), "fchdir cwd", 32);
-    demo_puts("fchdir: ok\n");
+    demo_puts("fchdir: cwd=");
+    demo_puts(g_cwd);
+    demo_puts("\n");
     linux_close((int)dirfd);
 
     /* ---- cleanup ---- */
@@ -167,6 +176,8 @@ int main_(void)
     linux_chdir("..");
     r = linux_unlinkat(LINUX_AT_FDCWD, g_dir, LINUX_AT_REMOVEDIR);
     demo_check(r == 0, "rmdir cleanup", 33);
-    demo_puts("cleanup: ok\n");
+    demo_puts("cleanup: removed=");
+    demo_puts(g_dir);
+    demo_puts("\n");
     linux_exit(0);
 }

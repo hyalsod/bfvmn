@@ -85,7 +85,9 @@ int main_(void)
     r = linux_getcwd(g_cwd, sizeof(g_cwd));
     demo_check(r > 0 && demo_endswith(g_cwd, g_dir), "fchdir cwd", 14);
     linux_close((int)dirfd);
-    demo_puts("fchdir: ok\n");
+    demo_puts("fchdir: cwd=");
+    demo_puts(g_cwd);
+    demo_puts("\n");
 
     /* unlinkat with and without AT_REMOVEDIR */
     demo_check(linux_unlinkat(LINUX_AT_FDCWD, "alpha.txt", 0) == 0,
@@ -99,7 +101,9 @@ int main_(void)
     demo_check(linux_chdir("..") == 0, "chdir back", 19);
     demo_check(linux_unlinkat(LINUX_AT_FDCWD, g_dir,
                               LINUX_AT_REMOVEDIR) == 0, "rmdir root", 21);
-    demo_puts("unlinkat: ok\n");
-    demo_puts("cleanup: ok\n");
+    demo_puts("unlinkat: removed=alpha.txt,beta.txt,sub\n");
+    demo_puts("cleanup: removed=");
+    demo_puts(g_dir);
+    demo_puts("\n");
     linux_exit(0);
 }

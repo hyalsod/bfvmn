@@ -1,4 +1,4 @@
-#include "linux_syscall.h"
+#include "linux_demo.h"
 
 /* Send one datagram to a host-assigned loopback port and inspect its source. */
 static struct linux_sockaddr_in addr, source;
@@ -24,8 +24,15 @@ int main_(void)
     if (linux_recvfrom(receiver, buf, 4, 0, &source, &len) != 4) return 6;
     if (len != sizeof(source) || source.sin_family != LINUX_AF_INET ||
         buf[0] != 'd' || buf[3] != 'a') return 7;
+    demo_puts("udp: port=");
+    vm_putdec((unsigned long)linux_htons(addr.sin_port));
+    demo_puts(" payload=");
+    vm_putbyte(buf[0]);
+    vm_putbyte(buf[1]);
+    vm_putbyte(buf[2]);
+    vm_putbyte(buf[3]);
+    demo_puts(" source_family=inet\n");
     linux_close(sender);
     linux_close(receiver);
-    linux_write(1, "udp ok\n", 7);
     return 0;
 }

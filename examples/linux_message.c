@@ -1,4 +1,4 @@
-#include "linux_syscall.h"
+#include "vm_stdio.h"
 
 /* Gather two pieces into one stream message and scatter them on receipt. */
 static struct linux_iovec send_iov[2], recv_iov[2];
@@ -26,6 +26,7 @@ int main_(void)
     if (first[0] != 'a' || first[1] != 'b' || second[0] != 'c' || second[3] != 'f') return 4;
     linux_close(pair[0]);
     linux_close(pair[1]);
-    linux_write(1, "message ok\n", 11);
+    linux_write(1, "message: first=ab second=cdef total=6\n",
+                sizeof("message: first=ab second=cdef total=6\n") - 1);
     return 0;
 }

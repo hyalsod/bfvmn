@@ -57,14 +57,16 @@ class LinuxSocketsTest(unittest.TestCase):
             find_gcc()
         except SystemExit:
             self.skipTest("RISC-V GCC is not installed")
-        cases = [("examples/linux_socketpair.c", b"socketpair ok\n"),
-                 ("examples/linux_tcp.c", b"tcp ok\n"),
-                 ("examples/linux_udp.c", b"udp ok\n"),
-                 ("examples/linux_message.c", b"message ok\n"),
-                 ("tests/fixtures/linux_sockets.c", b"socket edges ok\n")]
+        cases = [("examples/linux_socketpair.c",
+                  b"socketpair: received=ping eof_after_shutdown=1\n", False),
+                 ("examples/linux_tcp.c", b"tcp: port=", True),
+                 ("examples/linux_udp.c", b"udp: port=", True),
+                 ("examples/linux_message.c",
+                  b"message: first=ab second=cdef total=6\n", False),
+                 ("tests/fixtures/linux_sockets.c", b"socket edges ok\n", False)]
         with tempfile.TemporaryDirectory() as td:
             program = Path(td) / "socket.bfc"
-            for source, expected in cases:
+            for source, expected, prefix in cases:
                 with self.subTest(source=source):
                     p = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "compiler.py"),
                                         str(ROOT / source), "--entry", "main_", "--linux-syscalls",
@@ -73,7 +75,10 @@ class LinuxSocketsTest(unittest.TestCase):
                     p = subprocess.run([str(self.runner), "--quiet", "--linux-syscalls", str(program)],
                                        capture_output=True, timeout=180)
                     self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                    self.assertEqual(p.stdout, expected)
+                    if prefix:
+                        self.assertTrue(p.stdout.startswith(expected), p.stdout)
+                    else:
+                        self.assertEqual(p.stdout, expected)
 
 
 if __name__ == "__main__":
