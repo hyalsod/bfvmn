@@ -6,12 +6,38 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'stage1'))
 
 from ref_s1 import run
-from s1_to_bf import bytes_of, translate
+from s1_to_bf import Translator, bytes_of, translate
+
+
+class StreamingTranslationTest(unittest.TestCase):
+    def test_replayed_fragments_match_buffered_translation(self):
+        src = ("k1#3 [1 q2#17\n"
+               ">3 k3#9 <3 c3@2 X1#7\n"
+               "L1#1 L1#1 ]1\n") * 12
+        owners = ["loop", "body", "body"] * 12
+        buffered = Translator(line_owners=owners, explain=True)
+        expected = buffered.run(src).encode("ascii")
+        chunks = []
+        streamed = Translator(sink=chunks.append, line_owners=owners, explain=True)
+        streamed.b._chunk_size = 4096
+
+        with patch.object(streamed, "_emit_item", wraps=streamed._emit_item) as emit:
+            self.assertEqual(streamed.stream(src), len(expected))
+        self.assertLess(emit.call_count, buffered.n_ins - 12)  # 除去已融合的 12 条指令
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(b"".join(chunks), expected)
+        self.assertEqual(streamed.segments, buffered.segments)
+        self.assertEqual(streamed.details, buffered.details)
+        self.assertEqual(streamed.stats, buffered.stats)
+        self.assertEqual(streamed.n_ins, buffered.n_ins)
+        self.assertEqual(streamed.b.pos, buffered.b.pos)
+        self.assertEqual(streamed.b.max_addr, buffered.b.max_addr)
 
 
 class TranslationTest(unittest.TestCase):

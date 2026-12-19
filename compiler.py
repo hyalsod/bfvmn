@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -163,8 +164,8 @@ def stage1_to_bfc(s1_path: Path, bfc_path: Path,
                   probe=None) -> tuple[int, int]:
     """stage1 → BF 文本流 → .bfc：流式翻译 + 流式 LZMA 压缩。
 
-    Translator 每生成约 1 MiB BF 字节就交给 bfc.Compressor，不保留完整
-    BF 字符串/字节串；压缩输出只有百 KB 级，最后一次性写盘。
+    后台线程压缩上一块 BF 字节，Translator 同时生成下一块。
+    压缩输出收集在内存，最后一次性写盘。
     返回 (原始 BF 字节数, .bfc 字节数)。
     ``probe`` 非空时每个未压缩字节块先交给它（编译解释统计字符用）。
     """
@@ -174,16 +175,21 @@ def stage1_to_bfc(s1_path: Path, bfc_path: Path,
 
     src = s1_path.read_text(encoding="utf-8")
     comp = bfc.Compressor()
-    if probe is None:
-        sink = comp.write
-    else:
-        write = comp.write
+    pending = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
 
         def sink(chunk):
-            probe(chunk)
-            write(chunk)
-    tr = Translator(sink=sink, line_owners=line_owners, explain=explain)
-    raw = tr.stream(src)
+            nonlocal pending
+            if pending is not None:
+                pending.result()
+            if probe is not None:
+                probe(chunk)
+            pending = pool.submit(comp.write, chunk)
+
+        tr = Translator(sink=sink, line_owners=line_owners, explain=explain)
+        raw = tr.stream(src)
+        if pending is not None:
+            pending.result()
     if segments_out is not None:
         segments_out.extend(tr.segments)
     if details_out is not None:
@@ -314,7 +320,7 @@ def main(argv: list[str]) -> int:
         prog_path = bfc_path if want_bfc else bf_path
 
         if want_bfc:
-            print(f"[4/4] stage1 → Brainfuck → .bfc (流式翻译 + 压缩)", file=sys.stderr)
+            print(f"[4/4] stage1 → Brainfuck → .bfc (流式翻译与压缩并行)", file=sys.stderr)
             raw, comp = stage1_to_bfc(
                 s1_path, bfc_path, map_owners, map_segments,
                 explain=args.explain, details_out=map_details,

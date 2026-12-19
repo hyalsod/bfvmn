@@ -36,12 +36,13 @@ stage1 的 `>N`/`<N` 每次只移动 1 格，且 `[N`/`]N` 必须配对、循环
 from __future__ import annotations
 
 import sys
+from collections import OrderedDict
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 
-from bytebf import ByteBF, bytes_of, scratch, NBYTES          # noqa: E402
+from bytebf import ByteBF, bytes_of, scratch, NBYTES, SCRATCH_N  # noqa: E402
 from wordops import WordOpsMixin                       # noqa: E402
 from runtimeops import RuntimeOpsMixin                 # noqa: E402
 from ref_s1 import Ins, S1Error, parse, MASK32        # noqa: E402
@@ -88,13 +89,16 @@ class Translator:
         self.details: list[dict] = []
 
     PREVIEW_CHARS = 160
+    CACHE_BYTES = 8 << 20
+    CACHE_ENTRIES = 4096
 
     # ---------------- 地址 ----------------
     def W(self, tape: int) -> list[int]:
         return bytes_of(self.P[tape], tape)
 
     def S(self, tape: int) -> list[int]:
-        return [scratch(self.P[tape], i) for i in range(36)]
+        start = scratch(self.P[tape], 0)
+        return list(range(start, start + SCRATCH_N))
 
     def _tick(self, name: str) -> None:
         self.stats[name] = self.stats.get(name, 0) + 1
@@ -686,7 +690,14 @@ class Translator:
         if self.explain:
             self._record_detail(start, end, owner, items, head)
 
-    def _translate(self, src: str) -> None:
+    def _emit_item(self, it: Ins, eq_value: int | None, count: int) -> None:
+        if eq_value is None:
+            self.translate_ins(it)
+        else:
+            self._equal_const(it.tape, eq_value)
+            self.n_ins += count
+
+    def _translate(self, src: str, *, cache_fragments: bool = False) -> None:
         prog = parse(src)
         if self._record:
             owners = self.line_owners
@@ -694,6 +705,8 @@ class Translator:
             if len(owners) != nlines:
                 raise LowerError(
                     f"行归属映射长度 {len(owners)} 与 stage1 行数 {nlines} 不一致")
+        fragments = OrderedDict()
+        cache_bytes = 0
         skip = False
         for i, it in enumerate(prog):
             if skip:
@@ -709,23 +722,52 @@ class Translator:
             # (word XOR k) <u 1 is equality. Test bytes destructively since
             # both instructions overwrite the original word with a boolean.
             nxt = prog[i+1] if i+1 < len(prog) else None
+            eq_value = None
+            count = 1
             if (it.op == 'X' and it.form == 'imm' and nxt is not None
                     and nxt.tape == it.tape and nxt.op == 'L'
                     and nxt.form == 'imm' and nxt.arg == 1):
-                self._equal_const(it.tape, it.arg)
-                self.n_ins += 2
-                if self._record:
-                    self._finish_item(start, owner, [it, nxt])
+                eq_value = it.arg
+                count = 2
                 skip = True
             elif it.op == 'L' and it.form == 'imm' and it.arg == 1:
-                self._equal_const(it.tape, 0)
-                self.n_ins += 1
-                if self._record:
-                    self._finish_item(start, owner, [it])
+                eq_value = 0
+
+            if cache_fragments and it.op not in "><":
+                # BF 位移取决于指令使用的槽位和当前磁头。命中时重放
+                # 完全相同的字节，宏内部访问过的最高地址已经计入 max_addr。
+                key = (it.op, it.form, it.arg, it.tape, self.P[it.tape],
+                       self.b.pos, eq_value)
+                cached = fragments.get(key)
+                if cached is None:
+                    mark = self.b.stream_mark()
+                    depth = self._loop_depth
+                    stats = self.stats.copy()
+                    self._emit_item(it, eq_value, count)
+                    text = self.b.stream_fragment(mark)
+                    if text:
+                        ticks = tuple((name, n - stats.get(name, 0))
+                                      for name, n in self.stats.items()
+                                      if n != stats.get(name, 0))
+                        fragments[key] = (text, self.b.pos, self._loop_depth - depth, ticks)
+                        cache_bytes += len(text)
+                        while (cache_bytes > self.CACHE_BYTES
+                               or len(fragments) > self.CACHE_ENTRIES):
+                            _, oldest = fragments.popitem(last=False)
+                            cache_bytes -= len(oldest[0])
+                else:
+                    text, end_pos, depth, ticks = cached
+                    self.b.raw(text)
+                    self.b.pos = end_pos
+                    self.n_ins += count
+                    self._loop_depth += depth
+                    for name, n in ticks:
+                        self.stats[name] = self.stats.get(name, 0) + n
+                    fragments.move_to_end(key)
             else:
-                self.translate_ins(it)
-                if self._record:
-                    self._finish_item(start, owner, [it])
+                self._emit_item(it, eq_value, count)
+            if self._record:
+                self._finish_item(start, owner, [it, nxt] if count == 2 else [it])
         if self._loop_depth != 0:
             raise LowerError("内部错误：循环深度不平衡")
 
@@ -736,7 +778,7 @@ class Translator:
 
     def stream(self, src: str) -> int:
         """流式翻译：BF 字节块直接交给构造时的 sink，返回总字节数。"""
-        self._translate(src)
+        self._translate(src, cache_fragments=self.b._stream)
         self.b.flush()
         return self.b.n_cmds
 

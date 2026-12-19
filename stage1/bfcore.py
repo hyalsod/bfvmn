@@ -113,6 +113,17 @@ class BF:
         if self._stream:
             self._flush_stream()
 
+    def stream_mark(self) -> tuple[int, int, int]:
+        """标记当前流式输出位置，供 stream_fragment() 使用。"""
+        return self.n_cmds, self._pending, len(self._parts)
+
+    def stream_fragment(self, mark: tuple[int, int, int]) -> str:
+        """取仍在缓冲区里的片段，忽略已 flush 或太短的片段。"""
+        flushed, pending, index = mark
+        if flushed != self.n_cmds or self._pending - pending < 64:
+            return ""
+        return "".join(self._parts[index:])
+
     def __str__(self) -> str:
         return self.code()
 
