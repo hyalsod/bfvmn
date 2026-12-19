@@ -65,8 +65,9 @@
  *   2) 解析两遍（为了「精确分配、无 realloc 峰值」）：
  *        第 1 遍：统计指令数、折叠后操作数、括号深度并**校验括号配对**；
  *        第 2 遍：发射折叠后的操作数组，同时填好跳转表。
- *      非指令字符在第 1 遍就被跳过，后续所有逻辑都针对紧凑的指令流。
- *   3) 折叠相同的相邻 + - > < 和短搬运循环（`--no-fold` 可关闭）。
+ *      两遍共用同一份源码和游程读取器，`.bfc` 只在加载时解压一次。
+ *   3) 折叠相同的相邻 + - > <，预计算线性循环的每轮代价和目标偏移。
+ *      常规执行还会缓存小型嵌套循环的输入、结果和步数（`--no-fold` 可关闭）。
  *      `+` 与 `-` 不互相抵消，`>` 与 `<` 不互相抵消 —— 因为抵消会让
  *      「折叠后步数 == 未折叠步数」失效（见第二节）。
  *   4) 操作数组是 8 字节定长结构（int32 载荷 + 1 字节操作码），
@@ -75,8 +76,7 @@
  *   5) 磁带用 calloc 几何增长；**扩容只拷贝真正被触及的区间**
  *      （区间外的字节一定是 0，拷贝它们纯属浪费）。
  *   6) 输出使用 64 KiB 缓冲。输入通过 fgetc 按需读取，支持交互式单行输入。
- *   7) 没有诊断功能的常规运行走专用热循环，省去快照、像素、热力图和 syscall
- *      分支。需要这些功能时仍走完整循环。
+ *   7) 没有快照、像素或热力图的运行走专用热循环，syscall 仅在 I/O 处处理。
  *
  * ----------------------------------------------------------------------------
  * 四、退出码
@@ -119,7 +119,7 @@
  *   min..max，含中间的 0 填充），是终态；快照是过程中的多张，每张的区间是
  *   **当时**已经触及的范围。
  *
- *   快照会关掉短搬运循环的快速路径（transfer_loop），因为它把整个循环折叠
+ *   快照会关掉循环的快速路径，因为它把整个循环折叠
  *   成一次派发、没有可插入快照的中间状态。开着快照时不走这条路径既保证
  *   快照点精确，也让「拍不拍快照」不影响磁盘上看到的磁带演化序列。
  *
@@ -195,7 +195,7 @@
  *       指令，`>` `<` 不算访问。
  *   `--max-steps` 中止时最后跨过上限的折叠操作按实际执行计入，与磁带状态一致。
  *
- *   性能：开启热力图**不会关闭**短搬运循环快速路径 transfer_loop。heat_note_transfer
+ *   性能：开启热力图仍可折叠已访问区间内的线性循环。heat_note_transfer
  *   用闭式公式把一次折叠循环等价展开（`[` 执行 1 次；循环体各操作与 `]` 各执行
  *   n 次；ADD 的 n*|v| 次访问/驻留按地址累加；MOVE 的 n 步用差分数组区间加），
  *   所以既与逐操作执行逐位一致，又不需要重放几十亿次循环体。热循环里把计数数组
@@ -253,12 +253,12 @@
  *   - `,` 只从单一输入流读取（stdin 或 -i 指定的文件），不支持多路输入；
  *   - 括号配对错误只报告第一处（多余的 `]` 立即报；缺少 `]` 时报最内层
  *     那个未匹配的 `[`）；
- *   - 仅做 run-length 折叠，不识别 `[-]` 清零等语义模式（那会改变步数口径）。
+ *   - 整段执行会跨过步数上限或磁带边界时，回退到原操作逐项执行。
  *
  * ----------------------------------------------------------------------------
  * 七、构建与用法
  * ----------------------------------------------------------------------------
- *   gcc -std=c99 -O2 -Wall -Wextra -o bf_run stage0/bf_run.c
+ *   python stage0/build.py
  *   bf_run hello.bf
  *   bf_run --max-steps 1000000 --stats-json big.bf input.bin
  *   bf_run --check huge.bf          # 只解析校验，不执行
@@ -314,6 +314,7 @@
 #include "runner/pixel.inc"
 #include "runner/heatmap.inc"
 #include "runner/config.inc"
+#include "runner/loop_cache.inc"
 #include "runner/executor.inc"
 #include "runner/reporting.inc"
 
@@ -324,7 +325,7 @@ int main(int argc, char **argv)
     ParseInfo pi;
     Op *ops = NULL;
     int32_t *bstack = NULL;
-    Src src;
+    Src src = {0};
     Tape tape;
     OutBuf ob;
     RunStats st;
@@ -371,31 +372,31 @@ int main(int argc, char **argv)
         die(1, "cannot read program file '%s': %s", cfg.prog_path, strerror(errno));
 #endif
     }
-    load_seconds = now_seconds() - t_load0;
     cfg.prog_bytes = (uint64_t)blob.size;
 
-    /* 自动识别 .bf / .bfc（按魔数），两条路都走同一份扫描与折叠代码 */
-    src_open(&src, blob.data, blob.size);
-    if (src.is_bfc && !(cfg.linux_syscalls && cfg.quiet)) {
-        fprintf(stderr, "[bf_run] format    : compressed (.bfc), %llu bytes on disk\n",
-                (unsigned long long)blob.size);
+    src.data = blob.data;
+    src.size = blob.size;
+    if (bfc_probe(blob.data, blob.size)) {
+        const char *err = bfc_decode(&src, blob.data, blob.size);
+        if (!(cfg.linux_syscalls && cfg.quiet)) {
+            fprintf(stderr, "[bf_run] format    : compressed (.bfc), %llu bytes on disk\n",
+                    (unsigned long long)blob.size);
+        }
+        if (err != NULL) {
+            fprintf(stderr, "[bf_run] parse error: corrupt .bfc stream: %s\n", err);
+            blob_free(&blob);
+            return 2;
+        }
     }
+    load_seconds = now_seconds() - t_load0;
 
     /* ---- 第一遍：统计 + 校验括号 ---- */
     t_parse0 = now_seconds();
-    {
-        int sr = scan_program(&src, cfg.fold, &pi);
-        if (sr == -2) {
-            fprintf(stderr, "[bf_run] parse error: corrupt .bfc stream: %s\n",
-                    src.err ? src.err : "unknown");
-            blob_free(&blob);
-            return 2;
-        }
-        if (sr != 0) {
-            report_bracket_error(&pi);
-            blob_free(&blob);
-            return 2;
-        }
+    if (scan_program(&src, cfg.fold, &pi) != 0) {
+        report_bracket_error(&pi);
+        free(src.decoded);
+        blob_free(&blob);
+        return 2;
     }
 
     if (cfg.check_only) {
@@ -403,13 +404,13 @@ int main(int argc, char **argv)
         print_check(&cfg, &pi, blob.size);
         fprintf(stderr, "[bf_run] check: %llu bytes scanned in %.3f s (load %.3f s)\n",
                 (unsigned long long)blob.size, parse_seconds, load_seconds);
-        src_close(&src);
+        free(src.decoded);
         blob_free(&blob);
         return 0;
     }
 
     if (pi.n_ops > (size_t)INT32_MAX) {
-        src_close(&src);
+        free(src.decoded);
         blob_free(&blob);
         die(1, "program too large: %llu folded ops (limit %lld)",
             (unsigned long long)pi.n_ops, (long long)INT32_MAX);
@@ -426,7 +427,6 @@ int main(int argc, char **argv)
     if (heat_p != NULL && heat.want_code) {
         if (pi.n_ops > 0) {
             heat.op_len = (uint32_t *)xmalloc(pi.n_ops * sizeof(uint32_t));
-            memset(heat.op_len, 0, pi.n_ops * sizeof(uint32_t));
             heat.op_exec = (uint64_t *)calloc(pi.n_ops, sizeof(uint64_t));
             if (heat.op_exec == NULL) {
                 die(1, "out of memory (code heatmap: %llu ops)",
@@ -434,12 +434,6 @@ int main(int argc, char **argv)
             }
         }
     }
-    /*
-     * 第二遍要从头再读一次源码。先把第一遍持有的资源放掉（`.bfc` 那块
-     * LZMA 解压缓冲），再重开 —— 否则两次解压的缓冲会叠加，白白多占几十 MB。
-     */
-    src_close(&src);
-    src_open(&src, blob.data, blob.size);
     build_program(&src, cfg.fold, ops, pi.n_ops, bstack, heat.op_len);
     if (bstack != NULL) {
         free(bstack);
@@ -448,7 +442,7 @@ int main(int argc, char **argv)
     parse_seconds = now_seconds() - t_parse0;
 
     /* 程序正文已经不需要了：几百 MB 的映射立刻还给系统 */
-    src_close(&src);
+    free(src.decoded);
     blob_free(&blob);
 
     /* --heatmap 的默认输出目录尽早建好：别等跑完几十分钟才报目录错误 */

@@ -196,13 +196,12 @@ static void blob_free(Blob *b)
 #define BFC_HEADER_SIZE 24
 #define BFC_PROPS_OFFSET 16
 
+/* 两遍解析共享一份只读源码。普通文件借用 Blob，压缩文件持有解压缓冲。 */
 typedef struct {
-    unsigned char *data; /* LZMA 解压出的 BF 文本（由 bfc_open 分配） */
-    size_t size;         /* 文本字节数 */
-    size_t pos;          /* 当前读位置 */
-    int bad;             /* 非 0 = 解析出错，见 err 字段 */
-    const char *err;     /* 出错原因 */
-} BfcReader;
+    const unsigned char *data;
+    size_t size;
+    unsigned char *decoded;
+} Src;
 
 /* 判断一段字节是不是 .bfc（按魔数 + 版本，不看扩展名） */
 static int bfc_probe(const unsigned char *data, size_t size)
@@ -237,13 +236,8 @@ static void bfc_lzma_free(ISzAllocPtr p, void *addr)
 
 static const ISzAlloc bfc_lzma_allocator = { bfc_lzma_alloc, bfc_lzma_free };
 
-/*
- * 初始化读取器：把整个数据段 LZMA 解压成 BF 文本。
- *
- * 成功返回 0；失败返回 -1（r->err 里给出原因）。
- * 成功时 r->data 指向一块**由本函数分配**的缓冲，由 bfc_close 释放。
- */
-static int bfc_open(BfcReader *r, const unsigned char *data, size_t size)
+/* 调用方已按魔数和长度确认文件头。返回 NULL 表示成功。 */
+static const char *bfc_decode(Src *src, const unsigned char *data, size_t size)
 {
     uint64_t want;
     unsigned char *text;
@@ -251,23 +245,16 @@ static int bfc_open(BfcReader *r, const unsigned char *data, size_t size)
     ELzmaStatus status;
     SRes res;
 
-    memset(r, 0, sizeof(*r));
-    if (!bfc_probe(data, size)) {
-        r->err = "not a .bfc file (bad magic or unsupported version)";
-        return -1;
-    }
     want = bfc_u64le(data + 8);
 
     if (want > (uint64_t)SIZE_MAX) {
-        r->err = "corrupt .bfc (declared size too large)";
-        return -1;
+        return "corrupt .bfc (declared size too large)";
     }
 
     /* 空程序是合法的：不需要解压，直接给一个 size=0 的读取器 */
     if (want == 0) {
-        r->data = NULL;
-        r->size = 0;
-        return 0;
+        src->size = 0;
+        return NULL;
     }
 
     text = (unsigned char *)xmalloc((size_t)want);
@@ -281,35 +268,12 @@ static int bfc_open(BfcReader *r, const unsigned char *data, size_t size)
         (status != LZMA_STATUS_FINISHED_WITH_MARK &&
          status != LZMA_STATUS_MAYBE_FINISHED_WITHOUT_MARK)) {
         free(text);
-        r->err = "corrupt .bfc (LZMA decompression failed)";
-        return -1;
+        return "corrupt .bfc (LZMA decompression failed)";
     }
 
-    r->data = text;
-    r->size = (size_t)want;
-    r->pos = 0;
-    return 0;
-}
-
-/* 释放 bfc_open 分配的文本缓冲；可重复调用 */
-static void bfc_close(BfcReader *r)
-{
-    if (r->data != NULL) {
-        free(r->data);
-        r->data = NULL;
-    }
-    r->size = 0;
-    r->pos = 0;
-}
-
-/* 取下一个原始字节：返回 1 成功、0 到末尾、-1 出错 */
-static int bfc_next(BfcReader *r, unsigned char *out)
-{
-    if (r->pos >= r->size) {
-        return 0;
-    }
-    *out = r->data[r->pos++];
-    return 1;
+    src->data = src->decoded = text;
+    src->size = (size_t)want;
+    return NULL;
 }
 
 /* ==========================================================================
@@ -330,87 +294,50 @@ enum {
 typedef struct {
     int32_t v;      /* OP_ADD/OP_MOVE: 有符号量; OP_JZ/OP_JNZ: 目标下标; 其它: 0 */
     uint8_t op;     /* 操作码 */
-    uint8_t pad[3]; /* pad[0] = 可用短搬运循环，余下字节只为布局稳定 */
+    uint8_t kind;   /* JZ 的循环类型；线性循环体内与 aux 一起存预计算结果 */
+    uint16_t aux;
 } Op;
 
 /* ==========================================================================
  * 4. 第一遍：统计 + 括号校验
  * ========================================================================== */
 
-/*
- * 程序源码的统一读取抽象。
- *
- * 未压缩的 .bf 是「整块内存 + 直接下标」，压缩的 .bfc 是「流式解码」。
- * 两者对上层是同一样东西：一个能顺序吐出原始字节的源。这样 scan_program
- * 与 build_program 的折叠/校验逻辑只写一份，两条路径绝不会出现语义分歧
- * —— 否则「同一程序压缩前后行为不同」这种 bug 极难查。
- *
- * 用函数指针而非宏：这里是冷路径（每字节一次），可读性比几个周期值钱。
- */
-typedef struct Src Src;
-struct Src {
-    /* 取下一个字节；返回 1 成功、0 到末尾、-1 格式错误（.bfc 用） */
-    int (*next)(Src *s, unsigned char *out);
-    /* 出错原因（next 返回过 -1 时有效） */
-    const char *err;
-    /* 已读出的字节数（.bf 用来报括号出错的偏移） */
-    size_t bytes_read;
-    /* .bf 用：整块内存 */
-    const unsigned char *data;
-    size_t size;
-    size_t pos;
-    /* .bfc 用 */
-    BfcReader bfc;
-    int is_bfc;
+/* 在两遍解析中复用同一个游程读取器。注释可以出现在游程中间；
+ * 只有碰到下一条不同的 BF 指令或达到 INT32_MAX 才结束当前操作。 */
+static const unsigned char command[256] = {
+    ['+'] = 1, ['-'] = 1, ['>'] = 1, ['<'] = 1,
+    ['.'] = 1, [','] = 1, ['['] = 1, [']'] = 1
 };
 
-/* .bf 的读取器：直接下标，末尾返回 0 */
-static int src_next_plain(Src *s, unsigned char *out)
+static inline int32_t read_run(const unsigned char *data, size_t size, size_t *pos,
+                               unsigned char c)
 {
-    if (s->pos >= s->size) {
-        return 0;
-    }
-    *out = s->data[s->pos++];
-    return 1;
-}
-
-/* .bfc 的读取器：转给流式解码器 */
-static int src_next_bfc(Src *s, unsigned char *out)
-{
-    int rc = bfc_next(&s->bfc, out);
-    if (rc < 0) {
-        s->err = s->bfc.err;
-    }
-    return rc;
-}
-
-/* 初始化源码：自动识别是否 .bfc（按魔数） */
-static void src_open(Src *s, const unsigned char *data, size_t size)
-{
-    memset(s, 0, sizeof(*s));
-    if (bfc_probe(data, size)) {
-        s->is_bfc = 1;
-        s->next = src_next_bfc;
-        if (bfc_open(&s->bfc, data, size) != 0) {
-            s->err = s->bfc.err;
-            s->next = NULL; /* 标记为不可用 */
+    size_t i = *pos;
+    size_t count = 1;
+    while (i < size && count < INT32_MAX) {
+        if (data[i] != c) {
+            if (command[data[i]]) break;
+            ++i;
+            continue;
         }
-        return;
+        ++i;
+        ++count;
+        /* 大段指针移动很常见。memcpy 允许未对齐加载，也不越过文件尾。 */
+        const uint64_t repeated = UINT64_C(0x0101010101010101) * c;
+        while (size - i >= 8 && count <= INT32_MAX - 8) {
+            uint64_t word;
+            memcpy(&word, data + i, sizeof(word));
+            if (word != repeated) break;
+            i += 8;
+            count += 8;
+        }
+        while (i < size && data[i] == c && count < INT32_MAX) {
+            ++i;
+            ++count;
+        }
     }
-    s->is_bfc = 0;
-    s->next = src_next_plain;
-    s->data = data;
-    s->size = size;
-    s->pos = 0;
-}
-
-/* 释放源码持有的资源（.bfc 的解压缓冲）；可重复调用 */
-static void src_close(Src *s)
-{
-    if (s->is_bfc) {
-        bfc_close(&s->bfc);
-    }
-    s->next = NULL;
+    *pos = i;
+    return (int32_t)count;
 }
 
 typedef struct {
@@ -432,44 +359,31 @@ typedef struct {
  *   - 非指令字符不打断 run（等价于「先剔除注释再折叠」）；
  *   - 单个 run 长度达到 INT32_MAX 时另起一个操作（步数仍然正确）。
  *
- * 返回 0 表示正常；-1 表示括号不配对（ParseInfo 里已填好位置）；
- * -2 表示源码本身解析失败（.bfc 损坏），原因在 s->err。
+ * 返回 0 表示正常；-1 表示括号不配对（ParseInfo 里已填好位置）。
  */
-static int scan_program(Src *s, int fold, ParseInfo *pi)
+static int scan_program(const Src *s, int fold, ParseInfo *pi)
 {
     size_t n_cmd = 0;
     size_t n_ops = 0;
     int64_t depth = 0;
     int64_t max_depth = 0;
-    unsigned char last = 0; /* 上一个已发射的可折叠字符；0 表示没有 */
-    int64_t run_len = 0;    /* 当前 run 已合并的字符数 */
     size_t *stack = NULL;   /* 记录未匹配 '[' 的偏移，仅用于报错 */
     size_t stack_cap = 0;
     size_t stack_len = 0;
     int stack_ok = 1;       /* 栈分配失败后退化为「只数深度、不记位置」 */
-    unsigned char c;
-    int rc;
+    size_t pos = 0;
 
     memset(pi, 0, sizeof(*pi));
-
-    if (s->next == NULL) {
-        return -2; /* .bfc 头就打不开 */
-    }
-
-    while ((rc = s->next(s, &c)) > 0) {
-        size_t i = s->bytes_read++; /* 本字节在解码流中的序号 */
+    while (pos < s->size) {
+        size_t i = pos;
+        unsigned char c = s->data[pos++];
         switch (c) {
         case '+':
         case '-':
         case '>':
         case '<':
-            n_cmd++;
-            if (!fold || last != c || run_len >= (int64_t)INT32_MAX) {
-                n_ops++;
-                last = c;
-                run_len = 0;
-            }
-            run_len++;
+            n_cmd += fold ? read_run(s->data, s->size, &pos, c) : 1;
+            n_ops++;
             break;
 
         case '.':
@@ -478,8 +392,6 @@ static int scan_program(Src *s, int fold, ParseInfo *pi)
         case ']':
             n_cmd++;
             n_ops++;
-            last = 0;
-            run_len = 0;
             if (c == '[') {
                 depth++;
                 if (depth > max_depth) {
@@ -535,12 +447,6 @@ static int scan_program(Src *s, int fold, ParseInfo *pi)
         }
     }
 
-    /* rc < 0 表示 .bfc 流在中间损坏，报给调用方而不是当成正常结束 */
-    if (rc < 0) {
-        free(stack);
-        return -2;
-    }
-
     pi->n_cmd = n_cmd;
     pi->n_ops = n_ops;
     pi->max_depth = max_depth;
@@ -566,6 +472,86 @@ static int scan_program(Src *s, int fold, ParseInfo *pi)
  * 5. 第二遍：发射折叠后的操作 + 填跳转表
  * ========================================================================== */
 
+enum {
+    LOOP_NORMAL, LOOP_CLEAR, LOOP_LINEAR, LOOP_EVEN, LOOP_WIDE, LOOP_IF_CLEAR, LOOP_SCAN,
+    LOOP_CACHED, LOOP_UNCACHED
+};
+
+/* 线性循环只含移动和加减，结束时回到起点。若起点每轮增量 d 为奇数，
+ * 从 x 出发恰好执行 (-x / d) mod 256 轮。逆元从模 2 开始，每次翻倍精度。 */
+static unsigned char iteration_factor(unsigned d)
+{
+    unsigned inv = 1;
+    for (int i = 0; i < 3; ++i) inv *= 2u - d * inv;
+    return (unsigned char)(0u - inv);
+}
+
+/* 只占用原操作的空闲字节，保留 op/v 供限步回退、快照和热力图使用。
+ * [ 的 aux = 每轮步数（含 ]）；后两个槽存左右跨度、轮数系数（偶数时存增量）和目标数；
+ * 再往后每个槽存一项 (相对最左端的偏移, 每轮增量)。每个目标至少对应
+ * 一个 ADD，有目标时还至少有两次移动，加上括号共多出四个槽。 */
+static void classify_loop(Op *ip, size_t count)
+{
+    int64_t pos = 0, low = 0, high = 0;
+    uint64_t cost = 1;
+    unsigned delta = 0;
+    size_t targets = 0;
+    if (count == 3 && ip[1].op == OP_ADD && ip[1].v == -1) {
+        ip->kind = LOOP_CLEAR;
+        ip->aux = 2;
+        return;
+    }
+    if (count == 3 && ip[1].op == OP_MOVE) {
+        ip->kind = LOOP_SCAN;
+        return;
+    }
+    /* [[-]>[-]<]：条件成立时清除自身和另一格，外层只执行一轮。 */
+    if (count == 10 && ip[1].op == OP_JZ && ip[1].kind == LOOP_CLEAR &&
+        ip[4].op == OP_MOVE && ip[5].op == OP_JZ && ip[5].kind == LOOP_CLEAR &&
+        ip[8].op == OP_MOVE && ip[8].v == -ip[4].v) {
+        ip->kind = LOOP_IF_CLEAR;
+        return;
+    }
+    for (size_t j = 1; j + 1 < count; ++j) {
+        int64_t v = ip[j].v;
+        if (ip[j].op == OP_MOVE) {
+            pos += v;
+            if (pos < low) low = pos;
+            if (pos > high) high = pos;
+        } else if (ip[j].op == OP_ADD) {
+            if (pos == 0) delta += (unsigned)v;
+            else ++targets;
+        } else {
+            return;
+        }
+        cost += (uint64_t)(v < 0 ? -v : v);
+    }
+    if (pos != 0 || count < 3) return;
+    if (cost > UINT16_MAX || targets > UINT8_MAX) {
+        if (delta & 1) {
+            ip->kind = LOOP_WIDE;
+            ip[1].kind = iteration_factor(delta);
+        }
+        return;
+    }
+    ip->kind = (delta & 1) ? LOOP_LINEAR : LOOP_EVEN;
+    ip[1].kind = (delta & 1) ? iteration_factor(delta) : (uint8_t)delta;
+    ip->aux = (uint16_t)cost;
+    ip[1].aux = (uint16_t)-low;
+    ip[2].aux = (uint16_t)high;
+    ip[2].kind = (uint8_t)targets;
+    size_t dest = 3;
+    for (size_t j = 1; j + 1 < count; ++j) {
+        if (ip[j].op == OP_MOVE) {
+            pos += ip[j].v;
+        } else if (pos != 0) {
+            ip[dest].kind = (uint8_t)ip[j].v;
+            ip[dest].aux = (uint16_t)(pos - low);
+            ++dest;
+        }
+    }
+}
+
 /*
  * 把原始字节流编译成操作数组 ops[0 .. n_ops)，并把括号跳转目标填进 v：
  *   '[' —— v = 匹配的 ']' 的下标 + 1（单元为 0 时直接落到循环之后）
@@ -580,120 +566,52 @@ static int scan_program(Src *s, int fold, ParseInfo *pi)
  * bstack 是大小 >= max_depth 的临时数组，由调用方分配。
  *
  * 前提：scan_program 已确认括号配对、且 n_ops 与折叠规则一致。
- * 源码需要重新读一遍（.bfc 会再解压一次），所以会在开头重新 src_open。
  */
-/* Cold-path shape check for the short transfer-loop fast path. */
-static int transfer_candidate(const Op *ip, size_t count)
+static void build_program(const Src *s, int fold, Op *ops, size_t n_ops,
+                          int32_t *bstack, uint32_t *op_len)
 {
-    int64_t pos = 0;
-    int dec_seen = 0;
-    size_t j;
-
-    if (count < 3 || count > 12 ||
-        !((ip[1].op == OP_ADD && ip[1].v == -1) ||
-          (ip[count - 2].op == OP_ADD && ip[count - 2].v == -1))) {
-        return 0;
-    }
-    for (j = 1; j + 1 < count; ++j) {
-        if (ip[j].op == OP_MOVE) {
-            pos += ip[j].v;
-        } else if (ip[j].op == OP_ADD && pos == 0) {
-            if (ip[j].v != -1 || dec_seen) return 0;
-            dec_seen = 1;
-        } else if (ip[j].op != OP_ADD) {
-            return 0;
-        }
-    }
-    return dec_seen && pos == 0;
-}
-
-static void build_program(Src *s, int fold, Op *ops, size_t n_ops, int32_t *bstack,
-                          uint32_t *op_len)
-{
-    size_t o = 0;           /* 已发射操作数 */
-    size_t sp = 0;          /* 括号栈深度 */
-    unsigned char last = 0; /* 上一个可折叠字符 */
-    int64_t run_len = 0;    /* 当前 run 的长度 */
-    unsigned char c;
-    int rc;
-
-    if (s->next == NULL) {
-        die(1, "cannot read program source");
-    }
-
-    while ((rc = s->next(s, &c)) > 0) {
-        if (c == '+' || c == '-' || c == '>' || c == '<') {
-            int32_t d = (c == '+' || c == '>') ? 1 : -1;
-            if (fold && last == c && o > 0 && run_len < (int64_t)INT32_MAX) {
-                ops[o - 1].v += d; /* 折叠进上一个操作 */
-                run_len++;
-                if (op_len != NULL) {
-                    op_len[o - 1]++; /* 该折叠操作代表的原始指令字符数 */
-                }
-            } else {
-                ops[o].v = d;
-                ops[o].op = (uint8_t)((c == '+' || c == '-') ? OP_ADD : OP_MOVE);
-                ops[o].pad[0] = 0;
-                if (op_len != NULL) {
-                    op_len[o] = 1;
-                }
-                o++;
-                last = c;
-                run_len = 1;
-            }
-        } else if (c == '.') {
-            ops[o].v = 0;
-            ops[o].op = (uint8_t)OP_OUT;
-            ops[o].pad[0] = 0;
-            if (op_len != NULL) {
-                op_len[o] = 1;
-            }
-            o++;
-            last = 0;
-            run_len = 0;
-        } else if (c == ',') {
-            ops[o].v = 0;
-            ops[o].op = (uint8_t)OP_IN;
-            ops[o].pad[0] = 0;
-            if (op_len != NULL) {
-                op_len[o] = 1;
-            }
-            o++;
-            last = 0;
-            run_len = 0;
-        } else if (c == '[') {
-            ops[o].v = 0;
-            ops[o].op = (uint8_t)OP_JZ;
-            ops[o].pad[0] = 0;
-            if (op_len != NULL) {
-                op_len[o] = 1;
-            }
+    size_t o = 0;
+    size_t sp = 0;
+    size_t pos = 0;
+    while (pos < s->size) {
+        unsigned char c = s->data[pos++];
+        int32_t len = 1;
+        Op op = {0};
+        switch (c) {
+        case '+':
+        case '-':
+        case '>':
+        case '<':
+            if (fold) len = read_run(s->data, s->size, &pos, c);
+            op.v = (c == '+' || c == '>') ? len : -len;
+            op.op = (c == '+' || c == '-') ? OP_ADD : OP_MOVE;
+            break;
+        case '.':
+            op.op = OP_OUT;
+            break;
+        case ',':
+            op.op = OP_IN;
+            break;
+        case '[':
+            op.op = OP_JZ;
             bstack[sp++] = (int32_t)o;
-            o++;
-            last = 0;
-            run_len = 0;
-        } else if (c == ']') {
-            int32_t open;
-            sp--;
-            open = bstack[sp];
-            ops[o].v = open + 1; /* 跳到 '[' 的下一条：条件已被 ']' 验证过 */
-            ops[o].op = (uint8_t)OP_JNZ;
-            ops[o].pad[0] = 0;
-            if (op_len != NULL) {
-                op_len[o] = 1;
-            }
+            break;
+        case ']': {
+            int32_t open = bstack[--sp];
+            op.v = open + 1;
+            op.op = OP_JNZ;
             ops[open].v = (int32_t)(o + 1);
-            ops[open].pad[0] = (uint8_t)transfer_candidate(
-                ops + open, (size_t)o + 1 - (size_t)open);
-            o++;
-            last = 0;
-            run_len = 0;
+            break;
         }
-        /* 其它字符是注释，跳过 */
-    }
-
-    if (rc < 0) {
-        die(1, "corrupt program stream: %s", s->err ? s->err : "unknown");
+        default:
+            continue;
+        }
+        if (op_len != NULL) op_len[o] = (uint32_t)len;
+        ops[o++] = op;
+        if (fold && op.op == OP_JNZ) {
+            size_t open = (size_t)op.v - 1;
+            classify_loop(ops + open, o - open);
+        }
     }
 
     /* 自检：两遍的折叠规则必须给出完全一致的尺寸，否则内存已经越界了 */

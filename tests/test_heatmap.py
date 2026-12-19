@@ -278,6 +278,9 @@ class TestHeatmapMovement(unittest.TestCase):
             "+++++[->+>++<<]>.",
             "++++[->++>+++<<]>.",
             "++++[->+<]>[-]+++.",
+            ">><<++++++[-->+>++<<]>>.",
+            "><+++[+++>---<]>.",
+            "+++[+]++[---].",
         ]
         for src in cases:
             with self.subTest(src=src):

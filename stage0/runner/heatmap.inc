@@ -198,8 +198,8 @@ static int heat_grow(Heat *h, int64_t addr)
     } while (0)
 
 /*
- * transfer_loop 把形如 `[-<+>]` 的短循环按 cell 值 n 一次算完（初始 cell>1，
- * 循环体只含移动与加常数）。这里把这次折叠执行等价地展开成热力图计数，
+ * 线性循环只含移动与加常数，执行器根据起点的值和每轮增量求出轮数 n。
+ * 这里把这次折叠执行等价地展开成热力图计数，
  * 保持与逐操作执行（包括 --no-fold）逐位一致：
  *
  *   - `[` 只执行 1 次（bracket 判定）；循环体与 `]` 各执行 n 次；
@@ -209,7 +209,7 @@ static int heat_grow(Heat *h, int64_t addr)
  *   - 指针驻留：`[` 记 1 步；ADD 每字符在所在地址记 n*|v| 步；MOVE 的
  *     每字符在目的地址记 n 步（连续区间，差分数组 +n）；`]` 记 n 步。
  *
- * transfer_loop 已保证相对位置 pos 始终在 [amin-a, amax-a] 内且回到 0，
+ * 执行器已保证相对位置 pos 始终在 [amin-a, amax-a] 内且回到 0，
  * 所以这里所有地址都已被计数数组覆盖，不需要扩容。
  */
 static void heat_note_transfer(Heat *h, const Op *ip, size_t pc, size_t count,

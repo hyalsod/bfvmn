@@ -25,6 +25,7 @@ SRC = HERE / "bf_run.c"
 LZMA_DIR = HERE / "lzma"
 LZMA_C = LZMA_DIR / "LzmaDec.c"
 DEFAULT_OUT = ROOT / "build" / "bf_run.exe"
+DEFAULT_OPT = "-O3"
 
 
 def sources() -> list[Path]:
@@ -32,7 +33,7 @@ def sources() -> list[Path]:
     return [SRC, LZMA_C]
 
 
-def compile_argv(out: Path, opt: str = "-O2") -> list[str]:
+def compile_argv(out: Path, opt: str = DEFAULT_OPT) -> list[str]:
     """返回编译 bf_run 的完整 argv（供测试/工具复用）。"""
     # cmd 的 `set BFVMN_CC=cl && ...` 会把分隔符前的空格带进值里。
     # 去掉首尾空格，避免 `cl ` 被误判成 GCC 风格命令行。
@@ -57,14 +58,14 @@ def needs_rebuild(out: Path) -> bool:
     return any(s.exists() and s.stat().st_mtime > t for s in deps)
 
 
-def build(out: Path = DEFAULT_OUT, opt: str = "-O2", *, stdout=None) -> Path:
+def build(out: Path = DEFAULT_OUT, opt: str = DEFAULT_OPT, *, stdout=None) -> Path:
     """编译并返回产物路径；失败抛 CalledProcessError。"""
     out.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(compile_argv(out, opt), check=True, stdout=stdout)
     return out
 
 
-def ensure(out: Path = DEFAULT_OUT, opt: str = "-O2") -> Path:
+def ensure(out: Path = DEFAULT_OUT, opt: str = DEFAULT_OPT) -> Path:
     """需要时才编译；返回产物路径。"""
     if needs_rebuild(out):
         return build(out, opt)
@@ -75,7 +76,7 @@ def main(argv: list[str]) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="编译 bf_run.exe（含 LZMA 解码器）")
     ap.add_argument("-o", "--output", default=str(DEFAULT_OUT))
-    ap.add_argument("-O", "--opt", default="-O2")
+    ap.add_argument("-O", "--opt", default=DEFAULT_OPT)
     args = ap.parse_args(argv)
     out = build(Path(args.output), args.opt)
     print(out)

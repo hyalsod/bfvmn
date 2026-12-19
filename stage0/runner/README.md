@@ -12,6 +12,7 @@
 | `pixel.inc` | BMP 输出和 Windows 像素窗口 |
 | `heatmap.inc` | 代码、内存和指针热力图 |
 | `config.inc` | 运行统计和命令行解析 |
+| `loop_cache.inc` | 无 I/O、指针回到起点的小循环的输入、结果和步数缓存 |
 | `executor.inc` | 快速路径和完整解释循环 |
 | `reporting.inc` | 磁带转储、统计输出和检查结果 |
 
