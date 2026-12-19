@@ -1,4 +1,10 @@
-/* probe_printf_basic.c —— 最小 printf 用例：无参数、单 %s、%c、%% */
+/* check_printf_basic.c —— 最小精简 printf 自检：无参数、单 %s、%c、%%。
+ * 期望输出：
+ *   A
+ *   B
+ *   C
+ *   D%E
+ */
 #include "vm_stdio.h"
 
 int main_(void) {

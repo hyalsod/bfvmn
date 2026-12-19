@@ -1,21 +1,37 @@
 # 示例程序
 
-在项目根目录运行以下 PowerShell 命令。示例使用 `vm_stdio.h` 的字节输入输出；
-编译器需要项目的 RISC-V GCC 工具链。
+所有命令均在项目根目录运行；示例使用 [`vm_stdio.h`](vm_stdio.h) 的字节输入
+输出，需要项目自带的 RISC-V GCC 工具链。除 `md5.c`（入口 `_start`）外，其余
+示例入口都是 `main_`，命令里统一写成 `--entry main_`。
 
-## 可写全局变量
+默认输出 `.bfc` 压缩产物需要 Python 的 `lz4` 模块（`pip install lz4`）；不想
+安装时可在命令中追加 `--no-compress` 生成未压缩 `.bf`（体积大几十到上百倍）。
 
-`memory_globals.c` 用初始化数组保存库存，用零初始化数组记录销量。输入 `A` 到 `D`
-选择商品；其他输入和 EOF 选择 `B`。
+命名约定：
+
+| 前缀 | 含义 |
+| --- | --- |
+| `memory_*` | 内存模型示例：全局变量、链表指针、跨字访问、大栈缓冲区 |
+| `rv32m_*` | RV32M 乘除 / 64 位乘法示例，需 `--arch rv32im` |
+| `check_*` | 能力自检：运行成功并打印 `... ok`（或固定格式输出） |
+| `boundary_*` | 容量边界：默认配置下越界是预期行为，放宽参数后可通过 |
+| `md5*` | 真实程序与 MD5 压缩内核 |
+
+## 内存模型（`memory_*`）
+
+### memory_globals.c —— 可写全局变量
+
+`.data` 初始化数组保存库存，`.bss` 零初始化数组记录销量。输入 `A` 到 `D`
+选择商品；其他输入或 EOF 选择 `B`。
 
 ```powershell
 'B' | python compiler.py examples/memory_globals.c --entry main_ --run
 # item B, remaining 3, sold 1
 ```
 
-## 链表指针
+### memory_list.c —— 链表与指针
 
-`memory_list.c` 从固定节点池构造链表，沿指针遍历，再原地反转。最多读取四个字符。
+从固定节点池构造链表，沿指针遍历，再原地反转。最多读取四个字符。
 
 ```powershell
 'abcd' | python compiler.py examples/memory_list.c --entry main_ --run
@@ -23,10 +39,10 @@
 # reversed: abcd
 ```
 
-## 跨字节缓冲区
+### memory_bytes.c —— 跨 32 位字边界的字节缓冲区
 
-`memory_bytes.c` 根据输入选择缓冲区偏移，以小端序读写四字节值。偏移 `1` 到 `3`
-会跨越 32 位字边界；使用字节指针避免 C 中的未对齐类型转换。
+输入 `0` 到 `3` 选择偏移（默认 `1`），以小端序读写四字节值；偏移 `1` 到 `3`
+会跨越 32 位字边界，使用字节指针保证 C 访问对齐合法。
 
 ```powershell
 '3' | python compiler.py examples/memory_bytes.c --entry main_ --run
@@ -34,35 +50,198 @@
 # after:  0x1234aa78
 ```
 
-## 扩大栈空间
+### memory_workspace.c —— 大栈缓冲区
 
-`memory_workspace.c` 用 512 字节的局部缓冲区保存输入，转为大写后输出。
-默认栈空间不足，运行时设置较大的 RAM。
+使用 512 字节的局部缓冲区保存输入，把其中的小写字母转成大写后输出。默认
+256 字节工作区装不下，编译时需设置 `--ram-bytes 2048`。
 
 ```powershell
 'Hello, VM' | python compiler.py examples/memory_workspace.c --entry main_ --ram-bytes 2048 --run
 # upper: HELLO, VM
 ```
 
-更大的 RAM 会增加生成的 Brainfuck 体积和编译时间。
+RAM 越大会生成越庞大的 Brainfuck 并增加编译时间。
 
-## RV32M 乘除
+## RV32M 乘除与 64 位乘法（`rv32m_*`）
 
-`m_extension.c` 展示有符号和无符号除法、取余以及三种高位乘法，也展示除零结果。
-示例用内联汇编明确指定指令，以便观察 RISC-V 对零除数的定义。
+以下示例必须带 `--arch rv32im`。不带时 `rv32i` 下 gcc 会调用
+`__mulsi3` / `__divsi3` / `__muldi3` 等 libgcc 辅助函数，本项目的 `-nostdlib`
+链路会明确报错而不是静默生成错码——这也是区分 rv32i / rv32im 的边界示例。
+
+### rv32m_extension.c —— 全部 M 指令与除零定义
+
+内联汇编直接使用 `div/divu/rem/remu/mulh/mulhsu/mulhu`，展示有符号/无符号
+除法、取余、三种高位乘法以及除零结果：
 
 ```powershell
-python compiler.py examples/m_extension.c --entry main_ --arch rv32im --run
+python compiler.py examples/rv32m_extension.c --entry main_ --arch rv32im --run
+# div(-7, 3)       = 0xfffffffe
+# divu(0xfffffff9, 3) = 0x55555553
+# rem(-7, 3)       = 0xffffffff
+# remu(0xfffffff9, 3) = 0x00000000
+# mulh(-7, 3)      = 0xffffffff
+# mulhsu(-7, 0xffffffff) = 0xfffffff9
+# mulhu(0xfffffff9, 3) = 0x00000002
+# div(7, 0)        = 0xffffffff
+# rem(7, 0)        = 0x00000007
 ```
 
-`div(-7, 3)` 输出 `0xfffffffe`，`rem(-7, 3)` 输出 `0xffffffff`；
-`div(7, 0)` 输出 `0xffffffff`，`rem(7, 0)` 输出 `0x00000007`。
+### rv32m_gcd.c —— 商、余数与最大公约数
 
-`m_gcd.c` 用 C 的 `/` 和 `%` 计算商、余数和最大公约数。输入两个十进制数：
+用 C 的 `/` 和 `%` 计算两个十进制输入数的商、余数和最大公约数。
 
 ```powershell
-'84 30' | python compiler.py examples/m_gcd.c --entry main_ --arch rv32im --run
+'84 30' | python compiler.py examples/rv32m_gcd.c --entry main_ --arch rv32im --run
 # quotient: 2
 # remainder: 24
 # gcd: 6
 ```
+
+### rv32m_div.c / rv32m_mul.c —— 变量除法与乘法
+
+```powershell
+python compiler.py examples/rv32m_div.c --entry main_ --arch rv32im --run  # div ok
+python compiler.py examples/rv32m_mul.c --entry main_ --arch rv32im --run  # mul ok
+```
+
+不带 `--arch rv32im` 时二者都会在汇编阶段明确报错（缺少 libgcc 辅助函数）。
+
+### rv32m_wide_mul.c —— 64 位变量乘法
+
+`long long` 变量乘法在 RV32M 下由 GCC 展开为 M 指令序列，不依赖 libgcc。
+
+```powershell
+python compiler.py examples/rv32m_wide_mul.c --entry main_ --arch rv32im --run
+# ll mul ok
+```
+
+## 能力自检（`check_*`）
+
+### check_core.c —— 数组 / 结构体 / switch / 函数指针
+
+```powershell
+python compiler.py examples/check_core.c --entry main_ --run
+# core ok
+```
+
+### check_globals.c —— `.data` / `.bss` 可写全局
+
+```powershell
+python compiler.py examples/check_globals.c --entry main_ --run
+# init42=1 zero0=1 write99=1 static7=1
+```
+
+### check_input.c —— 输入边界与回显大写
+
+```powershell
+'abc' | python compiler.py examples/check_input.c --entry main_ --run
+# ABC
+```
+
+### check_printf_basic.c —— 精简 printf 基础格式
+
+支持普通文本、`%s`、`%c`、`%%`：
+
+```powershell
+python compiler.py examples/check_printf_basic.c --entry main_ --run
+# A
+# B
+# C
+# D%E
+```
+
+### check_printf_format.c —— 精简 printf 格式边界
+
+`%d` 不受支持：已写出的前缀字面量保留，遇到 `%d` 时 `printf` 返回 `-1`。
+
+```powershell
+python compiler.py examples/check_printf_format.c --entry main_ --run
+# num=r1neg=1
+# s=hi c=X pct=%
+# r2pos=1
+```
+
+### check_longlong.c —— 64 位加法与小常数乘法
+
+```powershell
+python compiler.py examples/check_longlong.c --entry main_ --run
+# ll add ok
+# ll mul ok
+```
+
+### check_recursion.c —— 递归 `fib(10)`
+
+生成约 106 MB BF 文本（压缩后约 1.3 MB），运行约 562 亿步，本机约 2–3 秒：
+
+```powershell
+python compiler.py examples/check_recursion.c --entry main_ --run
+# fib ok
+```
+
+## 容量边界（`boundary_*`）
+
+### boundary_bigarray.c —— 工作区容量
+
+100 个 `int` 的局部数组占 400 字节。默认 256 字节工作区下编译器会在 stage2
+静态报错（这是预期行为，不会静默生成错码）；放宽到 1024 字节后可运行：
+
+```powershell
+python compiler.py examples/boundary_bigarray.c --entry main_ --run
+# 预期失败：LowerError: 写地址 ... 不在可访问的映射中
+
+python compiler.py examples/boundary_bigarray.c --entry main_ --ram-bytes 1024 --run
+# big ok
+```
+
+### boundary_stack.c —— 递归栈深度
+
+栈帧约 32 字节。默认 256 字节工作区下深度 1..4 输出 `stack ok`；深度 5 起
+会超出栈容量破坏运行状态，此时请限制步数或增大 RAM：
+
+```powershell
+'4' | python compiler.py examples/boundary_stack.c --entry main_ --run
+# stack ok
+
+# 超出容量时的安全观察方式（被 --max-steps 中止，退出码 3）：
+'6' | python compiler.py examples/boundary_stack.c --entry main_ --max-steps 1000000000 --run
+```
+
+### boundary_stack_deep.c —— 大栈帧边界
+
+每层 `sumto` 栈帧约 80 字节。默认 256 字节工作区下深度 1 输出 `deep ok`，
+深度 2 起越界；用 `--ram-bytes 1024` 时深度 3 可通过：
+
+```powershell
+python compiler.py examples/boundary_stack_deep.c --entry main_ --run
+# deep ok（无输入默认深度 1）
+
+'3' | python compiler.py examples/boundary_stack_deep.c --entry main_ --ram-bytes 1024 --run
+# deep ok
+```
+
+## 真实程序与 MD5 内核（`md5*`）
+
+### md5.c —— 完整 MD5
+
+入口为 `_start`（默认入口，不需要 `--entry main_`），输入一行并输出小写十六进制
+摘要：
+
+```powershell
+'abc' | python compiler.py examples/md5.c --run
+# 900150983cd24fb0d6963f7d28e17f72
+```
+
+压缩后 `.bfc` 约 1.2 MB，对应 BF 文本约 93 MB、输入 `abc` 约 558 亿步。
+
+### md5_core.c —— MD5 压缩函数内核
+
+只包含单块压缩函数、不做 IO，用于观察 gcc 生成的指令与栈需求；运行无输出。
+
+```powershell
+python compiler.py examples/md5_core.c --entry main_ --run
+```
+
+## 公共头文件
+
+`vm_stdio.h` 提供精简的字节输入输出：`vm_getbyte()` / `vm_putbyte()` 通过
+`ecall` 实现，`printf()` 支持普通文本、`%%`、`%s`、`%c`（不支持数值格式化）。

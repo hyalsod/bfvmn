@@ -175,13 +175,13 @@ k1#19 >1 k1#4 <1 e1 w1@12
                 self.skipTest('RISC-V GCC is not installed')
         finally:
             sys.path.pop(0)
-        cases = [('m_extension.c', '', [
+        cases = [('rv32m_extension.c', '', [
             'div(-7, 3)       = 0xfffffffe', 'divu(0xfffffff9, 3) = 0x55555553',
             'rem(-7, 3)       = 0xffffffff', 'remu(0xfffffff9, 3) = 0x00000000',
             'mulh(-7, 3)      = 0xffffffff', 'mulhsu(-7, 0xffffffff) = 0xfffffff9',
             'mulhu(0xfffffff9, 3) = 0x00000002', 'div(7, 0)        = 0xffffffff',
             'rem(7, 0)        = 0x00000007']),
-                 ('m_gcd.c', '84 30\n', ['quotient: 2', 'remainder: 24', 'gcd: 6'])]
+                 ('rv32m_gcd.c', '84 30\n', ['quotient: 2', 'remainder: 24', 'gcd: 6'])]
         with tempfile.TemporaryDirectory() as td:
             for name, inp, lines in cases:
                 with self.subTest(example=name):

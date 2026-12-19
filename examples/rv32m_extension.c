@@ -1,6 +1,6 @@
 /* RV32M: signed and unsigned division, remainder and high products.
  * Values are raw 32-bit words; inline assembly also defines divide by zero.
- * Run: python compiler.py examples/m_extension.c --entry main_ --arch rv32im --run
+ * Run: python compiler.py examples/rv32m_extension.c --entry main_ --arch rv32im --run
  */
 #include "vm_stdio.h"
 

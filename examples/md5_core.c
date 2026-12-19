@@ -1,5 +1,6 @@
-/* MD5 的最小内核：只做压缩函数，不含 IO。
-   用于测量 gcc 会生成什么，以及需要多少栈。 */
+/* md5_core.c —— MD5 压缩函数最小内核：只做一块压缩，不含 IO，用于观察
+ * gcc 生成的指令与栈需求。运行无输出（入口 main_，返回值取 st[0] 低 8 位）。
+ */
 typedef unsigned int u32;
 
 static u32 rotl(u32 x, int n) { return (x << n) | (x >> (32 - n)); }

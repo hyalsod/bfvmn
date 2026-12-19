@@ -1,5 +1,7 @@
-/* probe_longlong.c —— 64 位整数：加法和「常量小乘」可用（gcc 会展开成移位/加法，
- * 不调用 libgcc）；真正的 64 位变量乘法见 probe_libgcc.c（会需要 __muldi3）。 */
+/* check_longlong.c —— 64 位整数自检：加法与小常数乘法（gcc 展开为移位/加法，
+ * 不调用 libgcc）。真正的 64 位变量乘法见 rv32m_wide_mul.c。
+ * 期望输出 "ll add ok" 与 "ll mul ok"。
+ */
 #include "vm_stdio.h"
 
 int main_(void) {

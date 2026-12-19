@@ -1,6 +1,6 @@
-/* probe_core.c —— 基线能力：数组 / 结构体 / switch / 函数指针 / 字符串常量。
+/* check_core.c —— 基础能力自检：数组 / 结构体 / switch / 函数指针 / 字符串常量。
  * 期望输出 "core ok"（返回 105）。
- * 注意：这里刻意不放 fib(10) —— 它单独有 probe_recursion.c；把两者放一起会
+ * 注意：这里刻意不放 fib(10) —— 它单独有 check_recursion.c；把两者放一起会
  * 让 main 的 64 字节栈帧叠上 fib 的 144 字节栈帧，默认 256 字节工作区装不下。
  */
 #include "vm_stdio.h"

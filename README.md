@@ -296,5 +296,5 @@ python tests/run_all.py
 文本、`%%`、`%s`、`%c`。VM 中 EOF 和 NUL 的返回值均为零。
 
 RV32M 的八条乘除指令均已实现。编译 C 时可用 `--arch rv32im` 启用 M 扩展，  
-默认仍为 `rv32i`。示例见 [m\_extension.c](examples/m_extension.c)，运行方法见  
+默认仍为 `rv32i`。示例见 [rv32m\_extension.c](examples/rv32m_extension.c)，运行方法见  
 [示例说明](examples/README.md)。完整清单见 [LIMITATIONS.md](LIMITATIONS.md)。

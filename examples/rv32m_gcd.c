@@ -1,5 +1,6 @@
 /* Read two decimal numbers; print their quotient, remainder and GCD.
  * Compile with --arch rv32im so C / and % use M instructions.
+ * Run: echo 84 30 | python compiler.py examples/rv32m_gcd.c --entry main_ --arch rv32im --run
  */
 #include "vm_stdio.h"
 
