@@ -142,7 +142,21 @@ class BF:
 
     # ---------------- 基础 ----------------
     def raw(self, s: str) -> "BF":
-        self._emit(s)
+        # raw() is the hottest primitive during stage1 lowering. In streaming
+        # mode, append here directly so every tiny BF fragment avoids another
+        # Python method call through the dynamically bound _emit callback.
+        if self._stream:
+            if s:
+                left = self._preview_left
+                if left > 0:
+                    self._observe(s)
+                self._parts.append(s)
+                pending = self._pending + len(s)
+                self._pending = pending
+                if pending >= self._chunk_size:
+                    self._flush_stream()
+        else:
+            self._emit(s)
         return self
 
     def at(self, p: int) -> "BF":

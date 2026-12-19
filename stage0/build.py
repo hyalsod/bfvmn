@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 """stage0/build.py —— 编译 bf_run.exe 的唯一入口。
 
-bf_run 依赖 stage0/lzma/ 里的 LZMA 解码器（7-Zip LZMA SDK），所以「编译
-bf_run」不再是单文件一条命令。把命令行集中在这里，测试与 compiler.py 都从
-这里取，就不会出现「某处忘了加 LzmaDec.c 导致链接失败」这种事了。
+bf_run 的实现按职责放在 stage0/runner/ 的多个实现片段中，由 bf_run.c 统一
+装配。它还依赖 stage0/lzma/ 里的 LZMA 解码器（7-Zip LZMA SDK）。把命令行
+集中在这里，测试与 compiler.py 都从这里取，就不会出现「某处忘了加
+LzmaDec.c 导致链接失败」这种事了。
 
 用法：
     python stage0/build.py                 # 编到 build/bf_run.exe
@@ -33,7 +34,9 @@ def sources() -> list[Path]:
 
 def compile_argv(out: Path, opt: str = "-O2") -> list[str]:
     """返回编译 bf_run 的完整 argv（供测试/工具复用）。"""
-    cc = os.environ.get("BFVMN_CC", "gcc")
+    # cmd 的 `set BFVMN_CC=cl && ...` 会把分隔符前的空格带进值里。
+    # 去掉首尾空格，避免 `cl ` 被误判成 GCC 风格命令行。
+    cc = os.environ.get("BFVMN_CC", "gcc").strip()
     if Path(cc).name.lower() in ("cl", "cl.exe"):
         level = "/Od" if opt == "-O0" else "/O1" if opt in ("-O1", "-Os") else "/O2"
         return [cc, "/nologo", "/utf-8", "/std:c11", level,
@@ -49,7 +52,8 @@ def needs_rebuild(out: Path) -> bool:
     if not out.exists():
         return True
     t = out.stat().st_mtime
-    deps = [SRC, HERE / "linux_syscalls.h", HERE / "linux_sockets.h", *LZMA_DIR.glob("*")]
+    deps = [SRC, HERE / "linux_syscalls.h", HERE / "linux_sockets.h",
+            *((HERE / "runner").rglob("*")), *LZMA_DIR.glob("*")]
     return any(s.exists() and s.stat().st_mtime > t for s in deps)
 
 

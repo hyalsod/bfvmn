@@ -37,8 +37,9 @@ demo.c                       示例：循环 + 函数调用 + printf
 examples/                    md5.c（真实程序）、vm_stdio.h、linux_syscall.h 与 linux_*.c 系统调用示例
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
-  bf_run.c                   解释器：折叠优化、步数统计、磁带转储、快照、像素视图、热力图
-  bfc.py                     .bfc 压缩格式的编码器（解码器在 bf_run.c 里）
+  bf_run.c                   解释器入口与模块装配
+  runner/                    解释器模块：程序加载、执行、磁带、I/O、快照、像素、热力图、CLI
+  bfc.py                     .bfc 压缩格式的编码器（解码器在 runner/program.inc 里）
   lzma/                      7-Zip LZMA SDK 解码器（LzmaDec.c，Public domain）
 
 stage1/                      三磁带 32 位 BF + 字级运算
