@@ -226,6 +226,7 @@ class TestHeatmapMovement(unittest.TestCase):
         prog = td / "p.bf"
         prog.write_text(src, encoding="utf-8")
         r = run_cli(["--quiet", "--heatmap-data", str(td / "d.tsv"),
+                     "--heatmap-code", str(td / "c.bmp"),
                      "--heatmap-mem", str(td / "m.bmp"),
                      "--heatmap-ptr", str(td / "p.bmp"),
                      *extra, str(prog)])
@@ -247,6 +248,42 @@ class TestHeatmapMovement(unittest.TestCase):
         self.assertEqual(ptr[5000], 4)
         self.assertEqual(min(ptr), 0)
         self.assertEqual(max(ptr), 5000)
+
+    def test_transfer_loop_fast_path_counts(self):
+        """transfer_loop 折叠整个短循环时，热力图计数必须等价展开。"""
+        data = self._data("+++++[->+<]>.")
+        # 命令：+++++ [ - > + < ] > .  —— 前 5 个 '+' 折叠成一个 op 但逐字符计 1
+        self.assertEqual([v for _, v in data["code"]],
+                         [1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 5, 1, 1])
+        self.assertEqual(data["memory"], [(0, 16), (1, 6)])
+        self.assertEqual(data["pointer"], [(0, 21), (1, 12)])
+        self.assertEqual(sum(v for _, v in data["pointer"]), 33)
+
+    def test_transfer_loop_folded_multi_add(self):
+        """循环体含折叠的 +++ / ++ 时，展开计数仍要与逐字符一致。"""
+        data = self._data("++++[->++<]>.")
+        self.assertEqual([v for _, v in data["code"]],
+                         [1, 1, 1, 1, 1, 4, 4, 4, 4, 4, 4, 1, 1])
+        self.assertEqual(data["memory"], [(0, 13), (1, 9)])
+        self.assertEqual(data["pointer"], [(0, 17), (1, 14)])
+        self.assertEqual(sum(v for _, v in data["pointer"]), 31)
+        # 单靠逐操作重算也能核对：折叠/非折叠输出各项一致
+        b = self._data("++++[->++<]>.", ("--no-fold",))
+        self.assertEqual(data, b)
+
+    def test_transfer_patterns_match_no_fold(self):
+        """多种可走 transfer_loop 的循环形态：折叠与 --no-fold 逐项一致。"""
+        cases = [
+            "++++[->+++<]>.",
+            "+++++[->+>++<<]>.",
+            "++++[->++>+++<<]>.",
+            "++++[->+<]>[-]+++.",
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                a = self._data(src)
+                b = self._data(src, ("--no-fold",))
+                self.assertEqual(a, b)
 
     def test_growth_preserves_range_diff_sentinel(self):
         """先覆盖 0..4095 后向右长到 4096..6000：旧区间加的「结束哨兵」

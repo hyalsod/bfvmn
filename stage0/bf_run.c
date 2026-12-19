@@ -193,6 +193,13 @@
  *       指令，`>` `<` 不算访问。
  *   `--max-steps` 中止时最后跨过上限的折叠操作按实际执行计入，与磁带状态一致。
  *
+ *   性能：开启热力图**不会关闭**短搬运循环快速路径 transfer_loop。heat_note_transfer
+ *   用闭式公式把一次折叠循环等价展开（`[` 执行 1 次；循环体各操作与 `]` 各执行
+ *   n 次；ADD 的 n*|v| 次访问/驻留按地址累加；MOVE 的 n 步用差分数组区间加），
+ *   所以既与逐操作执行逐位一致，又不需要重放几十亿次循环体。热循环里把计数数组
+ *   指针与 lo 缓存在局部变量中（避免 unsigned char 写迫使编译器反复重载结构体
+ *   字段），并按启用的统计组合分派到无判空循环。
+ *
  *   输出为 24 位 BMP：按行主序排列成网格，每行 --heatmap-width 格；未指定时
  *   自动取 ceil(sqrt(格数)) 使图片大概呈正方形（最后一行不足补纯黑）。颜色用 log(计数+1) 归一化到 0..1024 后
  *   查暖色渐变（黑 -> 紫 -> 品红 -> 红 -> 橙 -> 近白），全整数运算不依赖数学库。
@@ -2509,47 +2516,124 @@ static int heat_grow(Heat *h, int64_t addr)
     return 0;
 }
 
-/* 记一次「不移动指针的步骤」：ptr_steps 记指针驻留，accesses 记内存访问 */
-static void heat_note(Heat *h, size_t pc, int64_t a, uint64_t ptr_steps,
-                      uint64_t accesses)
+#define HEAT_TRANSFER_BODY(DO_OP, DO_ACC, DO_PTR)                                  \
+    do {                                                                          \
+        for (j = 1; j + 1 < count; j++) {                                         \
+            const Op *op = &ip[j];                                                \
+            int32_t v = op->v;                                                    \
+            if (DO_OP) {                                                          \
+                op_exec[pc + j] += n;                                             \
+            }                                                                     \
+            if (op->op == OP_MOVE) {                                              \
+                if (DO_PTR && v != 0) {                                           \
+                    int64_t l = a + ((v > 0) ? (pos + 1) : (pos + v));            \
+                    int64_t r = a + ((v > 0) ? (pos + v) : (pos - 1));            \
+                    /* 每轮 |v| 步落在 [l, r] 每个地址上，重复 n 轮 */            \
+                    pdiff[(size_t)(l - lo)] += n;                                 \
+                    pdiff[(size_t)(r + 1 - lo)] -= n;                             \
+                }                                                                 \
+                pos += (int64_t)v;                                                \
+            } else {                                                              \
+                uint64_t chars =                                                  \
+                    (v < 0) ? (uint64_t)(-(int64_t)v) : (uint64_t)v;              \
+                size_t at = (size_t)(a + pos - lo);                               \
+                if (DO_ACC) {                                                     \
+                    acc[at] += n * chars;                                         \
+                }                                                                 \
+                if (DO_PTR) {                                                     \
+                    ptr[at] += n * chars;                                         \
+                }                                                                 \
+            }                                                                     \
+        }                                                                         \
+        if (DO_OP) {                                                              \
+            op_exec[pc + count - 1] += n;                                         \
+        }                                                                         \
+        if (DO_ACC) {                                                             \
+            acc[base] += n; /* 每轮 ']' 读当前单元 */                             \
+        }                                                                         \
+        if (DO_PTR) {                                                             \
+            ptr[base] += n; /* 每轮 ']' 后指针在 a */                             \
+        }                                                                         \
+    } while (0)
+
+/*
+ * transfer_loop 把形如 `[-<+>]` 的短循环按 cell 值 n 一次算完（初始 cell>1，
+ * 循环体只含移动与加常数）。这里把这次折叠执行等价地展开成热力图计数，
+ * 保持与逐操作执行（包括 --no-fold）逐位一致：
+ *
+ *   - `[` 只执行 1 次（bracket 判定）；循环体与 `]` 各执行 n 次；
+ *   - 代码热力：该区间每个折叠操作 op_exec += n（`[` 为 +1）；
+ *   - 内存访问：`[` 记 1 次；每个 ADD 操作在其相对地址记 n*|v| 次；
+ *     `]` 在当前（循环首）地址记 n 次；
+ *   - 指针驻留：`[` 记 1 步；ADD 每字符在所在地址记 n*|v| 步；MOVE 的
+ *     每字符在目的地址记 n 步（连续区间，差分数组 +n）；`]` 记 n 步。
+ *
+ * transfer_loop 已保证相对位置 pos 始终在 [amin-a, amax-a] 内且回到 0，
+ * 所以这里所有地址都已被计数数组覆盖，不需要扩容。
+ */
+static void heat_note_transfer(Heat *h, const Op *ip, size_t pc, size_t count,
+                               int64_t a, uint64_t n)
 {
-    size_t idx;
+    size_t j;
+    int64_t pos = 0;
+    uint64_t *op_exec;
+    uint64_t *acc;
+    uint64_t *ptr;
+    uint64_t *pdiff;
+    int64_t lo;
+    size_t base;
 
     if (h == NULL) {
         return;
     }
-    if (h->op_exec != NULL) {
-        h->op_exec[pc]++;
-    }
-    if (ptr_steps == 0 && accesses == 0) {
-        return;
-    }
-    idx = (size_t)(a - h->lo);
-    if (h->acc != NULL && accesses != 0) {
-        h->acc[idx] += accesses;
-    }
-    if (h->ptr != NULL && ptr_steps != 0) {
-        h->ptr[idx] += ptr_steps;
-    }
-}
+    /* 拷到局部变量：写计数数组可能被编译器认为改写 h 的字段，避免反复重载 */
+    op_exec = h->op_exec;
+    acc = h->acc;
+    ptr = h->ptr;
+    pdiff = h->pdiff;
+    lo = h->lo;
 
-/* 记一次折叠移动操作：op 执行一次，指针步数落在 [min, max] 整段地址上 */
-static void heat_note_move(Heat *h, size_t pc, int64_t a, int64_t na)
-{
-    if (h == NULL) {
+    if (op_exec != NULL) {
+        op_exec[pc]++; /* '[' 的初次判定 */
+    }
+    if (acc == NULL && ptr == NULL) {
+        if (op_exec != NULL) {
+            for (j = 1; j < count; j++) {
+                op_exec[pc + j] += n; /* 循环体 + ']' */
+            }
+        }
         return;
     }
-    if (h->op_exec != NULL) {
-        h->op_exec[pc]++;
+
+    base = (size_t)(a - lo);
+    if (acc != NULL) {
+        acc[base] += 1; /* '[' 读当前单元 */
     }
-    if (h->pdiff != NULL && na != a) {
-        int64_t l = (na > a) ? (a + 1) : na;
-        int64_t r = (na > a) ? na : (a - 1);
-        /* 区间 [l, r] 每个地址 +1；r <= lo+cap-1，r+1 最多落在哨兵 cap 上 */
-        h->pdiff[(size_t)(l - h->lo)] += 1;
-        h->pdiff[(size_t)(r + 1 - h->lo)] -= 1;
+    if (ptr != NULL) {
+        ptr[base] += 1; /* '[' 这一步后指针在 a */
+    }
+
+    /*
+     * 按启用的统计组合分派到无判空循环：宏参数是 0/1 字面量，编译器会
+     * 把未启用项的 if 整体折叠掉。--heatmap（三项全开）走第一支；单独
+     * 开 mem 或 ptr 也不会因为在循环里反复判空而变慢。
+     */
+    pos = 0;
+    if (op_exec != NULL && acc != NULL && ptr != NULL) {
+        HEAT_TRANSFER_BODY(1, 1, 1);
+    } else if (acc != NULL && ptr != NULL) {
+        HEAT_TRANSFER_BODY(0, 1, 1);
+    } else if (op_exec != NULL && acc != NULL) {
+        HEAT_TRANSFER_BODY(1, 1, 0);
+    } else if (op_exec != NULL && ptr != NULL) {
+        HEAT_TRANSFER_BODY(1, 0, 1);
+    } else if (acc != NULL) {
+        HEAT_TRANSFER_BODY(0, 1, 0);
+    } else {
+        HEAT_TRANSFER_BODY(0, 0, 1);
     }
 }
+#undef HEAT_TRANSFER_BODY
 
 /* 把移动步的差分数组前缀和并入 ptr（原地改写，幂等由 pdiff 释放保证） */
 static void heat_finalize(Heat *h)
@@ -3482,6 +3566,17 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
     uint64_t dispatched = 0;
     uint64_t wops = 0; /* 已执行的磁带写操作（+ - , 的字符数） */
     uint64_t max_steps = (cfg->max_steps == 0) ? UINT64_MAX : cfg->max_steps;
+    /*
+     * 热力图计数数组的本地缓存。热循环里的 `*cp` / `mem[off]` 写是
+     * unsigned char 左值，编译器会认为它可能改写 prof 指向的结构体，
+     * 因此每次操作都从结构体重新加载字段。把数组指针与 lo 提到局部变量
+     * 后，整个热循环都放在寄存器里；只有极少数扩容点需要刷新。
+     */
+    uint64_t *h_op_exec = NULL;
+    uint64_t *h_acc = NULL;
+    uint64_t *h_ptr = NULL;
+    uint64_t *h_pdiff = NULL;
+    int64_t h_lo = 0;
     int rc = 0;
 
     memset(st, 0, sizeof(*st));
@@ -3509,8 +3604,34 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
             return 1;
         }
     }
+    if (prof != NULL) {
+        h_op_exec = prof->op_exec;
+        h_acc = prof->acc;
+        h_ptr = prof->ptr;
+        h_pdiff = prof->pdiff;
+        h_lo = prof->lo;
+    }
 
     t0 = now_seconds();
+
+#define HEAT_OP()                                                                 \
+    do {                                                                          \
+        if (h_op_exec != NULL) {                                                  \
+            h_op_exec[pc]++;                                                      \
+        }                                                                         \
+    } while (0)
+#define HEAT_TOUCH(n)                                                             \
+    do {                                                                          \
+        if (h_acc != NULL || h_ptr != NULL) {                                     \
+            size_t hi_ = (size_t)(a - h_lo);                                      \
+            if (h_acc != NULL) {                                                  \
+                h_acc[hi_] += (n);                                                \
+            }                                                                     \
+            if (h_ptr != NULL) {                                                  \
+                h_ptr[hi_] += (n);                                                \
+            }                                                                     \
+        }                                                                         \
+    } while (0)
 
     /*
      * 快照触发点：磁带写操作计数到达 snap->next_at 时拍一张。
@@ -3602,7 +3723,8 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
                 wops += cnt;
             }
             if (prof != NULL) {
-                heat_note(prof, pc, a, cnt, cnt);
+                HEAT_OP();
+                HEAT_TOUCH(cnt);
             }
             dispatched++;
             pc++;
@@ -3639,17 +3761,28 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
                 lo = tape->lo;
                 off = (size_t)(na - lo);
             }
-            if (prof != NULL && (prof->want_mem || prof->want_ptr)) {
-                if (prof->cap == 0 || na < prof->lo ||
-                    na >= prof->lo + (int64_t)prof->cap) {
-                    if (heat_grow(prof, na) != 0) {
-                        st->stop = STOP_HEAT;
-                        goto stop_loop;
+            if (prof != NULL) {
+                if (prof->want_mem || prof->want_ptr) {
+                    if (prof->cap == 0 || na < prof->lo ||
+                        na >= prof->lo + (int64_t)prof->cap) {
+                        if (heat_grow(prof, na) != 0) {
+                            st->stop = STOP_HEAT;
+                            goto stop_loop;
+                        }
+                        h_op_exec = prof->op_exec;
+                        h_acc = prof->acc;
+                        h_ptr = prof->ptr;
+                        h_pdiff = prof->pdiff;
+                        h_lo = prof->lo;
                     }
                 }
-            }
-            if (prof != NULL) {
-                heat_note_move(prof, pc, a, na);
+                HEAT_OP();
+                if (h_pdiff != NULL && na != a) {
+                    int64_t l = (na > a) ? (a + 1) : na;
+                    int64_t r = (na > a) ? na : (a - 1);
+                    h_pdiff[(size_t)(l - h_lo)] += 1;
+                    h_pdiff[(size_t)(r + 1 - h_lo)] -= 1;
+                }
             }
             a = na;
             if (a < amin) {
@@ -3677,7 +3810,8 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
             ob->buf[ob->len++] = mem[off];
             ob->total++;
             if (prof != NULL) {
-                heat_note(prof, pc, a, 1, 1);
+                HEAT_OP();
+                HEAT_TOUCH(1);
             }
             steps++;
             dispatched++;
@@ -3696,7 +3830,8 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
             int ch = pixel_getc(pix, in);
             mem[off] = (unsigned char)((ch < 0) ? 0 : ch);
             if (prof != NULL) {
-                heat_note(prof, pc, a, 1, 1);
+                HEAT_OP();
+                HEAT_TOUCH(1);
             }
             steps++;
             dispatched++;
@@ -3713,12 +3848,17 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
         case OP_JZ:
             /* 像素视图必须逐操作执行：transfer_loop 把整个循环折叠成一次
                派发，跳过了中间的磁带状态，画面上就看不到循环内部的演化。
-               热力图同理：需要逐操作精确记数，因此同样禁用该快速路径。 */
-            if (cfg->fold && snap == NULL && pix == NULL && prof == NULL &&
-                mem[off] > 1) {
+               热力图不需要禁用：heat_note_transfer 会把折叠结果等价展开成
+               逐操作计数，既精确又保留这条最重要的性能快速路径。 */
+            if (cfg->fold && snap == NULL && pix == NULL && mem[off] > 1) {
+                unsigned char loop_n = mem[off];
                 uint64_t cost = transfer_loop(ip, (size_t)ip->v - pc, mem + off,
                                               amin - a, amax - a, max_steps - steps);
                 if (cost) {
+                    if (prof != NULL) {
+                        heat_note_transfer(prof, ip, pc, (size_t)ip->v - pc, a,
+                                           (uint64_t)loop_n);
+                    }
                     steps += cost;
                     dispatched++;
                     pc = (size_t)ip->v;
@@ -3727,7 +3867,8 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
             }
             /* '[' ：单元为 0 就跳到匹配 ']' 之后 */
             if (prof != NULL) {
-                heat_note(prof, pc, a, 1, 1);
+                HEAT_OP();
+                HEAT_TOUCH(1);
             }
             if (mem[off] == 0) {
                 pc = (size_t)ip->v;
@@ -3744,7 +3885,8 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
         case OP_JNZ:
             /* ']' ：单元非 0 就跳回匹配 '[' 的下一条（循环体开头） */
             if (prof != NULL) {
-                heat_note(prof, pc, a, 1, 1);
+                HEAT_OP();
+                HEAT_TOUCH(1);
             }
             if (mem[off] != 0) {
                 pc = (size_t)ip->v;
