@@ -71,6 +71,12 @@ C 源码 --gcc(riscv-none-elf-gcc 15.2.0, rv32i 或 rv32im)--> .s
   `__addsf3` / `__nesf2` / `__floatsisf` 等 libgcc 辅助函数调用，`-nostdlib`
   链路在汇编阶段以「未定义的符号」明确报错。`printf` 不支持 `%f`。
 
+- Linux RV32 系统调用（`--linux-syscalls`）已覆盖文件/目录/描述符、时间、随机数、
+  `uname` 与进程身份等常用调用，详见 `SYSCALLS.md`。未实现进程创建/执行、
+  `mmap`/`brk`、信号、socket、`readv`/`writev`、`poll` 等（返回 `-ENOSYS`）。
+  单次 I/O 缓冲区上限 4096 字节；系统调用缓冲区不能指向可执行代码节（按
+  `-EFAULT` 处理），只能位于 RAM 工作区或数据/只读数据节。
+
 ## 四、stage1 指令覆盖（`stage1/s1_to_bf.py`）
 
 | 类别 | 已实现 |

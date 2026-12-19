@@ -1,18 +1,25 @@
 # Linux 系统调用
 
-使用 `--linux-syscalls` 编译后，`ecall` 使用 Linux RISC-V 约定：调用号放在
-`a7`，参数放在 `a0` 起的寄存器中，结果写回 `a0`。错误返回负的 Linux errno。
-编译结果仍是标准 Brainfuck；`bf_run --linux-syscalls` 解释它的输入输出协议。
-不指定此选项时，原有的项目字节 I/O 约定保持不变。
+使用 `--linux-syscalls` 编译后，`ecall` 使用 Linux RISC-V（asm-generic RV32）
+约定：调用号放在 `a7`，参数放在 `a0` 起的寄存器中，结果写回 `a0`。错误返回负的
+Linux errno。编译结果仍是标准 Brainfuck；`bf_run --linux-syscalls` 解释它的
+输入输出协议。不指定此选项时，原有的项目字节 I/O 约定保持不变。
+
+编译器在生成代码时知道每个调用号哪些参数是缓冲区，并把缓冲区内容随请求发给
+宿主运行器；运行器执行真正的文件/时间/随机数等操作后把返回数据写回 BF 输入流，
+编译器再通过普通的映射内存写服务写回客体内存。宿主永远不能直接访问客体内存。
 
 ## 使用
 
 ```powershell
 python compiler.py examples/linux_files.c --entry main_ --linux-syscalls --run
 'hello' | python compiler.py examples/linux_echo.c --entry main_ --linux-syscalls --run
+python compiler.py examples/linux_fs.c --entry main_ --linux-syscalls --run
+python compiler.py examples/linux_dir.c --entry main_ --linux-syscalls --run
+python compiler.py examples/linux_pipe.c --entry main_ --linux-syscalls --run
+python compiler.py examples/linux_sysinfo.c --entry main_ --linux-syscalls --run
 ```
 
-第一个示例会在**当前工作目录**创建或覆盖 `bfvmn_syscall_example.txt`。
 `--run` 自动启用运行器选项。单独运行编译产物时：
 
 ```powershell
@@ -26,57 +33,143 @@ build/bf_run.exe --linux-syscalls build/echo.bfc
 build/bf_run.exe --linux-syscalls --trace-syscalls build/echo.bfc
 ```
 
-跟踪信息写到标准错误，即使启用 `--quiet` 也会输出。每次调用显示原始 BFSC1
-请求（控制字节以 `\xNN` 转义）、调用名及参数、返回值和回复的十六进制内容。
+跟踪信息写到标准错误，即使启用 `--quiet` 也会输出。每次调用显示原始请求
+（控制字节以 `\xNN` 转义）、调用名及参数、返回值和回复的十六进制内容。
 退出调用不会返回；请求在可能阻塞的读操作前就会显示。可用 `2>trace.log` 保存。
 
-若只想查看协议，运行时省略 `--linux-syscalls`：
+若只想查看协议，运行时省略 `--linux-syscalls`：运行器会先显示请求，再等待
+输入，可以手工模拟返回。
 
-```powershell
-build/bf_run.exe build/echo.bfc
-```
-
-运行器会先显示 BFSC1 请求，再等待输入。以回显示例为例，可输入
-`00000000` 并回车，模拟 `read` 返回 EOF；随后会看到退出请求。
-真实运行请启用 `--linux-syscalls`，由运行器生成应答。
-
-可包含 [examples/linux_syscall.h](examples/linux_syscall.h) 使用原始调用包装函数。
-本项目使用 freestanding 编译；标准库和启动代码需由程序自行提供。
-使用 `--linux-syscalls` 时，[vm_stdio.h](examples/vm_stdio.h) 会自动通过 Linux
-`read` / `write` 实现字节输入输出；不加该选项时使用原来的 VM 字节调用。
-如绕过 `compiler.py` 单独调用 GCC，可用 `-DBFVMN_LINUX_SYSCALLS=1` 选择 Linux 版本。
+所有包装函数、结构体和常量都在
+[examples/linux_syscall.h](examples/linux_syscall.h) 中。本项目使用 freestanding
+编译，标准库和启动代码需由程序自行提供。使用 `--linux-syscalls` 时，
+[vm_stdio.h](examples/vm_stdio.h) 会自动通过 Linux `read` / `write` 实现字节
+输入输出；不加该选项时使用原来的 VM 字节调用。如绕过 `compiler.py` 单独调用
+GCC，可用 `-DBFVMN_LINUX_SYSCALLS=1` 选择 Linux 版本。
 
 ## 支持范围
 
-| Linux RV32 调用 | 行为 |
+调用号、结构体布局与标志遵循 Linux `asm-generic` RV32 ABI（`fd_set`/iovec 等
+未实现的接口除外）。单个读写/复制缓冲区上限为 4096 字节，超长请求按短读/短写
+处理；路径最长 4095 字节；虚拟文件描述符范围 0 到 255。每次调用可携带最多两个
+输入缓冲区和一个输出缓冲区。
+
+### 文件与描述符
+
+| 调用 | 行为 |
 | --- | --- |
-| `openat` (56) | 支持 `AT_FDCWD`，UTF-8 路径，读写、创建、独占、截断、追加标志 |
-| `close` (57) | 关闭虚拟文件描述符 |
-| `read` (63)、`write` (64) | 支持文件及描述符 0、1、2；保留二进制数据 |
-| `exit` (93)、`exit_group` (94) | 结束运行，低 8 位作为运行器退出码 |
-| `getpid` (172) | 返回宿主运行器的进程号 |
+| `openat` (56) | `AT_FDCWD` 或有效的目录 fd；读写/创建/独占/截断/追加/目录等标志 |
+| `close` (57) | 关闭虚拟 fd；包括 0/1/2，关闭后最小可用 fd 可复用 |
+| `read` (63) / `write` (64) | 文件、管道及描述符 0/1/2；保留二进制数据；错误/非法缓冲区返回 `-EFAULT` 等 |
+| `pread64` (67) / `pwrite64` (68) | 带 64 位偏移的定位读写，不改变文件位置 |
+| `llseek` (62) | RV32 的 `_llseek(fd, off_hi, off_lo, &result, whence)`，结果写回客体内存 |
+| `fstat` (80) / `newfstatat` (79) | 填充 104 字节 `linux_stat64`（asm-generic 32 位布局） |
+| `faccessat` (48) / `faccessat2` (439) | 存在性/读写执行权限检查 |
+| `getcwd` (17) / `chdir` (49) / `fchdir` (50) | 查询/切换当前目录；`fchdir` 使用打开的目录 fd |
+| `mkdirat` (34) / `unlinkat` (35) | 目录/文件创建与删除；`AT_REMOVEDIR` 删除空目录 |
+| `renameat` (38) / `renameat2` (276) | 重命名；`RENAME_NOREPLACE` 检查目标已存在 |
+| `linkat` (37) / `symlinkat` (36) / `readlinkat` (78) | 硬链接/符号链接创建与读取（Windows 链接能力取决于宿主与权限） |
+| `dup` (23) / `dup3` (24) / `fcntl` (25) | 复制/重定向描述符；`F_DUPFD`、`F_DUPFD_CLOEXEC`、`F_GETFD`、`F_SETFD`、`F_GETFL`、`F_SETFL` |
+| `pipe2` (59) | 创建管道，返回两个 fd 写入 8 字节缓冲区；接受 `O_CLOEXEC`/`O_NONBLOCK` |
+| `getdents64` (61) | 按 `linux_dirent64` 格式返回目录项（含 `.` 与 `..`） |
+| `fsync` (82) / `fdatasync` (83) / `sync` (81) | 刷写宿主文件 |
+| `ftruncate` (46) / `truncate` (45) | 按 64 位长度截断打开文件/路径对应文件 |
+| `fchmod` (52) / `fchmodat` (53) / `fchmodat2` (452) | 修改权限位（Windows 仅映射只读/读写属性） |
+| `fchown` (55) / `fchownat` (54) | POSIX 调用宿主 `chown`；`-1` 表示不修改；Windows 仅支持“不修改” |
+| `umask` (166) | 每次运行独立的 umask 状态（影响创建文件时的写权限位） |
+| `ioctl` (29) | 校验 fd 后返回 `-ENOTTY`（不支持具体 ioctl） |
 
-每次读写最多 4096 字节，调用方应处理短读写。路径最多 4095 字节，
-文件描述符范围为 0 到 255。未知调用返回 `-ENOSYS`，无效的缓冲区返回
-`-EFAULT`。Windows 上通过宿主文件 API 转换支持的标志和 errno；权限及文件
-系统行为遵循宿主系统。目录文件描述符、进程创建和其他 Linux 调用尚未实现。
-传入的文件路径由宿主运行器访问，使用宿主进程的权限和工作目录。
+### 时间、随机数与系统信息
 
-## BFSC1 传输
+| 调用 | 行为 |
+| --- | --- |
+| `nanosleep` (101) | 睡眠 `linux_timespec`（RV32 旧式 8 字节：`tv_sec`, `tv_nsec`） |
+| `clock_gettime` (113) / `clock_getres` (114) | 实时/单调等时钟；`clock_getres` 允许 `NULL` 缓冲区 |
+| `gettimeofday` (169) | 返回 8 字节 `linux_timeval` |
+| `getrandom` (278) | 从宿主随机源填充最多 4096 字节，可接受标志 `0..7` |
+| `uname` (160) | 填充 390 字节 `linux_utsname`（`Linux` / `riscv32` 等） |
+| `getpid` (172) / `getppid` (173) / `getuid` (174) / `geteuid` (175) / `getgid` (176) / `getegid` (177) / `gettid` (178) | 宿主进程身份（Windows 上 uid/gid 为 0） |
+| `set_tid_address` (96) / `sched_yield` (124) | 单线程语义的轻量实现 |
+| `exit` (93) / `exit_group` (94) | 结束运行，低 8 位作为运行器退出码 |
 
-编译器将一次 `ecall` 切分为共享服务：先检查并复制客体内存，再用 `.` 输出
-请求，用 `,` 读取结果。请求格式如下：
+### 未实现（返回 `-ENOSYS`，通常为 `-38`）
+
+进程创建与执行（`clone`/`fork`/`execve`/`wait4`）、动态内存（`mmap`/`brk`/
+`munmap`/`mprotect`）、信号（`rt_sigaction` 等）、网络 socket、System V IPC、
+`readv`/`writev`/`sendfile`/`splice`、`poll`/`select`/`epoll`、`futex`、
+`memfd_create`、挂载与配额等。未知调用号统一返回 `-ENOSYS`。
+
+### 限制与宿主差异
+
+- 每次读写最多 4096 字节，调用方应处理短读写。路径最多 4095 字节，fd 范围
+  0 到 255。
+- 系统调用缓冲区必须位于客体的数据内存：RAM 工作区、可写数据/BSS 或只读
+  数据节（如字符串常量）。指向可执行代码节的指针会被视为 `-EFAULT`；为减小
+  生成代码体积，代码节不进入系统调用的缓冲区选择树。
+- 通过 `dup`/`dup3` 复制的目录 fd 与 `fchdir`/相对 `*at` 调用一起工作；相对
+  路径基于目录 fd 记录的绝对路径解析。
+- 权限、符号链接、硬链接、文件时间等行为遵循宿主文件系统；Windows 上
+  `fchown` 改属主返回 `-ENOSYS`，`fchmod` 只映射只读/读写属性，`symlinkat`
+  在无权限时会返回负错误。
+- 传入的路径由宿主运行器以自身权限和工作目录访问。
+
+## BFSC2 传输格式
+
+编译器将一次 `ecall` 生成一段共享引擎代码：按 `a7` 用二叉判定树选出调用号，
+填入少量元数据单元，然后统一完成：校验/扫描输入缓冲区、校验输出缓冲区、
+发出请求、读取返回值、把返回数据写回客体内存。因此无论支持多少系统调用，
+缓冲区选择树只生成固定几份，不会随调用数量线性膨胀。
+
+请求格式：
 
 ```text
-RS BFSC1<空格><nr><a0><a2><a3>:<payload><LF>
+RS "BFSC2 " <nr><a0><a1><a2><a3><a4><a5> ":" [blob0] (":" [blob1]) LF
 ```
 
-`RS` 是字节 `0x1e`；四个字段各为 4 字节小端值的 8 个小写十六进制字符。
-`payload` 为字节数据的十六进制编码：`write` 传数据，`openat` 传不含结尾零的
-路径，其他调用为空。客体地址不传给宿主。返回值经 BF 输入通道传入：8 个大端
-十六进制数字，随后仅 `read` 成功时附上数据的十六进制编码。`exit` 不返回。
-启用该模式时 `RS` 保留为请求起始字节；普通非协议输出会直接转发。
-运行器不需要扩展 BF 指令集。未启用该模式的普通 BF 程序仍按原样输出协议文本。
+`RS` 是字节 `0x1e`；7 个字段各为 4 字节小端值的 8 个小写十六进制字符；
+`blob` 是字节数据的十六进制编码：路径传不含结尾零的字节，`write`/`pwrite64`
+等传输入数据；没有输入时冒号后为空；有多个输入（如 `renameat` 的旧、新路径）
+时用额外的 `:` 分隔。调用号不参与宿主的缓冲区长度推断——每个调用期望的输入
+段数由宿主按调用号确定。
 
-调用号及标志依据 [Linux asm-generic syscall 表](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/unistd.h)
-和 [Linux open 标志](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/fcntl.h)。
+回复格式：
+
+```text
+<8 位十六进制结果> [ ":" <输出数据十六进制> ]
+```
+
+结果为 32 位二补码的大端十六进制文本（与旧 BFSC1 相同）。只有调用成功
+（结果 >= 0）且该调用有返回缓冲区时才追加冒号和输出字节：固定结构按声明长度
+发送（如 stat 104 字节），可变长度（`read`/`pread64`/`readlinkat`/`getcwd`/
+`getdents64`/`getrandom`）按结果值字节数发送；返回 0 时发送冒号但不带字节。
+`exit`/`exit_group` 不回复。启用 `--linux-syscalls` 时 `RS` 保留为请求起始字节，
+普通非协议输出直接转发。运行器不需要扩展 BF 指令集。
+
+运行器仍兼容旧的 **BFSC1** 帧（`RS "BFSC1 " nr a0 a2 a3 ":" payload LF`，
+回复为 8 位结果后仅 `read` 附带原始十六进制数据），用于既有测试和手工协议
+调试；编译器现在统一发出 BFSC2。
+
+## 示例
+
+- [linux_files.c](examples/linux_files.c)：`openat`/`write`/`read`/`close` 基础文件读写。
+- [linux_echo.c](examples/linux_echo.c)：`read`/`write` 回显标准输入直到 EOF。
+- [linux_fs.c](examples/linux_fs.c)：目录、`fstat`/`newfstatat`、`llseek`、
+  `pread64`/`pwrite64`、`ftruncate`、`fsync`、`fchmodat`、`linkat`/`renameat2`、
+  `symlinkat`/`readlinkat`、`chdir`/`fchdir`/`getcwd` 与清理。
+- [linux_dir.c](examples/linux_dir.c)：`mkdirat`、`openat(O_DIRECTORY)`、
+  `getdents64` 目录枚举、`unlinkat`、`fchdir` 与空目录删除。
+- [linux_pipe.c](examples/linux_pipe.c)：`pipe2`、`dup`、`dup3` 重定向 stdout、
+  `fcntl` 描述符标志与 `fsync`。
+- [linux_sysinfo.c](examples/linux_sysinfo.c)：`uname`、进程/用户 ID、
+  `clock_gettime`/`clock_getres`/`gettimeofday`/`nanosleep`、`getrandom`、
+  `umask`、`ioctl`、`sched_yield` 与 `exit_group`。
+
+[linux_demo.h](examples/linux_demo.h) 为示例提供极简输出/断言辅助函数（不含
+64 位除法，避免依赖 libgcc）。
+
+## 参考
+
+调用号及标志依据
+[Linux asm-generic syscall 表](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/unistd.h)、
+[Linux open 标志](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/fcntl.h) 与
+[asm-generic stat 布局](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/stat.h)。

@@ -32,7 +32,7 @@
 ```
 compiler.py                  端到端 CLI：C → BF
 demo.c                       示例：循环 + 函数调用 + printf
-examples/                    md5.c（真实程序）、vm_stdio.h
+examples/                    md5.c（真实程序）、vm_stdio.h、linux_syscall.h 与 linux_*.c 系统调用示例
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
   bf_run.c                   解释器：折叠优化、步数统计、磁带转储、快照、像素视图、热力图

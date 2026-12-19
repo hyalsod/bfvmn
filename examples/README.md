@@ -18,6 +18,7 @@
 | `float_*` | 浮点示例：IEEE 754 位布局与编译期常量折叠可运行；运行期软浮点运算明确报错 |
 | `boundary_*` | 容量边界：默认配置下越界是预期行为，放宽参数后可通过 |
 | `md5*` | 真实程序与 MD5 压缩内核 |
+| `linux_*` | Linux RV32 系统调用示例（需 `--linux-syscalls`） |
 
 ## 内存模型（`memory_*`）
 
@@ -305,10 +306,104 @@ python compiler.py examples/boundary_stack_deep.c --entry main_ --run
 python compiler.py examples/md5_core.c --entry main_ --run
 ```
 
+## Linux 系统调用（`linux_*`，需 `--linux-syscalls`）
+
+以下示例使用 [linux_syscall.h](linux_syscall.h) 的原始 Linux RV32 系统调用
+包装，并在宿主运行器 `--linux-syscalls` 模式下执行。支持范围与协议见
+[SYSCALLS.md](../SYSCALLS.md)。
+
+### linux_files.c —— 文件写入后读回
+
+在当前工作目录创建/覆盖 `bfvmn_syscall_example.txt`，写入一行文字再读回 stdout：
+
+```powershell
+python compiler.py examples/linux_files.c --entry main_ --linux-syscalls --run
+# Hello from Linux syscalls on Brainfuck!
+```
+
+### linux_echo.c —— 标准输入回显
+
+```powershell
+echo hello | python compiler.py examples/linux_echo.c --entry main_ --linux-syscalls --run
+# hello
+```
+
+### linux_fs.c —— 文件、stat、定位、截断、链接与目录切换
+
+在 `./bfvmn_fs_demo` 中演示 `getcwd`、`mkdirat`、`chdir`、`openat`、`write`、
+`fstat`、`llseek`、`pread64`/`pwrite64`、`ftruncate`、`fsync`、`fchmod`、
+`newfstatat`、`faccessat`/`faccessat2`、`fchmodat`/`fchmodat2`、`linkat`、
+`renameat`/`renameat2(RENAME_NOREPLACE)`、`symlinkat`/`readlinkat`
+（宿主不支持时打印 unsupported 并继续）、`fchdir`，最后清理所有创建的文件：
+
+```powershell
+python compiler.py examples/linux_fs.c --entry main_ --linux-syscalls --run
+# getcwd: absolute ok
+# chdir+getcwd: ok
+# fstat: size=0x0000000e regular=1
+# llseek+read: syscalls
+# pread+pwrite: HELLO
+# fchmod: ok
+# stat+access: ok
+# link+rename: ok
+# symlink+readlink: ok      （Windows 无权限时可能是 unsupported on host）
+# fchdir: ok
+# cleanup: ok
+```
+
+### linux_dir.c —— 目录枚举
+
+在 `./bfvmn_dir_demo` 中创建文件与子目录，用 `getdents64` 枚举并解析
+`linux_dirent64`，再演示 `fchdir`、`unlinkat`（含 `AT_REMOVEDIR`）与清理：
+
+```powershell
+python compiler.py examples/linux_dir.c --entry main_ --linux-syscalls --run
+# getdents64: dot=1 alpha=1 beta=1 sub=1 dir=1 reg=1
+# fchdir: ok
+# unlinkat: ok
+# cleanup: ok
+```
+
+### linux_pipe.c —— 管道与描述符复制
+
+演示 `pipe2`、`dup`、`dup3` 把 fd 1 重定向到 `bfvmn_pipe_out.txt` 后再恢复、
+`fcntl` 的 `F_GETFD`/`F_SETFD`/`F_GETFL` 以及 `fsync`/`fdatasync`：
+
+```powershell
+python compiler.py examples/linux_pipe.c --entry main_ --linux-syscalls --run
+# pipe2: pipe-data
+# dup: ok
+# dup3: file=redirected
+# pipe+dup+fcntl: ok
+```
+
+### linux_sysinfo.c —— 身份、时间、随机数与杂项
+
+演示 `uname`、`getpid`/`getppid`/`getuid`/`geteuid`/`getgid`/`getegid`/`gettid`、
+`set_tid_address`、`clock_gettime`（实时/单调）、`clock_getres`、`gettimeofday`、
+`nanosleep`、`getrandom`、`umask`、`ioctl`（返回 `-ENOTTY`）、`sched_yield` 与
+`exit_group`：
+
+```powershell
+python compiler.py examples/linux_sysinfo.c --entry main_ --linux-syscalls --run
+# uname: Linux riscv32
+# identity: pid>0 ids_consistent tid=pid
+# time: realtime=ok res=ok monotonic_advanced=1
+# gettimeofday: ok
+# getrandom: len=0x10 nonzero=1
+# umask: ok
+# ioctl: ENOTTY
+# sched_yield: ok
+```
+
 ## 公共头文件
 
-Linux 系统调用示例见 `linux_files.c` 和 `linux_echo.c`；编译方法及支持范围见
+Linux 系统调用示例见上面的 `linux_*.c`；编译方法、支持范围与协议见
 [SYSCALLS.md](../SYSCALLS.md)。
+
+`linux_syscall.h` 提供 Linux RV32 系统调用的 C 包装、结构体（`linux_stat64`、
+`linux_dirent64`、`linux_utsname`、`linux_timespec` 等）与常量；`linux_demo.h`
+是示例使用的极简输出/校验辅助头文件。
 
 `vm_stdio.h` 提供精简的字节输入输出：`vm_getbyte()` / `vm_putbyte()` 通过
 `ecall` 实现，`printf()` 支持普通文本、`%%`、`%s`、`%c`（不支持数值格式化）。

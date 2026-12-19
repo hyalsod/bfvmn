@@ -414,6 +414,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         self.memory_values: dict[int, int] = {}
         self.read_masks: dict[int, int] = {}
         self.write_masks: dict[int, int] = {}
+        exec_words: set[int] = set()
         if not sections:
             sections = {'.text': {'addr': base, 'size': len(prog_image)}}
         ranges = []
@@ -438,6 +439,7 @@ class RV32Compiler(LinuxSyscallsMixin):
                     raise LowerError(f"可执行节 {name} 未对齐或不在镜像内")
                 for addr in range(start, end - 3, 4):
                     self.words[addr] = struct.unpack_from('<I', prog_image, addr - base)[0]
+                    exec_words.add(addr)
             for addr in range(start, end):
                 word, shift = addr & ~3, (addr & 3) * 8
                 mask = 0xff << shift
@@ -479,6 +481,15 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.memory_cells[addr] = self.RAM_CELL_BASE + self.ram.nwords + i
         self.rom = {a: v for a, v in self.memory_values.items()
                     if a not in self.memory_cells}
+        # Syscall data buffers live in writable RAM/data or read-only data
+        # sections.  Executable code words are excluded from the syscall
+        # buffer selection tree so larger programs do not blow up the
+        # generated syscall service.
+        self.exec_words = exec_words
+        self.syscall_read_masks = {w: m for w, m in self.read_masks.items()
+                                   if w not in exec_words}
+        self.syscall_memory_values = {w: v for w, v in self.memory_values.items()
+                                      if w not in exec_words}
         # 栈指针初始值：RAM **顶部**（栈向下增长，但 gcc 的帧内偏移是正的
         # `xx(sp)`，所以 sp 应指向一块"向下留出空间"的顶部位置）。
         # 留出 64 字节给最外层帧
@@ -756,6 +767,22 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.set_reg_const(rd, (addr + 4) & MASK32)
             self.set_next(addr + d["imm"])
         elif k == "jalr":
+            # A `call`/tail-call pseudo-instruction is an adjacent
+            # auipc rs1 + jalr offset(rs1).  When the target is a known
+            # code address, dispatch directly instead of emitting the
+            # full O(blocks) dynamic matcher.
+            target = None
+            if not (rd == 0 and rs1 == 1 and imm == 0):
+                prev_addr = addr - 4
+                if prev_addr in self.words:
+                    pd = decode(self.words[prev_addr])
+                    if pd["kind"] == "auipc" and pd["rd"] == rs1:
+                        target = (prev_addr + pd["imm"] + imm) & MASK32 & ~1
+            if target is not None and target in self.words:
+                if rd:
+                    self.set_reg_const(rd, (addr + 4) & MASK32)
+                self.set_next(target)
+                return
             # jalr rd, imm(rs1)：target = (x[rs1] + imm) & ~1
             # ⚠ 先算目标（用 rs1 的当前值），再写 rd —— 因为 rd 可能就是 rs1。
             e.copy(e.T0, e.reg(rs1))
@@ -1147,7 +1174,8 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.setc(e.NEXT, len(self.blocks) + int(store))
 
     def _select_mapped_word(self, store: bool, writable_only: bool = False,
-                            check: str | None = None) -> None:
+                            check: str | None = None,
+                            syscall_data: bool = False) -> None:
         """按 MEM_ADDR 的字地址选择映射；未映射读取为零，写入无效。
 
         选择树在运行时按地址分支，代码只生成一次。每个叶子仍检查
@@ -1158,9 +1186,20 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.shr(e.INDEX, 2)
         if not store:
             e.zero(e.MEM_WORD)
-        masks = self.write_masks if check == "write" else self.read_masks
-        addresses = sorted(masks if check else
-                           self.memory_cells if store or writable_only else self.memory_values)
+        if check == "write":
+            masks = self.write_masks
+        elif syscall_data:
+            masks = self.syscall_read_masks
+        else:
+            masks = self.read_masks
+        if check:
+            addresses = sorted(masks)
+        elif store or writable_only:
+            addresses = sorted(self.memory_cells)
+        elif syscall_data:
+            addresses = sorted(self.syscall_memory_values)
+        else:
+            addresses = sorted(self.memory_values)
 
         def emit_leaf(addr: int) -> None:
             e.eq_const(e.INDEX, addr >> 2, e.T4, e.T5)

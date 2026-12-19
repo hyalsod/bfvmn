@@ -30,6 +30,7 @@ class FlushTest(unittest.TestCase):
         cls.runner = bfbuild.ensure()
 
     def interact(self, program, expected, reply):
+        want = expected if isinstance(expected, int) else len(expected)
         p = subprocess.Popen([str(self.runner), "--quiet", str(program)],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, bufsize=0)
@@ -37,8 +38,8 @@ class FlushTest(unittest.TestCase):
 
         def read_prefix():
             data = bytearray()
-            while len(data) < len(expected):
-                part = p.stdout.read(len(expected) - len(data))
+            while len(data) < want:
+                part = p.stdout.read(want - len(data))
                 if not part:
                     break
                 data.extend(part)
@@ -51,11 +52,12 @@ class FlushTest(unittest.TestCase):
                 prefix = received.get(timeout=15)
             except queue.Empty:
                 self.fail("output was not flushed before BF input")
-            self.assertEqual(prefix, expected)
+            if not isinstance(expected, int):
+                self.assertEqual(prefix, expected)
             p.stdin.write(reply)
             p.stdin.close()
             p.wait(timeout=20)
-            return p.returncode, p.stdout.read(), p.stderr.read()
+            return p.returncode, prefix, p.stdout.read(), p.stderr.read()
         finally:
             if p.poll() is None:
                 p.kill()
@@ -75,8 +77,9 @@ class FlushTest(unittest.TestCase):
                         path.write_bytes(compress_bytes(code.encode("ascii")))
                     else:
                         path.write_text(code, encoding="ascii")
-                    status, rest, err = self.interact(path, prompt, b"Z")
+                    status, prefix, rest, err = self.interact(path, prompt, b"Z")
                     self.assertEqual(status, 0, err)
+                    self.assertEqual(prefix, prompt)
                     self.assertEqual(rest, b"Z")
 
     def test_compiled_protocol_without_linux_mode(self):
@@ -91,12 +94,11 @@ class FlushTest(unittest.TestCase):
                                 "--linux-syscalls", "-o", str(path)],
                                capture_output=True, timeout=180)
             self.assertEqual(p.returncode, 0, p.stderr.decode("utf8", "replace"))
-            fields = b"".join(n.to_bytes(4, "little").hex().encode("ascii")
-                              for n in (63, 0, 16, 0))
-            status, rest, err = self.interact(path, b"\x1eBFSC1 " + fields + b":\n",
-                                              b"00000000")
+            status, prefix, rest, err = self.interact(path, 65, b"00000000")
             self.assertEqual(status, 0, err)
-            self.assertTrue(rest.startswith(b"\x1eBFSC1 "), rest)
+            self.assertTrue(prefix.startswith(b"\x1eBFSC2 "), prefix)
+            self.assertTrue(prefix.endswith(b":\n"), prefix)
+            self.assertTrue(rest.startswith(b"\x1eBFSC2 5d000000"), rest)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,13 @@ def frame(nr, a0=0, a2=0, a3=0, payload=b""):
     return b"\x1eBFSC1 " + fields + b":" + payload.hex().encode() + b"\n"
 
 
+def frame2(nr, a0=0, a1=0, a2=0, a3=0, a4=0, a5=0, blobs=()):
+    fields = b"".join((v & 0xffffffff).to_bytes(4, "little").hex().encode()
+                      for v in (nr, a0, a1, a2, a3, a4, a5))
+    return (b"\x1eBFSC2 " + fields + b":" +
+            b":".join(blob.hex().encode() for blob in blobs) + b"\n")
+
+
 class LinuxSyscallTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -75,6 +82,67 @@ class LinuxSyscallTest(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout), (0, b"00000003410042"))
         p = self.run_bf(bf_output(frame(93, 37)), options=("--linux-syscalls",))
         self.assertEqual((p.returncode, p.stdout), (37, b""))
+
+    def test_bfsc2_protocol(self):
+        data = b"a\x00b"
+        write = frame2(64, 1, 0x10000, 3, blobs=(data,))
+        p = self.run_bf(bf_output(write) + ",." * 8,
+                        options=("--linux-syscalls",))
+        self.assertEqual((p.returncode, p.stdout), (0, data + b"00000003"), p.stderr)
+
+        read = frame2(63, 0, 0x10000, 3)
+        p = self.run_bf(bf_output(read) + ",." * 15, input=b"Z\x00!",
+                        options=("--linux-syscalls",))
+        self.assertEqual((p.returncode, p.stdout), (0, b"00000003:5a0021"), p.stderr)
+
+        # Two input blobs (renameat with two non-existent paths -> ENOENT).
+        rename = frame2(38, -100, 0, -100, 0, blobs=(b"nope_a", b"nope_b"))
+        p = self.run_bf(bf_output(rename) + ",." * 8,
+                        options=("--linux-syscalls",))
+        self.assertEqual((p.returncode, p.stdout), (0, b"fffffffe"), p.stderr)
+
+        # Unknown syscall and malformed frame.
+        for request, expected in ((frame2(999), b"ffffffda"),
+                                  (b"\x1eBFSC2 bad\n", b"ffffffea")):
+            with self.subTest(request=request):
+                p = self.run_bf(bf_output(request) + ",." * 8,
+                                options=("--linux-syscalls",))
+                self.assertEqual((p.returncode, p.stdout), (0, expected), p.stderr)
+
+        # exit_group ends the guest with the low 8 bits of a0.
+        p = self.run_bf(bf_output(frame2(94, 37)), options=("--linux-syscalls",))
+        self.assertEqual((p.returncode, p.stdout), (37, b""), p.stderr)
+
+    def test_bfsc2_trace(self):
+        request = frame2(172)
+        p = self.run_bf(bf_output(request) + ",." * 8,
+                        options=("--linux-syscalls", "--trace-syscalls"))
+        self.assertEqual(p.returncode, 0)
+        self.assertRegex(p.stdout, rb"^[0-9a-f]{8}$")
+        self.assertIn(b"getpid nr=172", p.stderr)
+        self.assertIn(b"a5=0x00000000", p.stderr)
+
+    def test_extended_syscalls_c(self):
+        try:
+            find_gcc()
+        except SystemExit:
+            self.skipTest("RISC-V GCC is not installed")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)
+            program = path / "ext.bfc"
+            p = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "compiler.py"),
+                                str(ROOT / "tests/fixtures/linux_ext.c"),
+                                "--entry", "main_", "--linux-syscalls",
+                                "-o", str(program)],
+                               capture_output=True, timeout=240)
+            self.assertEqual(p.returncode, 0, p.stderr.decode("utf8", "replace"))
+            run_dir = path / "run"
+            run_dir.mkdir()
+            p = subprocess.run([str(self.runner), "--quiet", "--linux-syscalls",
+                                str(program)], cwd=run_dir, capture_output=True, timeout=240)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn(p.stdout, (b"ext ok\nsym ok\n", b"ext ok\nsym skip\n"))
+            self.assertEqual(list(run_dir.iterdir()), [])
 
     def test_trace_syscalls(self):
         write = frame(64, 1, 3, payload=b"ok\n")
