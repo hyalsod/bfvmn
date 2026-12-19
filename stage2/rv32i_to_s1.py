@@ -420,6 +420,9 @@ class RV32Compiler(LinuxSyscallsMixin):
                  sections: dict | None = None, ram_bytes: int | None = None,
                  linux_syscalls: bool = False):
         self.linux_syscalls = linux_syscalls
+        # The syscall message marshaller uses cells 120..143 for its state.
+        if linux_syscalls:
+            self.RAM_CELL_BASE = 144
         self.image = prog_image
         self.symbols = symbols
         self.base = base

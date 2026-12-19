@@ -86,6 +86,20 @@ def out_var(ptr_arg, len_arg, limit=SC_MAX_IO):
     return OutSpec("variable", ptr_arg, "arg", len_arg, limit=limit)
 
 
+def out_socket(ptr_arg, lenptr_arg, *, optional=False, data=None, option=False):
+    """A socket address/option and its in/out socklen_t, optionally with data."""
+    spec = OutSpec("socket", ptr_arg, "arg", lenptr_arg, optional=optional)
+    spec.data = data
+    spec.option = option
+    return spec
+
+
+def out_message(receive):
+    spec = OutSpec("message", 1)
+    spec.receive = receive
+    return spec
+
+
 def S(nr, name, inputs=(), output=None, exit=False):
     return {"nr": nr, "name": name, "inputs": list(inputs),
             "output": output, "exit": exit}
@@ -152,6 +166,24 @@ LINUX_SYSCALLS = [
     S(176, "getgid"),
     S(177, "getegid"),
     S(178, "gettid"),
+    # ---- sockets ----
+    S(198, "socket"),
+    S(199, "socketpair", output=out_fixed(3, 8)),
+    S(200, "bind", [mem_arg(1, 2)]),
+    S(201, "listen"),
+    S(202, "accept", [mem_const(2, 4)], out_socket(1, 2, optional=True)),
+    S(203, "connect", [mem_arg(1, 2)]),
+    S(204, "getsockname", [mem_const(2, 4)], out_socket(1, 2)),
+    S(205, "getpeername", [mem_const(2, 4)], out_socket(1, 2)),
+    S(206, "sendto", [mem_arg(1, 2), mem_arg(4, 5)]),
+    S(207, "recvfrom", [mem_const(5, 4)],
+      out_socket(4, 5, optional=True, data=(1, 2))),
+    S(208, "setsockopt", [mem_arg(3, 4)]),
+    S(209, "getsockopt", [mem_const(4, 4)], out_socket(3, 4, option=True)),
+    S(210, "shutdown"),
+    S(211, "sendmsg", output=out_message(False)),
+    S(212, "recvmsg", output=out_message(True)),
+    S(242, "accept4", [mem_const(2, 4)], out_socket(1, 2, optional=True)),
 ]
 
 
@@ -164,7 +196,8 @@ def _out_key(spec):
     if spec is None:
         return None
     return (spec.kind, spec.ptr_arg, spec.len_mode, spec.len_arg,
-            spec.length, spec.limit, spec.optional)
+            spec.length, spec.limit, spec.optional, getattr(spec, "data", None),
+            getattr(spec, "option", False), getattr(spec, "receive", False))
 
 
 def _group_syscalls():
@@ -232,6 +265,16 @@ class LinuxSyscallsMixin:
     INNER_N = 71
     REMAIN = 73
     SC_TMP = 69
+
+    # Socket output metadata and scratch, separate from the memory service.
+    SO_MODE, SO_CAP, SO_ACTUAL, SO_COUNT = 74, 75, 77, 78
+    SO_DATA_PTR, SO_DATA_LEN, SO_VALUE, SO_LIMIT = 82, 83, 86, 87
+
+    MSG_PTR, MSG_NAME, MSG_NAMELEN, MSG_IOV = 120, 121, 122, 123
+    MSG_IOVCNT, MSG_CTRLLEN, MSG_WALK, MSG_LEFT = 124, 125, 126, 127
+    MSG_BASE, MSG_LEN, MSG_BUDGET, MSG_TOTAL = 128, 129, 130, 131
+    MSG_INDEX, MSG_TMP, MSG_CAP, MSG_ACT = 132, 133, 134, 135
+    MSG_FLAGS, MSG_N, MSG_CTRL = 136, 137, 138
 
     # ------------------------------------------------------------------
     # condition helpers
@@ -438,8 +481,272 @@ class LinuxSyscallsMixin:
         with self.sc_if(self.SC_IDX):
             e.copy(self.IN_LEN1, self.CUR_LEN)
 
+    def _sc_min(self, dst, a, b):
+        """Unsigned minimum of two cells."""
+        e = self.e
+        e.copy(dst, a)
+        e.copy(e.T4, a)
+        e.at(0, e.T4)
+        e.raw(f"t1@{b}")
+        with self.sc_if(e.T4, invert=True):
+            e.copy(dst, b)
+
+    def _sc_socket_prepare(self):
+        """Read the guest socklen_t and check the writable output ranges."""
+        e = self.e
+        e.zero(self.SO_CAP)
+        with self.sc_if(self.OUT_PTR, invert=True):
+            with self.sc_if(self.OUT_OPT):
+                e.zero(self.IN_CNT)  # accept/recvfrom without an address
+            with self.sc_if(self.OUT_OPT, invert=True):
+                e.zero(self.SC_OK)
+        with self.sc_if(self.OUT_PTR):
+            with self.sc_if(self.OUT_LEN, invert=True):
+                e.zero(self.SC_OK)
+            with self.sc_if(self.OUT_LEN):
+                # Read four bytes backwards, checking that the length is writable.
+                e.copy(self.SC_CURSOR, self.OUT_LEN)
+                e.addi(self.SC_CURSOR, 3)
+                e.setc(self.SC_N, 4)
+                e.loop_open(self.SC_N)
+                self.sc_read_byte("write")
+                with self.sc_if(self.SC_VALID, invert=True):
+                    e.zero(self.SC_OK)
+                    e.zero(self.SC_N)
+                with self.sc_if(self.SC_VALID):
+                    e.shl(self.SO_CAP, 8)
+                    e.add_to(self.SO_CAP, self.SC_BYTE)
+                    e.addi(self.SC_CURSOR, -1)
+                    e.addi(self.SC_N, -1)
+                e.loop_close(self.SC_N)
+                with self.sc_if(self.SO_MODE, eq=3):
+                    self._sc_cap_cell(self.SO_CAP, SC_MAX_IO)
+                with self.sc_if(self.SO_MODE, invert=True):
+                    self._sc_cap_cell(self.SO_CAP, 128)
+                self.sc_validate_mem(self.OUT_PTR, self.SO_CAP, True)
+        with self.sc_if(self.SO_MODE, eq=2):
+            self._sc_cap_cell(self.SO_DATA_LEN, SC_MAX_IO)
+            self.sc_validate_mem(self.SO_DATA_PTR, self.SO_DATA_LEN, True)
+
+    def _sc_socket_receive(self):
+        """Decode length, address/option bytes, then optional recvfrom data."""
+        e = self.e
+        e.copy(self.SC_TMP, self.SC_RESULT)
+        e.at(0, self.SC_TMP)
+        e.raw("J1#0")  # 1 for a negative result
+        with self.sc_if(self.SC_TMP, invert=True):
+            e.inp(e.T1)  # ':'
+            e.zero(self.SO_ACTUAL)
+            for shift in (0, 8, 16, 24):
+                self.sc_hex_in(self.SO_VALUE, 2)
+                if shift:
+                    e.shl(self.SO_VALUE, shift)
+                e.add_to(self.SO_ACTUAL, self.SO_VALUE)
+            self._sc_min(self.SO_COUNT, self.SO_CAP, self.SO_ACTUAL)
+            e.copy(self.SC_CURSOR, self.OUT_PTR)
+            e.loop_open(self.SO_COUNT)
+            self.sc_hex_in(self.SC_BYTE, 2)
+            self.sc_write_byte()
+            e.addi(self.SC_CURSOR, 1)
+            e.addi(self.SO_COUNT, -1)
+            e.loop_close(self.SO_COUNT)
+            with self.sc_if(self.OUT_PTR):
+                e.copy(self.SC_CURSOR, self.OUT_LEN)
+                e.copy(self.SO_VALUE, self.SO_ACTUAL)
+                for _ in range(4):
+                    e.copy(self.SC_BYTE, self.SO_VALUE)
+                    e.at(0, self.SC_BYTE)
+                    e.raw("A1#255")
+                    self.sc_write_byte()
+                    e.addi(self.SC_CURSOR, 1)
+                    e.shr(self.SO_VALUE, 8)
+            with self.sc_if(self.SO_MODE, eq=2):
+                self._sc_min(self.SO_COUNT, self.SC_RESULT, self.SO_DATA_LEN)
+                e.copy(self.SC_CURSOR, self.SO_DATA_PTR)
+                e.loop_open(self.SO_COUNT)
+                self.sc_hex_in(self.SC_BYTE, 2)
+                self.sc_write_byte()
+                e.addi(self.SC_CURSOR, 1)
+                e.addi(self.SO_COUNT, -1)
+                e.loop_close(self.SO_COUNT)
+
+    def _sc_read_u32(self, ptr, dst):
+        """Read a little endian guest word, checking each byte."""
+        e = self.e
+        e.copy(self.SC_CURSOR, ptr)
+        e.addi(self.SC_CURSOR, 3)
+        e.setc(self.SC_N, 4)
+        e.zero(dst)
+        e.loop_open(self.SC_N)
+        self.sc_read_byte("read")
+        with self.sc_if(self.SC_VALID, invert=True):
+            e.zero(self.SC_OK)
+            e.zero(self.SC_N)
+        with self.sc_if(self.SC_VALID):
+            e.shl(dst, 8)
+            e.add_to(dst, self.SC_BYTE)
+            e.addi(self.SC_CURSOR, -1)
+            e.addi(self.SC_N, -1)
+        e.loop_close(self.SC_N)
+
+    def _sc_wire_u32(self, dst):
+        e = self.e
+        e.zero(dst)
+        for shift in (0, 8, 16, 24):
+            self.sc_hex_in(self.SO_VALUE, 2)
+            if shift:
+                e.shl(self.SO_VALUE, shift)
+            e.add_to(dst, self.SO_VALUE)
+
+    def _sc_store_u32(self, ptr, value):
+        e = self.e
+        e.copy(self.SC_CURSOR, ptr)
+        e.copy(self.SO_VALUE, value)
+        for _ in range(4):
+            e.copy(self.SC_BYTE, self.SO_VALUE)
+            e.at(0, self.SC_BYTE)
+            e.raw("A1#255")
+            self.sc_write_byte()
+            e.addi(self.SC_CURSOR, 1)
+            e.shr(self.SO_VALUE, 8)
+
+    def _sc_msg_iovs(self, action):
+        """Walk RV32 iovecs; at most 16 entries and 4096 bytes per call."""
+        e = self.e
+        e.copy(self.MSG_WALK, self.MSG_IOV)
+        e.copy(self.MSG_LEFT, self.MSG_IOVCNT)
+        if action == "receive":
+            self._sc_min(self.MSG_BUDGET, self.SC_RESULT, self.MSG_TOTAL)
+        else:
+            e.setc(self.MSG_BUDGET, SC_MAX_IO)
+        if action == "validate":
+            e.zero(self.MSG_TOTAL)
+        e.loop_open(self.MSG_LEFT)
+        self._sc_read_u32(self.MSG_WALK, self.MSG_BASE)
+        e.addi(self.MSG_WALK, 4)
+        self._sc_read_u32(self.MSG_WALK, self.MSG_LEN)
+        e.addi(self.MSG_WALK, 4)
+        self._sc_min(self.SO_COUNT, self.MSG_LEN, self.MSG_BUDGET)
+        e.sub_from(self.MSG_BUDGET, self.SO_COUNT)
+        if action == "validate":
+            e.add_to(self.MSG_TOTAL, self.SO_COUNT)
+            with self.sc_if(self.SO_MODE, eq=5):
+                self.sc_validate_mem(self.MSG_BASE, self.SO_COUNT, True)
+            with self.sc_if(self.SO_MODE, eq=4):
+                self.sc_validate_mem(self.MSG_BASE, self.SO_COUNT, False)
+        else:
+            e.copy(self.SC_CURSOR, self.MSG_BASE)
+            e.loop_open(self.SO_COUNT)
+            if action == "send":
+                self.sc_read_byte()
+                self.sc_hex_out(self.SC_BYTE, 1)
+            else:
+                self.sc_hex_in(self.SC_BYTE, 2)
+                self.sc_write_byte()
+            e.addi(self.SC_CURSOR, 1)
+            e.addi(self.SO_COUNT, -1)
+            e.loop_close(self.SO_COUNT)
+        e.addi(self.MSG_LEFT, -1)
+        e.loop_close(self.MSG_LEFT)
+
+    def _sc_msg_engine(self):
+        """Flatten msghdr/iovec for BFSC2 and scatter received data back."""
+        e = self.e
+        e.copy(self.MSG_PTR, self.OUT_PTR)
+        with self.sc_if(self.MSG_PTR, invert=True):
+            e.zero(self.SC_OK)
+        with self.sc_if(self.SO_MODE, eq=5):
+            e.setc(self.MSG_N, 28)
+            self.sc_validate_mem(self.MSG_PTR, self.MSG_N, True)
+        e.copy(self.MSG_WALK, self.MSG_PTR)
+        e.zero(self.MSG_INDEX)
+        e.setc(self.MSG_LEFT, 7)
+        e.loop_open(self.MSG_LEFT)
+        self._sc_read_u32(self.MSG_WALK, self.MSG_TMP)
+        for index, dst in enumerate((self.MSG_NAME, self.MSG_NAMELEN, self.MSG_IOV,
+                                     self.MSG_IOVCNT, self.MSG_CTRL, self.MSG_CTRLLEN)):
+            with self.sc_if(self.MSG_INDEX, eq=index):
+                e.copy(dst, self.MSG_TMP)
+        e.addi(self.MSG_WALK, 4)
+        e.addi(self.MSG_INDEX, 1)
+        e.addi(self.MSG_LEFT, -1)
+        e.loop_close(self.MSG_LEFT)
+        with self.sc_lt(self.MSG_IOVCNT, 17, invert=True):
+            e.zero(self.SC_OK)
+            e.setc(self.SC_RESULT, -22)
+            e.zero(self.MSG_IOVCNT)
+        with self.sc_if(self.SO_MODE, eq=4):
+            with self.sc_if(self.MSG_CTRLLEN):
+                e.zero(self.SC_OK)
+                e.setc(self.SC_RESULT, -95)  # ancillary data is not transported
+            with self.sc_lt(self.MSG_NAMELEN, 129, invert=True):
+                e.zero(self.SC_OK)
+                e.setc(self.SC_RESULT, -22)
+        e.copy(self.MSG_CAP, self.MSG_NAMELEN)
+        self._sc_cap_cell(self.MSG_CAP, 128)
+        with self.sc_if(self.MSG_NAME, invert=True):
+            e.zero(self.MSG_CAP)
+        with self.sc_if(self.SO_MODE, eq=4):
+            self.sc_validate_mem(self.MSG_NAME, self.MSG_CAP, False)
+        with self.sc_if(self.SO_MODE, eq=5):
+            self.sc_validate_mem(self.MSG_NAME, self.MSG_CAP, True)
+        self._sc_msg_iovs("validate")
+        with self.sc_if(self.SC_OK):
+            self.sc_char("\x1e")
+            for ch in "BFSC2 ":
+                self.sc_char(ch)
+            self.sc_hex_out(e.reg(17), 4)
+            self.sc_hex_out(e.reg(10), 4)  # fd
+            self.sc_hex_out(self.MSG_PTR, 4)
+            self.sc_hex_out(e.reg(12), 4)  # flags
+            self.sc_hex_out(self.MSG_TOTAL, 4)
+            self.sc_hex_out(self.MSG_CAP, 4)
+            e.is_nonzero(self.SO_VALUE, self.MSG_NAME)
+            self.sc_hex_out(self.SO_VALUE, 4)
+            self.sc_char(":")
+            with self.sc_if(self.SO_MODE, eq=4):
+                e.copy(self.SC_CURSOR, self.MSG_NAME)
+                e.copy(self.SO_COUNT, self.MSG_CAP)
+                e.loop_open(self.SO_COUNT)
+                self.sc_read_byte()
+                self.sc_hex_out(self.SC_BYTE, 1)
+                e.addi(self.SC_CURSOR, 1)
+                e.addi(self.SO_COUNT, -1)
+                e.loop_close(self.SO_COUNT)
+                self.sc_char(":")
+                self._sc_msg_iovs("send")
+            self.sc_char("\n")
+            self.sc_hex_in(self.SC_RESULT, 8)
+            e.copy(self.SC_TMP, self.SC_RESULT)
+            e.at(0, self.SC_TMP)
+            e.raw("J1#0")
+            with self.sc_if(self.SC_TMP, invert=True):
+                with self.sc_if(self.SO_MODE, eq=5):
+                    e.inp(e.T1)  # ':'
+                    self._sc_wire_u32(self.MSG_ACT)
+                    self._sc_wire_u32(self.MSG_FLAGS)
+                    self._sc_min(self.SO_COUNT, self.MSG_CAP, self.MSG_ACT)
+                    e.copy(self.SC_CURSOR, self.MSG_NAME)
+                    e.loop_open(self.SO_COUNT)
+                    self.sc_hex_in(self.SC_BYTE, 2)
+                    self.sc_write_byte()
+                    e.addi(self.SC_CURSOR, 1)
+                    e.addi(self.SO_COUNT, -1)
+                    e.loop_close(self.SO_COUNT)
+                    e.copy(self.MSG_WALK, self.MSG_PTR)
+                    e.addi(self.MSG_WALK, 4)
+                    self._sc_store_u32(self.MSG_WALK, self.MSG_ACT)
+                    e.addi(self.MSG_WALK, 16)
+                    e.zero(self.MSG_TMP)
+                    self._sc_store_u32(self.MSG_WALK, self.MSG_TMP)
+                    e.addi(self.MSG_WALK, 4)
+                    self._sc_store_u32(self.MSG_WALK, self.MSG_FLAGS)
+                    self._sc_msg_iovs("receive")
+
     def sc_engine(self):
         e = self.e
+        with self.sc_if(self.SO_MODE):
+            self._sc_socket_prepare()
         # ---- Phase 1: scan paths and validate input memory blocks ----
         # A single checked byte-read loop serves both NUL-terminated paths
         # (kind 1, limit 4096, stop at NUL) and fixed memory blocks (kind 2,
@@ -527,6 +834,8 @@ class LinuxSyscallsMixin:
                 e.zero(e.RUN)
             with self.sc_if(self.EXIT_FLAG, invert=True):
                 self.sc_hex_in(self.SC_RESULT, 8)
+                with self.sc_if(self.SO_MODE):
+                    self._sc_socket_receive()
                 with self.sc_if(self.OUT_KIND):
                     e.copy(self.SC_TMP, self.SC_RESULT)
                     e.at(0, self.SC_TMP)
@@ -569,6 +878,19 @@ class LinuxSyscallsMixin:
         out = desc["output"]
         if out is None:
             e.setc(self.OUT_KIND, 0)
+        elif out.kind == "socket":
+            e.setc(self.OUT_KIND, 0)
+            e.setc(self.SO_MODE, 3 if out.option else 2 if out.data else 1)
+            e.copy(self.OUT_PTR, e.reg(10 + out.ptr_arg))
+            e.copy(self.OUT_LEN, e.reg(10 + out.len_arg))
+            e.setc(self.OUT_OPT, 1 if out.optional else 0)
+            if out.data:
+                e.copy(self.SO_DATA_PTR, e.reg(10 + out.data[0]))
+                e.copy(self.SO_DATA_LEN, e.reg(10 + out.data[1]))
+        elif out.kind == "message":
+            e.setc(self.OUT_KIND, 0)
+            e.setc(self.SO_MODE, 5 if out.receive else 4)
+            e.copy(self.OUT_PTR, e.reg(10 + out.ptr_arg))
         else:
             e.setc(self.OUT_KIND, 2 if out.kind == "variable" else 1)
             e.copy(self.OUT_PTR, e.reg(10 + out.ptr_arg))
@@ -597,6 +919,7 @@ class LinuxSyscallsMixin:
         e.zero(self.SC_MATCH)
         e.setc(self.IN_CNT, 0)
         e.setc(self.OUT_KIND, 0)
+        e.zero(self.SO_MODE)
         e.setc(self.EXIT_FLAG, 0)
         descs = sorted(LINUX_SYSCALLS, key=lambda d: d["nr"])
 
@@ -619,7 +942,10 @@ class LinuxSyscallsMixin:
         with self.sc_if(self.SC_MATCH):
             e.setc(self.SC_OK, 1)
             e.setc(self.SC_RESULT, -14)  # EFAULT during preparation
-            self.sc_engine()
+            with self.sc_lt(self.SO_MODE, 4):
+                self.sc_engine()
+            with self.sc_lt(self.SO_MODE, 4, invert=True):
+                self._sc_msg_engine()
 
         e.copy(e.reg(10), self.SC_RESULT)
         e.copy(e.NEXT, e.MEM_RETURN)

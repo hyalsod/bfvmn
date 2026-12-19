@@ -9,6 +9,91 @@
 typedef unsigned int linux_u32;
 typedef unsigned long long linux_u64;
 typedef long long linux_s64;
+typedef unsigned int linux_socklen_t;
+
+/* Linux socket ABI, with network byte order for ports and IP addresses. */
+struct linux_sockaddr { unsigned short sa_family; char sa_data[14]; };
+struct linux_in_addr { linux_u32 s_addr; };
+struct linux_in6_addr { unsigned char s6_addr[16]; };
+struct linux_sockaddr_in {
+    unsigned short sin_family, sin_port;
+    struct linux_in_addr sin_addr;
+    unsigned char sin_zero[8];
+};
+struct linux_sockaddr_in6 {
+    unsigned short sin6_family, sin6_port;
+    linux_u32 sin6_flowinfo;
+    struct linux_in6_addr sin6_addr;
+    linux_u32 sin6_scope_id;
+};
+struct linux_sockaddr_un { unsigned short sun_family; char sun_path[108]; };
+struct linux_sockaddr_storage {
+    unsigned short ss_family;
+    unsigned char __data[126];
+} __attribute__((aligned(4)));
+
+#define LINUX_AF_UNSPEC 0
+#define LINUX_AF_UNIX 1
+#define LINUX_AF_INET 2
+#define LINUX_AF_INET6 10
+#define LINUX_SOCK_STREAM 1
+#define LINUX_SOCK_DGRAM 2
+#define LINUX_SOCK_SEQPACKET 5
+#define LINUX_SOCK_NONBLOCK 2048
+#define LINUX_SOCK_CLOEXEC 524288
+#define LINUX_IPPROTO_IP 0
+#define LINUX_IPPROTO_TCP 6
+#define LINUX_IPPROTO_UDP 17
+#define LINUX_IPPROTO_IPV6 41
+#define LINUX_SOL_SOCKET 1
+#define LINUX_SO_REUSEADDR 2
+#define LINUX_SO_TYPE 3
+#define LINUX_SO_ERROR 4
+#define LINUX_SO_BROADCAST 6
+#define LINUX_SO_SNDBUF 7
+#define LINUX_SO_RCVBUF 8
+#define LINUX_SO_KEEPALIVE 9
+#define LINUX_SO_LINGER 13
+#define LINUX_SO_REUSEPORT 15
+#define LINUX_SO_RCVTIMEO 20
+#define LINUX_SO_SNDTIMEO 21
+#define LINUX_SO_ACCEPTCONN 30
+#define LINUX_TCP_NODELAY 1
+#define LINUX_IPV6_V6ONLY 26
+#define LINUX_MSG_OOB 1
+#define LINUX_MSG_PEEK 2
+#define LINUX_MSG_DONTROUTE 4
+#define LINUX_MSG_TRUNC 32
+#define LINUX_MSG_DONTWAIT 64
+#define LINUX_MSG_EOR 128
+#define LINUX_MSG_WAITALL 256
+#define LINUX_MSG_NOSIGNAL 16384
+#define LINUX_MSG_MORE 32768
+#define LINUX_SHUT_RD 0
+#define LINUX_SHUT_WR 1
+#define LINUX_SHUT_RDWR 2
+#define LINUX_INADDR_ANY 0u
+#define LINUX_INADDR_LOOPBACK 0x7f000001u
+struct linux_linger { int l_onoff, l_linger; };
+struct linux_timeval_socket { int tv_sec, tv_usec; };
+struct linux_iovec { void *iov_base; unsigned long iov_len; };
+struct linux_msghdr {
+    void *msg_name;
+    linux_socklen_t msg_namelen;
+    struct linux_iovec *msg_iov;
+    unsigned long msg_iovlen;
+    void *msg_control;
+    unsigned long msg_controllen;
+    int msg_flags;
+};
+#define LINUX_MSG_CTRUNC 8
+#define LINUX_MSG_CMSG_CLOEXEC 0x40000000
+
+static inline unsigned short linux_htons(unsigned short v)
+{ return (unsigned short)((v << 8) | (v >> 8)); }
+static inline linux_u32 linux_htonl(linux_u32 v)
+{ return (v << 24) | ((v << 8) & 0x00ff0000u) |
+         ((v >> 8) & 0x0000ff00u) | (v >> 24); }
 
 struct linux_timespec {
     int tv_sec;
@@ -170,6 +255,46 @@ static inline long linux_read(int fd, void *buf, unsigned long len)
 { return linux_call6(63, fd, (long)buf, (long)len, 0, 0, 0); }
 static inline long linux_write(int fd, const void *buf, unsigned long len)
 { return linux_call6(64, fd, (long)buf, (long)len, 0, 0, 0); }
+static inline long linux_socket(int domain, int type, int protocol)
+{ return linux_call6(198, domain, type, protocol, 0, 0, 0); }
+static inline long linux_socketpair(int domain, int type, int protocol, int pair[2])
+{ return linux_call6(199, domain, type, protocol, (long)pair, 0, 0); }
+static inline long linux_bind(int fd, const void *addr, linux_socklen_t len)
+{ return linux_call6(200, fd, (long)addr, len, 0, 0, 0); }
+static inline long linux_listen(int fd, int backlog)
+{ return linux_call6(201, fd, backlog, 0, 0, 0, 0); }
+static inline long linux_accept(int fd, void *addr, linux_socklen_t *len)
+{ return linux_call6(202, fd, (long)addr, (long)len, 0, 0, 0); }
+static inline long linux_connect(int fd, const void *addr, linux_socklen_t len)
+{ return linux_call6(203, fd, (long)addr, len, 0, 0, 0); }
+static inline long linux_getsockname(int fd, void *addr, linux_socklen_t *len)
+{ return linux_call6(204, fd, (long)addr, (long)len, 0, 0, 0); }
+static inline long linux_getpeername(int fd, void *addr, linux_socklen_t *len)
+{ return linux_call6(205, fd, (long)addr, (long)len, 0, 0, 0); }
+static inline long linux_sendto(int fd, const void *buf, unsigned long len, int flags,
+                                const void *addr, linux_socklen_t addrlen)
+{ return linux_call6(206, fd, (long)buf, len, flags, (long)addr, addrlen); }
+static inline long linux_recvfrom(int fd, void *buf, unsigned long len, int flags,
+                                  void *addr, linux_socklen_t *addrlen)
+{ return linux_call6(207, fd, (long)buf, len, flags, (long)addr, (long)addrlen); }
+static inline long linux_send(int fd, const void *buf, unsigned long len, int flags)
+{ return linux_sendto(fd, buf, len, flags, (const void *)0, 0); }
+static inline long linux_recv(int fd, void *buf, unsigned long len, int flags)
+{ return linux_recvfrom(fd, buf, len, flags, (void *)0, (linux_socklen_t *)0); }
+static inline long linux_setsockopt(int fd, int level, int opt, const void *value,
+                                    linux_socklen_t len)
+{ return linux_call6(208, fd, level, opt, (long)value, len, 0); }
+static inline long linux_getsockopt(int fd, int level, int opt, void *value,
+                                    linux_socklen_t *len)
+{ return linux_call6(209, fd, level, opt, (long)value, (long)len, 0); }
+static inline long linux_shutdown(int fd, int how)
+{ return linux_call6(210, fd, how, 0, 0, 0, 0); }
+static inline long linux_sendmsg(int fd, const struct linux_msghdr *msg, int flags)
+{ return linux_call6(211, fd, (long)msg, flags, 0, 0, 0); }
+static inline long linux_recvmsg(int fd, struct linux_msghdr *msg, int flags)
+{ return linux_call6(212, fd, (long)msg, flags, 0, 0, 0); }
+static inline long linux_accept4(int fd, void *addr, linux_socklen_t *len, int flags)
+{ return linux_call6(242, fd, (long)addr, (long)len, flags, 0, 0); }
 static inline long linux_pread64(int fd, void *buf, unsigned long len,
                                  long long offset)
 {

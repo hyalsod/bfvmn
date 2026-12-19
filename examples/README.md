@@ -396,6 +396,34 @@ python compiler.py examples/linux_sysinfo.c --entry main_ --linux-syscalls --run
 # sched_yield: ok
 ```
 
+### linux_socketpair.c / linux_tcp.c / linux_udp.c / linux_message.c —— Socket
+
+本地流演示 `socketpair`、`read`、`write`、`shutdown`；TCP 示例在回环地址上依次
+执行 `bind`、`listen`、`connect`、`accept4` 和收发；UDP 示例查询端口和来源地址。
+消息示例使用两个 `iovec` 演示 `sendmsg` 的合并与 `recvmsg` 的分散写入。
+示例自动选择空闲端口，可直接运行：
+
+```powershell
+python compiler.py examples/linux_socketpair.c --entry main_ --linux-syscalls --run
+python compiler.py examples/linux_tcp.c --entry main_ --linux-syscalls --run
+python compiler.py examples/linux_udp.c --entry main_ --linux-syscalls --run
+python compiler.py examples/linux_message.c --entry main_ --linux-syscalls --run
+```
+
+每次传输最多 4096 字节；消息最多包含 16 个 `iovec`，不支持辅助控制数据。
+Windows 上本地 socket 对通过回环连接模拟。详见 [SYSCALLS.md](../SYSCALLS.md)。
+
+### linux_http.c —— 本地 HTTP 服务
+
+监听 `127.0.0.1:8080`，逐个接受请求并返回 UTF-8 HTML：`<h1>Hello World！</h1>`。
+每个响应后关闭连接；按 Ctrl+C 停止服务。
+
+```powershell
+python compiler.py examples/linux_http.c --entry main_ --linux-syscalls --run
+```
+
+浏览器访问 [http://127.0.0.1:8080/](http://127.0.0.1:8080/)。
+
 ## 公共头文件
 
 Linux 系统调用示例见上面的 `linux_*.c`；编译方法、支持范围与协议见

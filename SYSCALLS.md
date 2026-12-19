@@ -92,10 +92,29 @@ GCC，可用 `-DBFVMN_LINUX_SYSCALLS=1` 选择 Linux 版本。
 | `set_tid_address` (96) / `sched_yield` (124) | 单线程语义的轻量实现 |
 | `exit` (93) / `exit_group` (94) | 结束运行，低 8 位作为运行器退出码 |
 
+### Socket
+
+| 调用 | 行为 |
+| --- | --- |
+| `socket` (198) / `socketpair` (199) | 创建流、数据报 socket 或本地 socket 对；支持 `SOCK_NONBLOCK`、`SOCK_CLOEXEC` |
+| `bind` (200) / `listen` (201) / `accept` (202) / `accept4` (242) / `connect` (203) | 绑定、监听、接受和连接；`accept4` 支持上述两个标志 |
+| `getsockname` (204) / `getpeername` (205) | 返回地址，并按传入的 `socklen_t` 截断复制；长度写回实际地址长度 |
+| `sendto` (206) / `recvfrom` (207) | 传输数据报或流；地址参数可为空。socket fd 也支持 `read`、`write`、`close`、`dup`、`dup3` 和 `fcntl` |
+| `setsockopt` (208) / `getsockopt` (209) | 支持常用 `SOL_SOCKET` 选项、`TCP_NODELAY` 和 `IPV6_V6ONLY`；不支持的选项返回 `-ENOPROTOOPT` |
+| `shutdown` (210) | 关闭接收、发送或双向传输 |
+| `sendmsg` (211) / `recvmsg` (212) | 支持带地址的消息和多个 `iovec`，最多 16 个，每次最多 4096 字节 |
+
+支持 IPv4、IPv6 和 POSIX 宿主上的 Unix 地址。Windows 上 `socketpair(AF_UNIX, …)`
+使用仅绑定回环地址的连接模拟；Windows 不支持有名称的 Unix socket。消息的辅助数据
+（如 `SCM_RIGHTS`）不传输：发送非空控制区返回 `-EOPNOTSUPP`，接收时丢弃控制区并
+根据宿主结果设置 `MSG_CTRUNC`。宿主不支持的标志或选项会返回错误。socket 操作可阻塞，
+与宿主网络栈及其权限有关。原始 socket 不在支持范围内。
+`sendmmsg` 和 `recvmmsg` 尚未实现，调用时返回 `-ENOSYS`。
+
 ### 未实现（返回 `-ENOSYS`，通常为 `-38`）
 
 进程创建与执行（`clone`/`fork`/`execve`/`wait4`）、动态内存（`mmap`/`brk`/
-`munmap`/`mprotect`）、信号（`rt_sigaction` 等）、网络 socket、System V IPC、
+`munmap`/`mprotect`）、信号（`rt_sigaction` 等）、System V IPC、
 `readv`/`writev`/`sendfile`/`splice`、`poll`/`select`/`epoll`、`futex`、
 `memfd_create`、挂载与配额等。未知调用号统一返回 `-ENOSYS`。
 
@@ -145,6 +164,13 @@ RS "BFSC2 " <nr><a0><a1><a2><a3><a4><a5> ":" [blob0] (":" [blob1]) LF
 `exit`/`exit_group` 不回复。启用 `--linux-syscalls` 时 `RS` 保留为请求起始字节，
 普通非协议输出直接转发。运行器不需要扩展 BF 指令集。
 
+Socket 的 `accept`、地址查询、`recvfrom` 和 `getsockopt` 发送 4 字节的输入
+`socklen_t`；回复先给出 4 字节实际长度，再给出容量内的地址或选项字节。
+`recvfrom` 在地址之后附加数据。`sendmsg` 将地址和 `iovec` 数据展平为两个输入段；
+`recvmsg` 的回复依次为实际地址长度、消息标志、地址和数据，编译器将数据分散写回
+客体的 `iovec`。消息帧中的 `a3`、`a4`、`a5` 分别携带数据容量、地址容量和地址
+是否存在；这些字段由编译器根据客体 `msghdr` 生成。
+
 运行器仍兼容旧的 **BFSC1** 帧（`RS "BFSC1 " nr a0 a2 a3 ":" payload LF`，
 回复为 8 位结果后仅 `read` 附带原始十六进制数据），用于既有测试和手工协议
 调试；编译器现在统一发出 BFSC2。
@@ -163,6 +189,10 @@ RS "BFSC2 " <nr><a0><a1><a2><a3><a4><a5> ":" [blob0] (":" [blob1]) LF
 - [linux_sysinfo.c](examples/linux_sysinfo.c)：`uname`、进程/用户 ID、
   `clock_gettime`/`clock_getres`/`gettimeofday`/`nanosleep`、`getrandom`、
   `umask`、`ioctl`、`sched_yield` 与 `exit_group`。
+- [linux_socketpair.c](examples/linux_socketpair.c)：本地流、读写和关闭发送端。
+- [linux_tcp.c](examples/linux_tcp.c)：回环 TCP 的绑定、连接、接受和收发。
+- [linux_udp.c](examples/linux_udp.c)：回环 UDP 数据报与来源地址。
+- [linux_message.c](examples/linux_message.c)：多缓冲区消息的发送和接收。
 
 [linux_demo.h](examples/linux_demo.h) 为示例提供极简输出/断言辅助函数（不含
 64 位除法，避免依赖 libgcc）。
@@ -171,5 +201,6 @@ RS "BFSC2 " <nr><a0><a1><a2><a3><a4><a5> ":" [blob0] (":" [blob1]) LF
 
 调用号及标志依据
 [Linux asm-generic syscall 表](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/unistd.h)、
+[Linux socket 选项](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/socket.h)、
 [Linux open 标志](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/fcntl.h) 与
 [asm-generic stat 布局](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/stat.h)。

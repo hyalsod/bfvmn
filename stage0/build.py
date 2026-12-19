@@ -39,8 +39,9 @@ def compile_argv(out: Path, opt: str = "-O2") -> list[str]:
         return [cc, "/nologo", "/utf-8", "/std:c11", level,
                 "/D_CRT_SECURE_NO_WARNINGS", "/Fo" + str(out.parent) + os.sep,
                 "/Fe" + str(out), str(SRC), str(LZMA_C),
-                "/link", "user32.lib", "gdi32.lib"]
-    return [cc, "-std=c99", opt, str(SRC), str(LZMA_C), "-o", str(out)]
+                "/link", "user32.lib", "gdi32.lib", "ws2_32.lib"]
+    return [cc, "-std=c99", opt, str(SRC), str(LZMA_C), "-o", str(out),
+            *(["-lws2_32"] if os.name == "nt" else [])]
 
 
 def needs_rebuild(out: Path) -> bool:
@@ -48,7 +49,7 @@ def needs_rebuild(out: Path) -> bool:
     if not out.exists():
         return True
     t = out.stat().st_mtime
-    deps = [SRC, HERE / "linux_syscalls.h", *LZMA_DIR.glob("*")]
+    deps = [SRC, HERE / "linux_syscalls.h", HERE / "linux_sockets.h", *LZMA_DIR.glob("*")]
     return any(s.exists() and s.stat().st_mtime > t for s in deps)
 
 

@@ -9,6 +9,8 @@
 #ifndef BF_LINUX_SYSCALLS_H
 #define BF_LINUX_SYSCALLS_H
 
+#include <stddef.h>
+
 #ifdef _WIN32
 #include <process.h>
 #include <wchar.h>
@@ -20,9 +22,16 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/time.h>
 #endif
 
 #define SC_MAX_DATA 4096
+#define SC_MAX_REPLY (SC_MAX_DATA + 136)
 #define SC_MAX_IO 4096
 #define SC_FSCTL_GET_REPARSE_POINT 0x000900A8u
 #define SC_MAX_PAYLOAD 8192
@@ -77,8 +86,22 @@ enum {
     FD_STDIN = 2,  /* runner input stream */
     FD_STDOUT = 3, /* runner stdout */
     FD_STDERR = 4, /* runner stderr */
-    FD_DIR = 5     /* directory handle tracked by ScDir */
+    FD_DIR = 5,    /* directory handle tracked by ScDir */
+    FD_SOCKET = 6
 };
+
+#ifdef _WIN32
+typedef SOCKET ScNativeSock;
+#define SC_INVALID_SOCK INVALID_SOCKET
+#else
+typedef int ScNativeSock;
+#define SC_INVALID_SOCK (-1)
+#endif
+
+typedef struct {
+    ScNativeSock native;
+    int refs, family, flags;
+} ScSocket;
 
 typedef struct {
     int kind;
@@ -86,16 +109,18 @@ typedef struct {
     int flags;
     int fdflags; /* FD_CLOEXEC bookkeeping */
     ScDir *dir;
+    ScSocket *sock;
 } ScFd;
 
 typedef struct {
     unsigned char frame[SC_FRAME_SIZE];
-    char reply[8 + 2 * SC_MAX_DATA + 2];
+    char reply[8 + 2 * SC_MAX_REPLY + 2];
     size_t frame_len, reply_len, reply_pos;
     int collecting, overflow, trace;
     ScFd fd[SC_MAX_FDS];
     int exited, exit_status;
     unsigned int umask_val;
+    int sockets_initialized;
 } LinuxIO;
 
 typedef struct {
@@ -205,6 +230,22 @@ static const char *sc_name(uint32_t nr)
     case 176: return "getgid";
     case 177: return "getegid";
     case 178: return "gettid";
+    case 198: return "socket";
+    case 199: return "socketpair";
+    case 200: return "bind";
+    case 201: return "listen";
+    case 202: return "accept";
+    case 203: return "connect";
+    case 204: return "getsockname";
+    case 205: return "getpeername";
+    case 206: return "sendto";
+    case 207: return "recvfrom";
+    case 208: return "setsockopt";
+    case 209: return "getsockopt";
+    case 210: return "shutdown";
+    case 211: return "sendmsg";
+    case 212: return "recvmsg";
+    case 242: return "accept4";
     case 276: return "renameat2";
     case 278: return "getrandom";
     case 439: return "faccessat2";
@@ -237,6 +278,15 @@ static void sc_fd_release(ScFd *f)
 #else
         close(f->hostfd);
 #endif
+    } else if (f->kind == FD_SOCKET && f->sock) {
+        if (--f->sock->refs == 0) {
+#ifdef _WIN32
+            closesocket(f->sock->native);
+#else
+            close(f->sock->native);
+#endif
+            free(f->sock);
+        }
     } else if (f->kind == FD_DIR) {
         sc_dir_unref(f->dir);
     }
@@ -245,6 +295,7 @@ static void sc_fd_release(ScFd *f)
     f->flags = 0;
     f->fdflags = 0;
     f->dir = NULL;
+    f->sock = NULL;
 }
 
 static void linux_io_close(LinuxIO *s)
@@ -253,6 +304,9 @@ static void linux_io_close(LinuxIO *s)
     for (i = 0; i < SC_MAX_FDS; ++i) {
         if (s->fd[i].kind != FD_FREE) sc_fd_release(&s->fd[i]);
     }
+#ifdef _WIN32
+    if (s->sockets_initialized) WSACleanup();
+#endif
 }
 
 /* Linux errno values are part of the guest ABI, including on Windows. */
@@ -671,6 +725,7 @@ static int sc_install(LinuxIO *s, int minfd, int kind, int hostfd, int flags,
             s->fd[i].flags = flags;
             s->fd[i].fdflags = 0;
             s->fd[i].dir = dir;
+            s->fd[i].sock = NULL;
             return i;
         }
     }
@@ -682,6 +737,8 @@ static ScFd *sc_lookup(LinuxIO *s, int fd)
     if (fd < 0 || fd >= SC_MAX_FDS || s->fd[fd].kind == FD_FREE) return NULL;
     return &s->fd[fd];
 }
+
+#include "linux_sockets.h"
 
 /* ------------------------------------------------------------------------- */
 /* stat64 (asm-generic 32-bit layout, 104 bytes)                             */
@@ -757,6 +814,11 @@ static int32_t sc_stat_fd(LinuxIO *s, int fd, unsigned char *out)
     ScFd *f = sc_lookup(s, fd);
     if (!f) return -LX_EBADF;
     if (f->kind == FD_DIR && f->dir) return sc_stat_path(f->dir->path, 1, out);
+    if (f->kind == FD_SOCKET) {
+        sc_fill_stat64(out, 0, 0, 0140000u | 0777u, 1, 0, 0, 0, 0, 4096, 0,
+                       0, 0, 0, 0, 0, 0);
+        return 0;
+    }
 #ifdef _WIN32
     {
         struct _stat64 st;
@@ -887,6 +949,13 @@ static int32_t sc_do_read(LinuxIO *s, OutBuf *ob, FILE *in, int fd, size_t count
     if (!f) return -LX_EBADF;
     if (count > SC_MAX_DATA) count = SC_MAX_DATA;
     if (f->kind == FD_DIR) return -LX_EISDIR;
+    if (f->kind == FD_SOCKET) {
+        int32_t result;
+        if (at_offset) return -LX_ESPIPE;
+        result = sc_sock_rw(f->sock, data, count, 0);
+        if (result >= 0) *got = (size_t)result;
+        return result;
+    }
     if (f->kind == FD_HOST) {
         if (at_offset) {
 #ifdef _WIN32
@@ -929,6 +998,10 @@ static int32_t sc_do_write(LinuxIO *s, OutBuf *ob, int fd, const unsigned char *
     if (!f) return -LX_EBADF;
     if (count > SC_MAX_DATA) count = SC_MAX_DATA;
     if (f->kind == FD_DIR) return -LX_EBADF;
+    if (f->kind == FD_SOCKET) {
+        if (at_offset) return -LX_ESPIPE;
+        return sc_sock_rw(f->sock, (unsigned char *)data, count, 1);
+    }
     if (f->kind == FD_STDOUT) {
         if (at_offset) return -LX_ESPIPE;
         if (sc_ob_write(ob, data, count) != 0) return -LX_EIO;
@@ -984,6 +1057,8 @@ static int sc_dup_to_slot(LinuxIO *s, const ScFd *src, int slot, int cloexec)
         if (newfd < 0) return -linux_errno(errno);
     } else if (src->kind == FD_DIR) {
         dir->refs++;
+    } else if (src->kind == FD_SOCKET) {
+        src->sock->refs++;
     }
     if (s->fd[slot].kind != FD_FREE) sc_fd_release(&s->fd[slot]);
     s->fd[slot].kind = kind;
@@ -991,6 +1066,7 @@ static int sc_dup_to_slot(LinuxIO *s, const ScFd *src, int slot, int cloexec)
     s->fd[slot].flags = flags;
     s->fd[slot].fdflags = cloexec ? 1 : 0;
     s->fd[slot].dir = kind == FD_DIR ? dir : NULL;
+    s->fd[slot].sock = kind == FD_SOCKET ? src->sock : NULL;
     return slot;
 }
 
@@ -1020,6 +1096,7 @@ static int32_t sc_do_dup3(LinuxIO *s, int oldfd, int newfd, uint32_t flags)
        same object being released. */
     copy = *src;
     if (copy.kind == FD_DIR) copy.dir->refs++;
+    if (copy.kind == FD_SOCKET) copy.sock->refs++;
     if (src->kind == FD_HOST) {
 #ifdef _WIN32
         int h = _dup(src->hostfd);
@@ -1104,8 +1181,13 @@ static int32_t sc_do_fcntl(LinuxIO *s, int fd, int cmd, long arg)
         f->fdflags = (int)(arg & 1);
         return 0;
     case 3: /* F_GETFL */
-        return f->flags;
+        return f->kind == FD_SOCKET ? f->sock->flags : f->flags;
     case 4: /* F_SETFL */
+        if (f->kind == FD_SOCKET) {
+            int32_t err = sc_sock_nonblock(f->sock->native, (arg & 2048) != 0);
+            if (err < 0) return err;
+            f->sock->flags = (f->sock->flags & ~(1024 | 2048)) | (int)(arg & (1024 | 2048));
+        }
         f->flags = (f->flags & ~(1024 | 2048)) | (int)(arg & (1024 | 2048));
         return 0;
     default:
@@ -1420,6 +1502,9 @@ static int32_t sc_dispatch(LinuxIO *s, OutBuf *ob, FILE *in, const ScReq *r,
     int32_t res;
     *has_out = 0;
     *outlen = 0;
+
+    if ((r->nr >= 198 && r->nr <= 212) || r->nr == 242)
+        return sc_sock_dispatch(s, r, out, outlen, has_out);
 
     switch (r->nr) {
     case 56: { /* openat */
@@ -2170,7 +2255,7 @@ static void sc_do_exit(LinuxIO *s, uint32_t status)
 static void sc_execute(LinuxIO *s, OutBuf *ob, FILE *in)
 {
     unsigned char data[SC_MAX_PAYLOAD + SC_MAX_IN + 1];
-    unsigned char out[SC_MAX_DATA + 1];
+    unsigned char out[SC_MAX_REPLY + 1];
     ScReq req;
     size_t outlen = 0;
     int has_out = 0;

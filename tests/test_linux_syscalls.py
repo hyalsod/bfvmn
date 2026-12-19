@@ -127,7 +127,9 @@ class LinuxSyscallTest(unittest.TestCase):
             find_gcc()
         except SystemExit:
             self.skipTest("RISC-V GCC is not installed")
-        with tempfile.TemporaryDirectory() as td:
+        # The fixture has a 96-byte getcwd buffer. The system temp directory
+        # can be much longer, notably in Windows sandbox environments.
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as td:
             path = Path(td)
             program = path / "ext.bfc"
             p = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "compiler.py"),

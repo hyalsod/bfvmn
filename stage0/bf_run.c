@@ -290,6 +290,8 @@
 #include <direct.h>
 #include <fcntl.h>
 #include <io.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
