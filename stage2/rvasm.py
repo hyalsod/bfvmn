@@ -2344,7 +2344,8 @@ class AssembleResult:
     def to_json(self) -> Dict[str, Any]:
         return {
             "symbols": self.symbols,
-            "sections": {s["name"]: {"addr": s["addr"], "size": s["size"]}
+            "sections": {s["name"]: {"addr": s["addr"], "size": s["size"],
+                                     "flags": s["flags"], "nobits": s["nobits"]}
                          for s in self.sections},
             "entry": self.entry,
             "image_size": self.image_size,

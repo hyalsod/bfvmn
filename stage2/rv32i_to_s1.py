@@ -18,7 +18,8 @@
     tape1 cell 48..51     下一块号（分派用）
     tape1 cell 52         RUN（运行标志）
     tape1 cell 56         退出码
-    tape1 cell 104+k      RAM[4k .. 4k+3]（一个字，小端字节序）
+    tape1 cell 104..119   动态访存服务的参数与临时单元
+    tape1 cell 120+k      RAM[4k .. 4k+3]（一个字，小端字节序）
 
 ## 控制流
 
@@ -109,19 +110,7 @@ def decode(word: int) -> dict:
 # 展开式 RAM（load/store 的实现基础）
 # =========================================================================== #
 class FlatRAM:
-    """把 RAM 建模成**一组静态 stage1 单元**（每个字一个单元）。
-
-    ## 为什么这样可行
-    stage1 没有运行时指针。但 RV32I 程序访问的地址集合是**编译期可枚举**的
-    （栈帧偏移、全局变量、常量表），所以可以把每个用到的字都分配一个固定
-    stage1 单元，然后：
-        读: 对每个候选单元做 `if (index == k) dst = RAM[k]`
-        写: 对每个候选单元做 `if (index == k) RAM[k] = val`
-    代价 O(候选数)，候选数是编译期常量。
-
-    ## 地址 -> 槽
-    字节地址 a 的字槽下标 = (a - base) >> 2。
-    """
+    """可写的连续栈和工作区；每个字对应一个 stage1 单元。"""
 
     def __init__(self, base_cell: int, nwords: int):
         self.base_cell = base_cell
@@ -189,6 +178,18 @@ class Emit:
     DVAL = 68          # set_next_dynamic 的待比较目标地址
     MATCHED = 72       # set_next_dynamic 的匹配标志
     MATCHFLAG = 100    # set_next_dynamic 专用匹配格（不复用 GUARD）
+
+    # 动态访存服务的状态在整个服务调用期间保持有效。
+    MEM_ADDR = 104
+    MEM_VALUE = 105
+    MEM_COUNT = 106
+    MEM_KIND = 107
+    MEM_RD = 108
+    MEM_RETURN = 109
+    MEM_WORD = 110
+    MEM_BYTE = 111
+    MEM_MASK = 112
+    MEM_TMP = 113
 
     @staticmethod
     def reg(i: int) -> int:
@@ -390,57 +391,104 @@ class RV32Compiler:
     而且避免了平衡树的复杂生成逻辑。对正确性优先的目标，这个选择更稳。
     """
 
-    #: 模拟 RAM 的起始字节地址（栈/全局都落在这之后）
+    #: 默认栈和工作区的起始地址；镜像与此区间重叠时自动后移。
     RAM_BASE = 0x10000
     #: 模拟 RAM 的字数（每个字一个 stage1 单元）。栈从顶部向下增长，
     #: gcc 的栈帧常用 `sw ra,60(sp)` 这类正偏移，所以需要足够空间。
     RAM_WORDS = 64
     #: RAM 槽在 stage1 tape1 上的起始 cell（紧跟标量单元区之后）
-    RAM_CELL_BASE = 104
+    RAM_CELL_BASE = 120
 
     def __init__(self, prog_image: bytes, symbols: dict, entry: int,
                  base: int = 0, max_steps_note: str = "",
-                 sections: dict | None = None):
+                 sections: dict | None = None, ram_bytes: int | None = None):
         self.image = prog_image
         self.symbols = symbols
         self.base = base
         self.entry = entry
         self.words: dict[int, int] = {}
-        # Keep literal strings and lookup tables out of instruction decoding.
-        # Use the same relative word index as _addr_parts (32-bit wraparound).
-        self.rom = {}
+        # 指令和数据共享 RV32 地址空间，只有可执行节参与指令解码。
+        self.memory_values: dict[int, int] = {}
+        self.read_masks: dict[int, int] = {}
+        self.write_masks: dict[int, int] = {}
         if not sections:
             sections = {'.text': {'addr': base, 'size': len(prog_image)}}
+        ranges = []
         for name, sec in sections.items():
             start = sec['addr']
             end = start + sec['size']
-            if name.startswith('.text'):
+            flags = sec.get('flags')
+            executable = ('x' in flags if flags is not None else
+                          name.startswith(('.text', '.init', '.fini')))
+            nobits = sec.get('nobits', name.startswith(('.bss', '.sbss')))
+            writable = ('w' in flags if flags is not None else
+                        name.startswith(('.data', '.sdata', '.bss', '.sbss')))
+            if not 0 <= start <= end <= 1 << 32:
+                raise LowerError(f"节 {name} 的地址范围无效")
+            if start == end:
+                continue
+            if not nobits and (start < base or end > base + len(prog_image)):
+                raise LowerError(f"节 {name} 不在镜像内")
+            ranges.append((start, end))
+            if executable:
+                if start % 4 or end > base + len(prog_image):
+                    raise LowerError(f"可执行节 {name} 未对齐或不在镜像内")
                 for addr in range(start, end - 3, 4):
                     self.words[addr] = struct.unpack_from('<I', prog_image, addr - base)[0]
-            elif name.startswith(('.rodata', '.srodata')):
-                for addr in range(start & ~3, end, 4):
-                    off = addr - base
-                    wi = ((addr - self.RAM_BASE) & MASK32) >> 2
-                    self.rom[wi] = int.from_bytes(prog_image[off:off+4], 'little')
+            for addr in range(start, end):
+                word, shift = addr & ~3, (addr & 3) * 8
+                mask = 0xff << shift
+                if self.read_masks.get(word, 0) & mask:
+                    raise LowerError(f"节 {name} 与其他节地址重叠")
+                self.read_masks[word] = self.read_masks.get(word, 0) | mask
+                if writable:
+                    self.write_masks[word] = self.write_masks.get(word, 0) | mask
+                value = 0 if nobits else prog_image[addr - base]
+                self.memory_values[word] = self.memory_values.get(word, 0) | (value << shift)
         self.e = Emit()
         self.block_ids: dict[int, int] = {}
         self.blocks: list[tuple[int, list[int]]] = []   # (起始地址, 指令地址列表)
         self.warnings: list[str] = []
         # 每个 RAM 字占一个 stage1 单元
+        if ram_bytes is None:
+            ram_bytes = self.RAM_WORDS * 4
+        if ram_bytes < 64 or ram_bytes % 4:
+            raise LowerError("RAM 大小必须至少为 64 字节，且是 4 的倍数")
         self.ram_base = self.RAM_BASE
-        self.ram = FlatRAM(self.RAM_CELL_BASE, self.RAM_WORDS)
+        if any(start < self.ram_base + ram_bytes and end > self.ram_base
+               for start, end in ranges):
+            self.ram_base = (max(end for _, end in ranges) + 0xfff) & ~0xfff
+        if self.ram_base + ram_bytes > 1 << 32:
+            raise LowerError("RAM 地址范围超出 RV32 地址空间")
+        self.ram = FlatRAM(self.RAM_CELL_BASE, ram_bytes // 4)
+        self.memory_cells: dict[int, int] = {}
+        for i in range(self.ram.nwords):
+            addr = self.ram_base + 4 * i
+            self.memory_cells[addr] = self.ram.cell(i)
+            self.memory_values[addr] = 0
+            self.read_masks[addr] = MASK32
+            self.write_masks[addr] = MASK32
+        # 可写镜像节使用独立的单元，地址仍是汇编器给出的地址。
+        for i, addr in enumerate(sorted(a for a in self.write_masks
+                                        if a not in self.memory_cells)):
+            self.memory_cells[addr] = self.RAM_CELL_BASE + self.ram.nwords + i
+        self.rom = {a: v for a, v in self.memory_values.items()
+                    if a not in self.memory_cells}
         # 栈指针初始值：RAM **顶部**（栈向下增长，但 gcc 的帧内偏移是正的
         # `xx(sp)`，所以 sp 应指向一块"向下留出空间"的顶部位置）。
         # 留出 64 字节给最外层帧
-        self.sp_init = self.RAM_BASE + 4 * self.RAM_WORDS - 64
+        self.sp_init = (self.ram_base + ram_bytes - 64) & ~15
 
     # ---------------- 基本块划分 ----------------
-    def build_blocks(self) -> None:
+    def build_blocks(self, extra_leaders: set[int] | None = None) -> None:
         """按跳转目标切分基本块。"""
         addrs = sorted(self.words)
-        leaders: set[int] = set()
+        self.blocks = []
+        self.block_ids = {}
+        leaders: set[int] = set(extra_leaders or ())
         if addrs:
             leaders.add(addrs[0])
+        leaders.update(a for prev, a in zip(addrs, addrs[1:]) if a != prev + 4)
         for a in addrs:
             d = decode(self.words[a])
             k = d["kind"]
@@ -476,8 +524,22 @@ class RV32Compiler:
 
     # ---------------- 生成 ----------------
     def gen(self) -> str:
-        self.build_blocks()
-        self.scan_sp_consts()          # 先做 sp 常量传播（load/store 快路径依赖它）
+        # 动态访存会调用共享服务。服务返回前不能执行下一条指令，
+        # 因此在这些指令后切块；重新传播直到所有动态访问都位于块尾。
+        extra_leaders: set[int] = set()
+        while True:
+            self.build_blocks(extra_leaders)
+            self.scan_sp_consts()
+            splits = {addrs[i + 1] for _, addrs in self.blocks
+                      for i, addr in enumerate(addrs[:-1])
+                      if decode(self.words[addr])['kind'] in ('load', 'store')
+                      and self._mem_consts.get(addr) is None}
+            if not splits - extra_leaders:
+                break
+            extra_leaders.update(splits)
+        mem_services = {decode(word)['kind'] for addr, word in self.words.items()
+                        if self._mem_consts.get(addr) is None
+                        and decode(word)['kind'] in ('load', 'store')}
         e = self.e
         # 初始化
         e.setc(e.reg(0), 0)                  # x0 恒为 0（RV32I 规定）
@@ -492,12 +554,19 @@ class RV32Compiler:
         e.setc(e.reg(1), 0xFFFFFFFC)
         # 栈指针 x2 指向模拟 RAM 末尾（向下增长）
         e.setc(e.reg(2), self.sp_init)
+        for addr, cell in self.memory_cells.items():
+            if self.memory_values[addr]:
+                e.setc(cell, self.memory_values[addr])
         e.setc(e.RUN, 1)
         e.setc(e.NEXT, self.block_of(self.entry) or 0)
         # 外层分发循环：RUN 被 halt 清零后自然退出
         e.loop_open(e.RUN)
         for i, (start, _) in enumerate(self.blocks):
             self.gen_block_guard(i)
+        if 'load' in mem_services:
+            self.gen_mem_service_guard(False)
+        if 'store' in mem_services:
+            self.gen_mem_service_guard(True)
         e.loop_close(e.RUN)
         return e.code()
 
@@ -537,6 +606,10 @@ class RV32Compiler:
                     else:
                         self.gen_store(d, const_addr=ca)
                     continue
+                if idx != len(addrs) - 1:
+                    raise LowerError("动态访存必须位于基本块末尾")
+                self.gen_mem_call(d, a + 4)
+                return
             self.gen_ins(a, self.words[a])
         last = decode(self.words[addrs[-1]])
         if last["kind"] in ("jal", "jalr", "branch"):
@@ -572,6 +645,7 @@ class RV32Compiler:
 
         merge(self.entry, (self.sp_init, None))
         self._mem_consts = {}
+        unknown_indirect = False
         while pending:
             bid = pending.pop()
             addrs = self.blocks[bid][1]
@@ -595,6 +669,13 @@ class RV32Compiler:
                 target = self._static_jalr_target(addrs, len(addrs) - 1)
                 if target is not None:
                     merge(target, state)
+                elif not (d['rd'] == 0 and d['rs1'] == 1 and d['imm'] == 0):
+                    # 函数指针等间接跳转可能进入任意块。不能沿用仅从
+                    # 直接边推导出的栈地址；标准 ret 的返回点由调用边处理。
+                    if not unknown_indirect:
+                        unknown_indirect = True
+                        for start, _ in self.blocks:
+                            merge(start, (None, None))
             if kind not in ('jal', 'jalr'):
                 merge(a + 4, state)
             elif rd:
@@ -730,6 +811,8 @@ class RV32Compiler:
         e = self.e
         rd, rs1, imm, f3, f7 = d["rd"], d["rs1"], d["imm"], d["f3"], d["f7"]
         if f3 == 0:                                   # ADDI
+            if rd == 0:
+                return
             if rd == rs1:
                 e.addi(e.reg(rd), imm)
             else:
@@ -843,173 +926,286 @@ class RV32Compiler:
             raise LowerError(f"0x{addr:08x}: 未实现的 OP f3={f3}")
 
     # ---------------- LOAD / STORE ----------------
-    def _addr_parts(self, rs1: int, imm: int) -> tuple[int, int]:
-        """把 (rs1 + imm) 字节地址分解成 (字下标, 字节偏移)，存进 T1 / T2。"""
-        e = self.e
-        e.copy(e.T0, e.reg(rs1))
-        e.addi(e.T0, imm)                 # T0 = 字节地址
-        e.copy(e.T1, e.T0)
-        if self.ram_base:
-            e.addi(e.T1, -self.ram_base)
-        e.shr(e.T1, 2)                    # T1 = 字下标
-        e.copy(e.T2, e.T0)
-        e.at(0, e.T2)
-        e.raw("A1#0x00000003")            # T2 = 字节偏移 0..3
-        return e.T1, e.T2
+    _LOAD_WIDTH = {0: 1, 1: 2, 2: 4, 4: 1, 5: 2}
+    _STORE_WIDTH = {0: 1, 1: 2, 2: 4}
 
-    def _select_word(self, dst: int, wi: int, nwords: int, *, store=False) -> None:
-        """按字下标读写 RAM。只读常量仅参与加载。"""
-        e = self.e
-        e.copy(e.INDEX, wi)
-        if not store:
-            e.zero(dst)
-        for k in range(nwords):
-            e.eq_const(e.INDEX, k, e.T4, e.T5)
-            e.loop_open(e.T4)
-            e.zero(e.T4)
-            if store:
-                e.copy(self.ram.cell(k), dst)
-            else:
-                e.copy(dst, self.ram.cell(k))
-            e.loop_close(e.T4)
-        if not store:
-            for k, value in self.rom.items():
-                e.eq_const(e.INDEX, k, e.T4, e.T5)
-                e.loop_open(e.T4)
-                e.zero(e.T4)
-                e.setc(dst, value)
-                e.loop_close(e.T4)
+    def _check_static_access(self, addr: int, width: int, store: bool) -> None:
+        """静态地址的每个字节都必须属于相应的映射。"""
+        masks = self.write_masks if store else self.read_masks
+        for i in range(width):
+            a = (addr + i) & MASK32
+            if not masks.get(a & ~3, 0) & (0xff << (8 * (a & 3))):
+                op = "写" if store else "读"
+                raise LowerError(f"{op}地址 0x{a:08x} 不在可访问的映射中")
 
-    def _var_shift_right(self, cell: int, amount: int) -> None:
-        """cell >>= amount（amount 是运行时值，展开成循环）。"""
-        e = self.e
-        e.copy(e.T6, amount)
-        e.loop_open(e.T6)
-        e.raw("-1")
-        e.shr(cell, 1)
-        e.loop_close(e.T6)
-        e.zero(e.T6)
-
-    def _var_shift_left(self, cell: int, amount: int) -> None:
-        e = self.e
-        e.copy(e.T6, amount)
-        e.loop_open(e.T6)
-        e.raw("-1")
-        e.shl(cell, 1)
-        e.loop_close(e.T6)
-        e.zero(e.T6)
-
-    def _byte_off_x8(self, dst: int, byteoff: int) -> None:
-        """dst = byteoff * 8（展开式：对每个偏移做 if (byteoff==s) dst = 8s）。"""
-        e = self.e
-        e.zero(dst)
-        for s in range(1, 4):
-            cond, scr = e.T4, e.T5
-            e.eq_const(byteoff, s, cond, scr)
-            e.if_assign_const(dst, 8 * s, cond, scr)
+    def _static_word(self, dst: int, addr: int) -> None:
+        """读取已知地址处的对齐字。"""
+        if addr in self.memory_cells:
+            self.e.copy(dst, self.memory_cells[addr])
+        else:
+            self.e.setc(dst, self.rom.get(addr, 0))
 
     def gen_load(self, d: dict, const_addr: int | None = None) -> None:
-        """加载：lw / lh / lhu / lb / lbu。
-
-        ## 两条路径
-        1. **常量地址**（`const_addr` 非空）：地址在编译期已知，直接读对应
-           RAM 槽，O(1)。这是常见情形 —— gcc 对 `sp` 的每次修改都是常量
-           偏移，所以栈访问的绝对地址可静态求出。
-        2. **运行时地址**：展开式间接寻址，对每个槽做相等比较，O(槽数)。
-        """
+        """已知地址的快速路径；运行时地址由共享访存服务处理。"""
+        if const_addr is None:
+            raise LowerError("动态读取必须通过访存服务")
+        f3, rd = d["f3"], d["rd"]
+        if f3 not in self._LOAD_WIDTH:
+            raise LowerError(f"非法 load f3={f3}")
+        width = self._LOAD_WIDTH[f3]
+        self._check_static_access(const_addr, width, False)
         e = self.e
-        rd, rs1, imm, f3 = d["rd"], d["rs1"], d["imm"], d["f3"]
-        res = e.T7
-        if const_addr is not None:
-            wi = (const_addr - self.ram_base) >> 2
-            off = const_addr & 3
-            if not 0 <= wi < self.ram.nwords:
-                raise LowerError(f"读地址 0x{const_addr:08x} 超出 RAM 范围")
-            e.copy(res, self.ram.cell(wi))
-        else:
-            wi = e.T1
-            off = e.T2
-            self._addr_parts(rs1, imm)
-            self._select_word(res, wi, self.ram.nwords)
-        if f3 != 2:
-            # 子字：右移 8*off 位
-            if const_addr is not None:
-                if off:
-                    e.at(0, res)
-                    e.raw(f"H1#0x{8*off:08x}")
-            else:
-                sh = e.T8
-                self._byte_off_x8(sh, off)
-                self._var_shift_right(res, sh)
-            if f3 in (0, 4):                   # LB / LBU
+        res, part = e.T7, e.T8
+        if (const_addr & 3) + width <= 4:
+            self._static_word(res, const_addr & ~3)
+            if const_addr & 3:
+                e.shr(res, (const_addr & 3) * 8)
+            if width < 4:
                 e.at(0, res)
-                e.raw("A1#0x000000ff")
-                if f3 == 0:
-                    self._sign_extend(res, 0x80, 0xFFFFFF00)
-            else:                               # LH / LHU
-                e.at(0, res)
-                e.raw("A1#0x0000ffff")
-                if f3 == 1:
-                    self._sign_extend(res, 0x8000, 0xFFFF0000)
-        if rd:
-            e.copy(e.reg(rd), res)
+                e.raw(f"A1#0x{(1 << (width * 8)) - 1:08x}")
+            if f3 == 0:
+                self._sign_extend(res, 0x80, 0xffffff00)
+            elif f3 == 1:
+                self._sign_extend(res, 0x8000, 0xffff0000)
+            self.set_reg(rd, res)
+            e.zero(res)
+            return
+        e.zero(res)
+        done = 0
+        while done < width:
+            addr = (const_addr + done) & MASK32
+            lane = addr & 3
+            count = min(4 - lane, width - done)
+            self._static_word(part, addr & ~3)
+            if lane:
+                e.shr(part, lane * 8)
+            if count < 4:
+                e.at(0, part)
+                e.raw(f"A1#0x{(1 << (count * 8)) - 1:08x}")
+            if done:
+                e.shl(part, done * 8)
+            e.add_to(res, part)  # 两部分占据不同字节
+            done += count
+        if f3 == 0:
+            self._sign_extend(res, 0x80, 0xffffff00)
+        elif f3 == 1:
+            self._sign_extend(res, 0x8000, 0xffff0000)
+        self.set_reg(rd, res)
         e.zero(res)
 
     def _sign_extend(self, cell: int, sign_bit: int, mask: int) -> None:
-        """若 cell 的 sign_bit 位置位，则把高位全置 1（有符号扩展）。"""
+        """若符号位为 1，则填充高位。"""
         e = self.e
         c = e.T4
         e.copy(c, cell)
         e.at(0, c)
-        e.raw(f"L1#0x{sign_bit:08x}")     # c = (cell < sign_bit)
+        e.raw(f"L1#0x{sign_bit:08x}")
         e.at(0, c)
-        e.raw("X1#0x00000001")            # c = 1 - (cell < sign_bit) = 负数?
+        e.raw("X1#0x00000001")
         e.loop_open(c)
         e.raw("-1")
         e.at(0, cell)
-        e.raw(f"O1#0x{mask:08x}")
+        e.raw(f"a1#0x{mask:08x}")  # 高位原本为零
         e.loop_close(c)
         e.zero(c)
 
     def gen_store(self, d: dict, const_addr: int | None = None) -> None:
-        """存储：sw / sh / sb。常量地址直接写槽，否则展开式间接写。"""
-        e = self.e
-        rs1, rs2, imm, f3 = d["rs1"], d["rs2"], d["imm"], d["f3"]
-        if f3 not in (0, 1, 2):
-            raise LowerError(f"非法 store f3={f3}")
-        val, keep, old = e.T7, e.T3, e.T0
+        """已知地址的写入；支持跨字的字节、半字和字。"""
         if const_addr is None:
-            self._addr_parts(rs1, imm)  # 必须先算本条指令的偏移，再移位
-        else:
-            wi = (const_addr - self.ram_base) >> 2
-            if not 0 <= wi < self.ram.nwords:
-                raise LowerError(f"写地址 0x{const_addr:08x} 超出 RAM 范围")
-        e.copy(val, e.reg(rs2))
-        if f3 != 2:
-            # SB/SH 只覆盖目标字内的相应字节，保留其余位。
-            mask = 0xff if f3 == 0 else 0xffff
-            e.raw(f"A1#0x{mask:08x}")
-            if const_addr is not None:
-                shift = 8 * (const_addr & 3)
-                if shift:
-                    e.shl(val, shift)
-                e.copy(old, self.ram.cell(wi))
-                e.raw(f"A1#0x{~(mask << shift) & MASK32:08x}")
+            raise LowerError("动态写入必须通过访存服务")
+        f3 = d["f3"]
+        if f3 not in self._STORE_WIDTH:
+            raise LowerError(f"非法 store f3={f3}")
+        width = self._STORE_WIDTH[f3]
+        self._check_static_access(const_addr, width, True)
+        e = self.e
+        value, part, old = e.T7, e.T8, e.T0
+        e.copy(value, e.reg(d["rs2"]))
+        done = 0
+        while done < width:
+            addr = (const_addr + done) & MASK32
+            lane = addr & 3
+            count = min(4 - lane, width - done)
+            cell = self.memory_cells[addr & ~3]
+            if count == 4:
+                e.copy(cell, value)
             else:
-                e.copy(e.T8, e.T2)
-                e.shl(e.T8, 3)
-                self._var_shift_left(val, e.T8)
-                e.setc(keep, mask)
-                self._var_shift_left(keep, e.T8)
-                e.not_(keep)
-                self._select_word(old, e.T1, self.ram.nwords)
-                e.and_to(old, keep)
-            e.or_to(val, old)
-        if const_addr is not None:
-            e.copy(self.ram.cell(wi), val)
+                mask = ((1 << (count * 8)) - 1) << (lane * 8)
+                e.copy(part, value)
+                if done:
+                    e.shr(part, done * 8)
+                e.at(0, part)
+                e.raw(f"A1#0x{(1 << (count * 8)) - 1:08x}")
+                if lane:
+                    e.shl(part, lane * 8)
+                e.copy(old, cell)
+                e.at(0, old)
+                e.raw(f"A1#0x{(~mask) & MASK32:08x}")
+                e.add_to(part, old)  # 掩码保证两部分不重叠
+                e.copy(cell, part)
+            done += count
+        e.zero(value)
+
+    def gen_mem_call(self, d: dict, fallthrough: int) -> None:
+        """保存访存参数并转到共享服务，完成后恢复到下一块。"""
+        e = self.e
+        store = d["kind"] == "store"
+        widths = self._STORE_WIDTH if store else self._LOAD_WIDTH
+        f3 = d["f3"]
+        if f3 not in widths:
+            raise LowerError(f"非法访存 f3={f3}")
+        e.copy(e.MEM_ADDR, e.reg(d["rs1"]))
+        e.addi(e.MEM_ADDR, d["imm"])
+        if store:
+            e.copy(e.MEM_VALUE, e.reg(d["rs2"]))
         else:
-            self._select_word(val, e.T1, self.ram.nwords, store=True)
-        e.zero(val)
+            e.zero(e.MEM_VALUE)
+            e.setc(e.MEM_RD, d["rd"])
+            e.setc(e.MEM_KIND, f3)
+        e.setc(e.MEM_COUNT, widths[f3])
+        resume = self.block_of(fallthrough)
+        e.setc(e.MEM_RETURN, resume if resume is not None else len(self.blocks) + 2)
+        e.setc(e.NEXT, len(self.blocks) + int(store))
+
+    def _select_mapped_word(self, store: bool, writable_only: bool = False) -> None:
+        """按 MEM_ADDR 的字地址选择映射；未映射读取为零，写入无效。
+
+        选择树在运行时按地址分支，代码只生成一次。每个叶子仍检查
+        完整字地址，避免地址空洞与其他映射发生别名。
+        """
+        e = self.e
+        e.copy(e.INDEX, e.MEM_ADDR)
+        e.shr(e.INDEX, 2)
+        if not store:
+            e.zero(e.MEM_WORD)
+        addresses = sorted(self.memory_cells if store or writable_only else self.memory_values)
+
+        def emit_leaf(addr: int) -> None:
+            e.eq_const(e.INDEX, addr >> 2, e.T4, e.T5)
+            e.loop_open(e.T4)
+            e.zero(e.T4)
+            if store:
+                cell = self.memory_cells[addr]
+                mask = self.write_masks[addr]
+                if mask == MASK32:
+                    e.copy(cell, e.MEM_WORD)
+                else:
+                    e.copy(e.MEM_TMP, e.MEM_WORD)
+                    e.at(0, e.MEM_TMP)
+                    e.raw(f"A1#0x{mask:08x}")
+                    e.at(0, cell)
+                    e.raw(f"A1#0x{(~mask) & MASK32:08x}")
+                    e.add_to(cell, e.MEM_TMP)
+            elif addr in self.memory_cells:
+                e.copy(e.MEM_WORD, self.memory_cells[addr])
+            else:
+                e.setc(e.MEM_WORD, self.rom[addr])
+            e.loop_close(e.T4)
+
+        def emit_tree(lo: int, hi: int) -> None:
+            if lo == hi:
+                return
+            if hi - lo == 1:
+                emit_leaf(addresses[lo])
+                return
+            mid = (lo + hi) // 2
+            pivot = addresses[mid] >> 2
+            for right in (False, True):
+                e.copy(e.T4, e.INDEX)
+                e.at(0, e.T4)
+                e.raw(f"L1#0x{pivot:08x}")
+                if right:
+                    e.at(0, e.T4)
+                    e.raw("X1#0x00000001")
+                e.loop_open(e.T4)
+                e.zero(e.T4)
+                emit_tree(mid if right else lo, hi if right else mid)
+                e.loop_close(e.T4)
+
+        emit_tree(0, len(addresses))
+
+    def _shift_mem_lanes(self, cells: tuple[int, ...], left: bool) -> None:
+        """按地址低两位选择固定的字节移位。"""
+        e = self.e
+        e.copy(e.T8, e.MEM_ADDR)
+        e.at(0, e.T8)
+        e.raw("A1#0x00000003")
+        for lane in range(1, 4):
+            e.eq_const(e.T8, lane, e.T4, e.T5)
+            e.loop_open(e.T4)
+            e.zero(e.T4)
+            for cell in cells:
+                (e.shl if left else e.shr)(cell, lane * 8)
+            e.loop_close(e.T4)
+
+    def gen_mem_service_guard(self, store: bool) -> None:
+        e = self.e
+        service = len(self.blocks) + int(store)
+        e.eq_const(e.NEXT, service, e.GUARD, e.T5)
+        e.loop_open(e.GUARD)
+        e.zero(e.GUARD)
+        if store:
+            self._gen_mem_write_service()
+        else:
+            self._gen_mem_read_service()
+        e.copy(e.NEXT, e.MEM_RETURN)
+        e.eq_const(e.MEM_RETURN, len(self.blocks) + 2, e.T4, e.T5)
+        e.loop_open(e.T4)
+        e.zero(e.T4)
+        self.halt()
+        e.loop_close(e.T4)
+        e.loop_close(e.GUARD)
+        e.at(0, e.RUN)
+
+    def _gen_mem_read_service(self) -> None:
+        """从高地址向低地址逐字节组装，跨字访问也使用同一条路径。"""
+        e = self.e
+        e.copy(e.T8, e.MEM_COUNT)
+        e.addi(e.T8, -1)
+        e.add_to(e.MEM_ADDR, e.T8)
+        e.zero(e.MEM_VALUE)
+        e.loop_open(e.MEM_COUNT)
+        self._select_mapped_word(False)
+        self._shift_mem_lanes((e.MEM_WORD,), False)
+        e.at(0, e.MEM_WORD)
+        e.raw("A1#0x000000ff")
+        e.shl(e.MEM_VALUE, 8)
+        e.add_to(e.MEM_VALUE, e.MEM_WORD)
+        e.addi(e.MEM_ADDR, -1)
+        e.addi(e.MEM_COUNT, -1)
+        e.loop_close(e.MEM_COUNT)
+        for kind, bit, mask in ((0, 0x80, 0xffffff00), (1, 0x8000, 0xffff0000)):
+            e.eq_const(e.MEM_KIND, kind, e.T4, e.T5)
+            e.loop_open(e.T4)
+            e.zero(e.T4)
+            self._sign_extend(e.MEM_VALUE, bit, mask)
+            e.loop_close(e.T4)
+        # x0 不写入；目的寄存器由调用点提供。
+        for rd in range(1, 32):
+            e.eq_const(e.MEM_RD, rd, e.T4, e.T5)
+            e.loop_open(e.T4)
+            e.zero(e.T4)
+            e.copy(e.reg(rd), e.MEM_VALUE)
+            e.loop_close(e.T4)
+
+    def _gen_mem_write_service(self) -> None:
+        """从低地址向高地址写入低字节，保留每个字的其余位。"""
+        e = self.e
+        e.loop_open(e.MEM_COUNT)
+        self._select_mapped_word(False, writable_only=True)
+        e.copy(e.MEM_BYTE, e.MEM_VALUE)
+        e.at(0, e.MEM_BYTE)
+        e.raw("A1#0x000000ff")
+        e.setc(e.MEM_MASK, 0xff)
+        self._shift_mem_lanes((e.MEM_BYTE, e.MEM_MASK), True)
+        e.not_(e.MEM_MASK)
+        e.and_to(e.MEM_WORD, e.MEM_MASK)
+        e.add_to(e.MEM_WORD, e.MEM_BYTE)
+        self._select_mapped_word(True)
+        e.shr(e.MEM_VALUE, 8)
+        e.addi(e.MEM_ADDR, 1)
+        e.addi(e.MEM_COUNT, -1)
+        e.loop_close(e.MEM_COUNT)
 
     # ---------------- 分支 ----------------
     def gen_branch(self, d: dict, addr: int) -> None:

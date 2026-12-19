@@ -19,7 +19,7 @@
 ## 说明
 本编译器支持的 C 子集由 **gcc -O2 生成的 RV32I 指令**决定。
 `stage2/rv32i_to_s1.py` 实现了 RV32I 的算术/逻辑/移位/比较/分支/跳转/ecall。
-栈和数组使用固定大小的 RAM，字符串和常量表由镜像只读节提供。
+栈使用可配置大小的 RAM，镜像中的数据节按其属性映射到地址空间。
 """
 
 from __future__ import annotations
@@ -38,6 +38,16 @@ sys.path.insert(0, str(HERE / "stage2"))
 
 # GCC 工具链位置（本项目自带）
 TC = HERE / "build" / "tc" / "x" / "xpack-riscv-none-elf-gcc-15.2.0-1" / "bin"
+
+
+def ram_size(value: str) -> int:
+    try:
+        size = int(value, 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("RAM 大小必须是整数") from exc
+    if size < 64 or size % 4:
+        raise argparse.ArgumentTypeError("RAM 大小必须至少为 64 字节，且是 4 的倍数")
+    return size
 
 
 def find_gcc() -> Path:
@@ -78,7 +88,7 @@ def asm_to_image(s_path: Path, bin_path: Path, sym_path: Path,
 
 
 def image_to_stage1(bin_path: Path, sym_path: Path, s1_path: Path,
-                    entry: str) -> None:
+                    entry: str, ram_bytes: int | None = None) -> None:
     from rv32i_to_s1 import RV32Compiler, LowerError
     image = bin_path.read_bytes()
     meta = {}
@@ -90,7 +100,8 @@ def image_to_stage1(bin_path: Path, sym_path: Path, s1_path: Path,
         entry_addr = syms[entry]["addr"]
     elif meta.get("entry_addr"):
         entry_addr = meta["entry_addr"]
-    comp = RV32Compiler(image, syms, entry_addr, sections=meta.get("sections"))
+    comp = RV32Compiler(image, syms, entry_addr, base=meta.get("base", 0),
+                        sections=meta.get("sections"), ram_bytes=ram_bytes)
     code = comp.gen()
     s1_path.write_text(code, encoding="utf-8")
     if comp.warnings:
@@ -110,7 +121,7 @@ def stage1_to_bf(s1_path: Path, bf_path: Path | None) -> str:
 
 
 def bf_text_to_bfc(code: str, bfc_path: Path) -> tuple[int, int]:
-    """把内存里的 BF 文本直接压成 .bfc（RLE + LZ4，格式见 bf_run.c 第六节）。
+    """把内存里的 BF 文本直接压成 .bfc（整份文本过一遍 LZ4，格式见 bf_run.c 第六节）。
 
     bf_run 直接执行 .bfc，所以压缩对使用者是透明的：体积更小，语义与步数
     完全一致。返回 (原始字节数, 压缩后字节数)。
@@ -136,6 +147,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--entry", default="_start", help="入口符号（默认 _start）")
     ap.add_argument("--max-steps", default="0",
                     help="运行时步数上限（默认 0，不限）")
+    ap.add_argument("--ram-bytes", type=ram_size, default=None,
+                    help="栈和工作区大小，至少 64 且为 4 的倍数（默认 256）")
     ap.add_argument("--no-compress", action="store_true",
                     help="输出未压缩的 .bf（默认输出 .bfc，体积小几百倍）")
     args = ap.parse_args(argv)
@@ -190,7 +203,7 @@ def main(argv: list[str]) -> int:
         print(f"[2/4] 汇编 → 镜像", file=sys.stderr)
         asm_to_image(s_path, bin_path, sym_path, args.entry)
         print(f"[3/4] RV32I → stage1", file=sys.stderr)
-        image_to_stage1(bin_path, sym_path, s1_path, args.entry)
+        image_to_stage1(bin_path, sym_path, s1_path, args.entry, args.ram_bytes)
 
         if want_bfc:
             print(f"[4/4] stage1 → Brainfuck → .bfc (内存压缩)", file=sys.stderr)

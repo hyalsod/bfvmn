@@ -1,0 +1,194 @@
+"""Compare mapped memory accesses across RV32, stage1 and Brainfuck."""
+import subprocess
+import sys
+import tempfile
+import unittest
+import random
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / 'stage1'), str(ROOT / 'stage2')]
+
+from bytebf import bytes_of
+from ref_s1 import run
+from rvasm import assemble
+from rv32i_sim import RV32Sim
+from rv32i_to_s1 import RV32Compiler, LowerError
+from s1_to_bf import translate
+
+
+class DynamicMemoryTest(unittest.TestCase):
+    def compare(self, source, *, base=0, ram_bytes=256, brainfuck=False):
+        asm = assemble(source, base=base)
+        comp = RV32Compiler(asm.image, asm.symbols, asm.entry_addr,
+                            base=asm.base, sections=asm.symbol_json['sections'],
+                            ram_bytes=ram_bytes)
+        sim = RV32Sim(asm.image, base=base,
+                      mem_size=max(0x20000, comp.ram_base + ram_bytes + 4))
+        sim.run(asm.entry_addr, max_steps=10000, sp=comp.sp_init)
+        source_s1 = comp.gen()
+        tape = run(source_s1, limit=20_000_000).tapes[0]
+        self.assertEqual(tape[:32], sim.x)
+        for addr, cell in comp.memory_cells.items():
+            actual = tape[cell] if cell < len(tape) else 0
+            self.assertEqual(actual & comp.write_masks[addr],
+                             sim.ld32(addr) & comp.write_masks[addr], hex(addr))
+        if brainfuck:
+            with tempfile.TemporaryDirectory() as td:
+                path = Path(td)
+                program, dump = path / 'program.bf', path / 'tape.bin'
+                program.write_text(translate(source_s1), encoding='ascii')
+                subprocess.run([str(ROOT / 'build/bf_run.exe'), '--quiet',
+                                '--dump-tape', str(dump), '--max-steps',
+                                '1000000000000', str(program)], check=True, timeout=180)
+                data = dump.read_bytes()
+                for cell in [*range(32), *comp.memory_cells.values()]:
+                    pos = bytes_of(cell, 0)[0]
+                    actual = int.from_bytes(data[pos:pos + 4], 'little')
+                    self.assertEqual(actual, tape[cell] if cell < len(tape) else 0,
+                                     f'stage1 cell {cell}')
+        return comp
+
+    def test_globals_and_cross_word_accesses(self):
+        self.compare('''
+.text
+.globl main
+main:
+    la t0, initialized
+    lw a0, 0(t0)
+    lbu a1, 3(t0)
+    li t1, 0x89abcdef
+    sw t1, 1(t0)
+    lw a2, 1(t0)
+    lb a3, 1(t0)
+    lbu a4, 1(t0)
+    lh a5, 3(t0)
+    lhu a6, 3(t0)
+    li t1, -2
+    sh t1, 3(t0)
+    sb t1, 7(t0)
+    lw a7, 2(t0)
+    la t2, zeroed
+    lw s1, 0(t2)
+    sw t1, 0(t2)
+    lw s2, 0(t2)
+    la t3, literal
+    lbu s3, 1(t3)
+    sw t1, -3(sp)
+    lw s4, -3(sp)
+    ret
+.section .rodata
+literal: .byte 0x12, 0x80, 0x34
+.data
+.balign 4
+initialized: .word 0x11223344, 0x55667788
+.bss
+.balign 4
+zeroed: .space 8
+''')
+
+    def test_dynamic_bf(self):
+        self.compare('''
+.text
+main:
+    la t0, ptr
+    lw t0, 0(t0)
+    li t1, 0x80ff
+    sh t1, 3(t0)
+    lh a0, 3(t0)
+    lhu a1, 3(t0)
+    lw a2, 1(t0)
+    ret
+.data
+.balign 4
+ptr: .word data
+data: .word 0x12345678, 0x9abcdef0
+''', ram_bytes=128, brainfuck=True)
+
+    def test_ram_relocation_and_size(self):
+        comp = self.compare('''
+.text
+main:
+    addi t0, sp, -400
+    li t1, 0x12345678
+    sw t1, 0(t0)
+    lw a0, 0(t0)
+    ret
+''', base=0x10000, ram_bytes=512)
+        self.assertGreaterEqual(comp.ram_base, 0x11000)
+        self.assertEqual(comp.ram.nwords, 128)
+
+    def test_register_aliases_and_all_lanes(self):
+        rng = random.Random(719)
+        lines = ['.text', 'main:', 'la t0, data']
+        for _ in range(16):
+            value = rng.getrandbits(32)
+            offset = rng.randrange(0, 13)
+            store = rng.choice(('sb', 'sh', 'sw'))
+            load = rng.choice(('lb', 'lbu', 'lh', 'lhu', 'lw'))
+            lines += [f'li t1, 0x{value:08x}', f'{store} t1, {offset}(t0)',
+                      f'{load} a0, {offset}(t0)']
+        lines += ['sw t0, 0(t0)', 'lw t0, 0(t0)', 'la t0, data',
+                  'lw zero, 1(t0)', 'lw a1, 1(t0)', 'ret', '.data',
+                  '.balign 4', 'data: .space 20']
+        self.compare('\n'.join(lines))
+
+    def test_unmapped_and_readonly_bytes(self):
+        asm = assemble('''
+.text
+main:
+    la t0, literal
+    li t1, 0x89abcdef
+    sw t1, 1(t0)
+    lbu a0, 1(t0)
+    lbu a1, 2(t0)
+    lbu a2, 3(t0)
+    lbu a3, 4(t0)
+    lw a4, 3(t0)
+    li t2, 0xdeadbeef
+    sw t1, 0(t2)
+    lw a5, 0(t2)
+    ret
+.section .rodata
+literal: .byte 0x11, 0x22, 0x33
+.data
+data: .byte 0x44, 0x55, 0x66, 0x77, 0x88
+''')
+        self.assertEqual(asm.symbols['data']['addr'], asm.symbols['literal']['addr'] + 3)
+        comp = RV32Compiler(asm.image, asm.symbols, asm.entry_addr,
+                            sections=asm.symbol_json['sections'])
+        tape = run(comp.gen(), limit=20_000_000).tapes[0]
+        self.assertEqual(tape[10:16], [0x22, 0x33, 0xab, 0x89, 0x776689ab, 0])
+
+    def test_ram_boundary_and_address_wrap(self):
+        asm = assemble('''
+.text
+main:
+    addi t0, sp, 63
+    li t1, 0x123456ab
+    sw t1, 0(t0)
+    lw a0, 0(t0)
+    addi t0, sp, -193
+    sw t1, 0(t0)
+    lw a1, 0(t0)
+    li t0, -1
+    lhu a2, 0(t0)
+    ret
+''')
+        comp = RV32Compiler(asm.image, asm.symbols, asm.entry_addr,
+                            sections=asm.symbol_json['sections'])
+        tape = run(comp.gen(), limit=20_000_000).tapes[0]
+        self.assertEqual(tape[10], 0xab)
+        self.assertEqual(tape[11], 0x12345600)  # bytes at the start of RAM
+        self.assertEqual(tape[12], asm.image[0] << 8)
+
+    def test_static_invalid_access_and_size(self):
+        asm = assemble('main: lw a0,-196(sp)\nret\n')
+        with self.assertRaises(LowerError):
+            RV32Compiler(asm.image, asm.symbols, asm.entry_addr).gen()
+        with self.assertRaises(LowerError):
+            RV32Compiler(asm.image, asm.symbols, asm.entry_addr, ram_bytes=65)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -31,7 +32,14 @@ def sources() -> list[Path]:
 
 def compile_argv(out: Path, opt: str = "-O2") -> list[str]:
     """返回编译 bf_run 的完整 argv（供测试/工具复用）。"""
-    return ["gcc", "-std=c99", opt, str(SRC), str(LZ4_C), "-o", str(out)]
+    cc = os.environ.get("BFVMN_CC", "gcc")
+    if Path(cc).name.lower() in ("cl", "cl.exe"):
+        level = "/Od" if opt == "-O0" else "/O1" if opt in ("-O1", "-Os") else "/O2"
+        return [cc, "/nologo", "/utf-8", "/std:c11", level,
+                "/D_CRT_SECURE_NO_WARNINGS", "/Fo" + str(out.parent) + os.sep,
+                "/Fe" + str(out), str(SRC), str(LZ4_C),
+                "/link", "user32.lib", "gdi32.lib"]
+    return [cc, "-std=c99", opt, str(SRC), str(LZ4_C), "-o", str(out)]
 
 
 def needs_rebuild(out: Path) -> bool:

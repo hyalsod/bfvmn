@@ -56,8 +56,8 @@
 ### stage2：RV32I 子集
 
 - 32 个通用寄存器 `x0..x31`（x0 恒 0）；
-- 内存：字节寻址，小端；可写 RAM 为 **64 个 32 位字 = 256 字节**
-  （`0x10000..0x100FF`，`sp` 初值 `0x100C0`，栈向下可用 192 字节）；
+- 内存：字节寻址，小端；镜像节按属性映射，栈和工作区默认 256 字节，
+  可配置。`sp` 从工作区顶部下方 64 字节开始，按 16 字节对齐；
 - 已实现指令：`lui auipc jal jalr`、6 条分支、`lb/lh/lw/lbu/lhu` 与 `sb/sh/sw`、
   全部 OP-IMM 与 OP、`fence`（空操作）、`ecall`（服务 1=exit / 2=putc / 3=getc）、
   `ebreak`、M 扩展的 `mul`；
@@ -104,7 +104,7 @@ RV32I 是任意 CFG，stage1 只有循环、没有 `goto`。做法：
 | C 程序用到未实现的 RV32I 指令 | `rv32i_to_s1.py` 对未实现指令**报错并列出**，不静默生成错码 |
 | gcc 生成 `__mulsi3` 等 libgcc 调用 | `-nostdlib -ffreestanding`；用 `-march=rv32im` 让乘法内联成 `mul` |
 | 执行太慢 | 分阶段可测：先用 stage1 参考解释器（快），再用 stage0；`--max-steps` 限步 |
-| 栈 / 堆越界 | RAM 固定 64 字；静态栈地址越界**报错**，动态地址未命中读零、写入无效 |
+| 栈 / 堆越界 | RAM 容量可配置；静态非法访问报错，动态地址未映射时读零、写入无效 |
 
 ## 6. 文件清单
 
@@ -122,5 +122,5 @@ stage2/rv32i_to_s1.py        RV32I → stage1 编译器
 stage2/rv32i_sim.py          RV32I 参考模拟器
 stage2/README_rvasm.md       汇编器完整手册
 compiler.py                  端到端 CLI：C → BF
-tests/                       测试套件（225 项）
+tests/                       测试套件（232 项）
 ```

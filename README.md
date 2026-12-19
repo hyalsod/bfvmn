@@ -53,7 +53,7 @@ stage2/                      RV32I（倒数第二层）
   rv32i_sim.py               RV32I 参考模拟器（对拍基准）
   README_rvasm.md            汇编器完整手册
 
-tests/                       测试套件（225 项）
+tests/                       测试套件（232 项）
 ```
 
 ## 实测结果
@@ -77,8 +77,11 @@ tests/                       测试套件（225 项）
 
 ## 用法
 
+可写全局变量、链表、跨字节缓冲区和大栈示例见 [examples/README.md](examples/README.md)。
+
 需要 Python 3、宿主机 GCC 和 RISC-V GCC。编译器优先查找 `build/tc/x/` 下的
 xPack 15.2.0，也可从 PATH 找到 `riscv-none-elf-gcc` 或 `riscv64-unknown-elf-gcc`。
+Windows 也可在 Visual Studio 开发者命令提示符中设置 `BFVMN_CC=cl`，使用 MSVC 构建解释器。
 
 ```powershell
 # 编译并直接运行
@@ -93,6 +96,9 @@ python compiler.py examples/md5.c -o build/md5.bf --no-compress
 # 管道输入
 'abc' | python compiler.py examples/md5.c --run
 # 900150983cd24fb0d6963f7d28e17f72
+
+# 为栈和工作区配置 4096 字节 RAM
+python compiler.py demo.c --entry main_ --ram-bytes 4096 --run
 ```
 
 `--keep` 保留中间文件（`.s` / `.bin` / `.sym.json` / `.s1`），便于逐层验证。
@@ -128,12 +134,12 @@ python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf �
 
 | 文件 | 原始 | `.bfc` | 比例 | 倍数 |
 | --- | --- | --- | --- | --- |
-| `build/md5.bf` | 276,843,996 | 2,521,654 | 0.911% | 110x |
-| `demo.c` 产物 | 43,259,569 | 约 394,000 | 0.91% | 约 110x |
+| `md5` 产物 | 93,327,634 | 1,234,103 | 1.32% | 76x |
+| `fib(10)` 产物 | 86,986,846 | 1,159,385 | 1.33% | 75x |
 
-> 早先版本在 LZ4 前面加过一层 RLE，能把 md5.bf 压到 0.243%（411x）。但那层
-> RLE 是纯 Python 逐字节循环，压 276 MB 要 **18 秒**，而 LZ4 本身只要
-> **0.03 秒**——慢 600 倍只换来 3.7 倍体积。对每次改代码都要跑的编译流程不划算，
+> 早先版本在 LZ4 前面加过一层 RLE，能把 BF 压到约 0.24%（400x 以上）。但那层
+> RLE 是纯 Python 逐字节循环，压几百 MB 要十几秒，而 LZ4 本身只要 **0.03 秒**
+> ——慢几百倍只换来几倍体积。对每次改代码都要跑的编译流程不划算，
 > 因此去掉了。现在压缩端是一次 LZ4 调用，整个流程的耗时基本就是读文件的时间。
 
 关键性质：
@@ -214,9 +220,9 @@ python compiler.py examples/md5.c --keep -o build/md5.bfc
 ## 回归测试
 
 ```powershell
-python tests/run_all.py       # 225 项（含 rvasm 38 项、端到端 16 项、.bfc 9 项）
+python tests/run_all.py       # 232 项（含 rvasm 38 项、端到端 16 项、.bfc 9 项）
 
-# MD5 的完整 BF 用例（生成 264 MB BF，较慢，默认跳过）
+# MD5 的完整 BF 用例（生成约 93 MB BF，较慢，默认跳过）
 $env:BFVMN_MD5_BF = '1'
 python tests/run_all.py
 ```
@@ -234,9 +240,18 @@ python tests/run_all.py
 
 ## 当前边界
 
-可写 RAM 为 64 个 32 位字（256 字节，`0x10000..0x100FF`），栈向下可用 192 字节。
-已知地址直接访问，动态地址按字逐槽比较；未命中时读零、写入无效。只读数据使用
-`.rodata*` / `.srodata*` 节。程序应避免越界或跨字非对齐访问。
+`.data*`、`.sdata*`、`.bss*`、`.sbss*` 按镜像地址提供可写存储，BSS 初始为零；
+代码和只读节可读取。栈和工作区默认 256 字节，可用 `--ram-bytes` 调整（至少
+64 字节，4 的倍数）。通常从 `0x10000` 开始；与镜像节重叠时移到镜像之后。
+初始 `sp` 在工作区顶部下方 64 字节并按 16 字节对齐。
+
+已知地址直接访问；运行时地址通过共享访存服务读取或写入。`lb/lbu/lh/lhu/lw` 和
+`sb/sh/sw` 支持小端、非对齐及跨字访问。动态访问未映射的字节读零、写入忽略；
+只读字节不可写。静态可确定的非法访问会在编译时报错。RAM 越大，生成的 BF
+也越大；按程序需要配置容量。项目不提供 `malloc` 实现。
+
+直接使用 `RV32Compiler` 编译汇编结果时，传入
+`sections=asm.symbol_json['sections']` 和 `base=asm.base`，以保留数据节与 BSS 的映射。
 
 [精简 I/O](examples/vm_stdio.h) 使用 ecall 实现 `getc` / `putc`；`printf` 支持普通
 文本、`%%`、`%s`、`%c`。VM 中 EOF 和 NUL 的返回值均为零。
