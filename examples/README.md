@@ -2,7 +2,7 @@
 
 所有命令均在项目根目录运行；示例使用 [`vm_stdio.h`](vm_stdio.h) 的字节输入
 输出，需要项目自带的 RISC-V GCC 工具链。除 `md5.c`（入口 `_start`）外，其余
-示例入口都是 `main_`，命令里统一写成 `--entry main_`。
+示例入口都是 `main_`。可省略 `--entry` 自动查找，也可显式写成 `--entry main_`。
 
 默认输出 `.bfc` 压缩产物需要 Python 的 `lz4` 模块（`pip install lz4`）；不想
 安装时可在命令中追加 `--no-compress` 生成未压缩 `.bf`（体积大几十到上百倍）。
@@ -306,5 +306,9 @@ python compiler.py examples/md5_core.c --entry main_ --run
 
 ## 公共头文件
 
+Linux 系统调用示例见 `linux_files.c` 和 `linux_echo.c`；编译方法及支持范围见
+[SYSCALLS.md](../SYSCALLS.md)。
+
 `vm_stdio.h` 提供精简的字节输入输出：`vm_getbyte()` / `vm_putbyte()` 通过
 `ecall` 实现，`printf()` 支持普通文本、`%%`、`%s`、`%c`（不支持数值格式化）。
+使用 `--linux-syscalls` 编译时，头文件自动改用 Linux `read` / `write`。

@@ -66,11 +66,14 @@ def find_gcc() -> Path:
         "或把 riscv-none-elf-gcc 加入 PATH。")
 
 
-def compile_c_to_asm(c_path: Path, s_path: Path, arch: str = "rv32i") -> None:
+def compile_c_to_asm(c_path: Path, s_path: Path, arch: str = "rv32i",
+                     linux_syscalls: bool = False) -> None:
     gcc = find_gcc()
     cmd = [str(gcc), f"-march={arch}", "-mabi=ilp32", "-O2",
-           "-nostdlib", "-ffreestanding", "-mno-relax",
-           "-S", "-o", str(s_path), str(c_path), "-lgcc"]
+           "-nostdlib", "-ffreestanding", "-mno-relax"]
+    if linux_syscalls:
+        cmd.append("-DBFVMN_LINUX_SYSCALLS=1")
+    cmd.extend(["-S", "-o", str(s_path), str(c_path), "-lgcc"])
     r = subprocess.run(cmd, capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
     if r.returncode != 0:
@@ -78,31 +81,50 @@ def compile_c_to_asm(c_path: Path, s_path: Path, arch: str = "rv32i") -> None:
 
 
 def asm_to_image(s_path: Path, bin_path: Path, sym_path: Path,
-                 entry: str) -> None:
+                 entry: str | None) -> None:
     import rvasm
     from contextlib import redirect_stdout
     with redirect_stdout(sys.stderr):
         rc = rvasm.main([str(s_path), "-o", str(bin_path), "--sym", str(sym_path),
-                         "--entry", entry])
+                         "--entry", entry if entry is not None else ""])
     if rc:
         raise SystemExit(rc)
 
 
+def resolve_entry(meta: dict, requested: str | None) -> tuple[str, int]:
+    """Resolve an explicit entry or select the first available conventional one."""
+    symbols = meta.get("symbols", {})
+    candidates = (requested,) if requested is not None else ("_start", "main", "main_")
+    name = next((name for name in candidates if name in symbols), None)
+    if name is None:
+        if requested is not None:
+            raise SystemExit(f"入口符号 {requested!r} 未定义；请用 --entry 指定已定义的函数")
+        raise SystemExit("找不到入口符号（已查找 _start、main、main_）；请用 --entry 指定函数")
+    addr = symbols[name]["addr"]
+    sections = meta.get("sections", {})
+    if addr % 4 or (sections and not any(
+        "x" in (sec.get("flags") or "") and sec["addr"] <= addr
+        and addr + 4 <= sec["addr"] + sec["size"] for sec in sections.values()
+    )):
+        raise SystemExit(f"入口符号 {name!r}（0x{addr:08x}）不在对齐的可执行代码中")
+    return name, addr
+
+
 def image_to_stage1(bin_path: Path, sym_path: Path, s1_path: Path,
-                    entry: str, ram_bytes: int | None = None) -> None:
+                    entry: str | None, ram_bytes: int | None = None,
+                    linux_syscalls: bool = False) -> None:
     from rv32i_to_s1 import RV32Compiler, LowerError
     image = bin_path.read_bytes()
     meta = {}
     if sym_path.exists():
         meta = __import__("json").loads(sym_path.read_text(encoding="utf-8"))
-    entry_addr = 0
     syms = meta.get("symbols", {})
-    if entry in syms:
-        entry_addr = syms[entry]["addr"]
-    elif meta.get("entry_addr"):
-        entry_addr = meta["entry_addr"]
+    entry_name, entry_addr = resolve_entry(meta, entry)
+    if entry is None:
+        print(f"[entry] 自动选择 {entry_name} @ 0x{entry_addr:08x}", file=sys.stderr)
     comp = RV32Compiler(image, syms, entry_addr, base=meta.get("base", 0),
-                        sections=meta.get("sections"), ram_bytes=ram_bytes)
+                        sections=meta.get("sections"), ram_bytes=ram_bytes,
+                        linux_syscalls=linux_syscalls)
     code = comp.gen()
     s1_path.write_text(code, encoding="utf-8")
     if comp.warnings:
@@ -145,9 +167,12 @@ def main(argv: list[str]) -> int:
                     help="输出文件（.bfc 压缩 / .bf 未压缩；扩展名可省）")
     ap.add_argument("--run", action="store_true", help="编译后直接运行")
     ap.add_argument("--keep", action="store_true", help="保留中间文件")
-    ap.add_argument("--entry", default="_start", help="入口符号（默认 _start）")
+    ap.add_argument("--entry", default=None,
+                    help="入口符号（默认依次查找 _start、main、main_）")
     ap.add_argument("--arch", choices=("rv32i", "rv32im"), default="rv32i",
                     help="GCC 目标架构（默认 rv32i）")
+    ap.add_argument("--linux-syscalls", action="store_true",
+                    help="将 ecall 按 Linux RV32 ABI 编译为 BFSC1 输入输出")
     ap.add_argument("--max-steps", default="0",
                     help="运行时步数上限（默认 0，不限）")
     ap.add_argument("--ram-bytes", type=ram_size, default=None,
@@ -202,11 +227,12 @@ def main(argv: list[str]) -> int:
             bfc_path = None
 
         print(f"[1/4] gcc 编译 {src.name} → {s_path.name}", file=sys.stderr)
-        compile_c_to_asm(src, s_path, args.arch)
+        compile_c_to_asm(src, s_path, args.arch, args.linux_syscalls)
         print(f"[2/4] 汇编 → 镜像", file=sys.stderr)
         asm_to_image(s_path, bin_path, sym_path, args.entry)
         print(f"[3/4] RV32I → stage1", file=sys.stderr)
-        image_to_stage1(bin_path, sym_path, s1_path, args.entry, args.ram_bytes)
+        image_to_stage1(bin_path, sym_path, s1_path, args.entry, args.ram_bytes,
+                        args.linux_syscalls)
 
         if want_bfc:
             print(f"[4/4] stage1 → Brainfuck → .bfc (内存压缩)", file=sys.stderr)
@@ -232,14 +258,17 @@ def main(argv: list[str]) -> int:
             if bfbuild.needs_rebuild(runner):
                 # 正在运行的 Windows 可执行文件无法被替换，所以退到临时目录
                 # 编一份，避免拿到「旧构建 + 新语义」这种最难查的组合。
-                if not shutil.which("gcc"):
-                    print("请用宿主机 GCC 编译 stage0/bf_run.c（见 stage0/build.py）",
+                cc = os.environ.get("BFVMN_CC", "gcc")
+                if not shutil.which(cc):
+                    print("请用宿主机 C 编译器构建 bf_run（见 stage0/build.py）",
                           file=sys.stderr)
                     return 1
                 runner = tmpdir / "bf_run.exe"
-                bfbuild.build(runner, opt="-O3")
-            r = subprocess.run([str(runner), "--max-steps", args.max_steps,
-                                str(bfc_path if bfc_path else bf_path)])
+                bfbuild.build(runner, opt="-O3", stdout=sys.stderr)
+            cmd = [str(runner), "--max-steps", args.max_steps]
+            if args.linux_syscalls:
+                cmd.append("--linux-syscalls")
+            r = subprocess.run([*cmd, str(bfc_path if bfc_path else bf_path)])
             return r.returncode
         return 0
     finally:

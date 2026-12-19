@@ -26,6 +26,9 @@ BF-it/
 Thumbs.db
 .DS_Store
 
+# 工作记忆数据
+.workbuddy/
+
 # 临时
 *.tmp
 *.log

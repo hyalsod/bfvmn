@@ -47,13 +47,14 @@ def needs_rebuild(out: Path) -> bool:
     if not out.exists():
         return True
     t = out.stat().st_mtime
-    return any(s.stat().st_mtime > t for s in sources() if s.exists())
+    return any(s.stat().st_mtime > t for s in [*sources(), HERE / "linux_syscalls.h"]
+               if s.exists())
 
 
-def build(out: Path = DEFAULT_OUT, opt: str = "-O2") -> Path:
+def build(out: Path = DEFAULT_OUT, opt: str = "-O2", *, stdout=None) -> Path:
     """编译并返回产物路径；失败抛 CalledProcessError。"""
     out.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(compile_argv(out, opt), check=True)
+    subprocess.run(compile_argv(out, opt), check=True, stdout=stdout)
     return out
 
 

@@ -50,6 +50,7 @@ import json
 import struct
 import sys
 from pathlib import Path
+from linux_syscalls import LinuxSyscallsMixin
 
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
@@ -365,7 +366,7 @@ class Emit:
 # =========================================================================== #
 # RV32I → stage1 编译器
 # =========================================================================== #
-class RV32Compiler:
+class RV32Compiler(LinuxSyscallsMixin):
     """把 RV32I 镜像编译成 stage1 程序。
 
     ## 结构
@@ -401,7 +402,9 @@ class RV32Compiler:
 
     def __init__(self, prog_image: bytes, symbols: dict, entry: int,
                  base: int = 0, max_steps_note: str = "",
-                 sections: dict | None = None, ram_bytes: int | None = None):
+                 sections: dict | None = None, ram_bytes: int | None = None,
+                 linux_syscalls: bool = False):
+        self.linux_syscalls = linux_syscalls
         self.image = prog_image
         self.symbols = symbols
         self.base = base
@@ -445,6 +448,8 @@ class RV32Compiler:
                     self.write_masks[word] = self.write_masks.get(word, 0) | mask
                 value = 0 if nobits else prog_image[addr - base]
                 self.memory_values[word] = self.memory_values.get(word, 0) | (value << shift)
+        if entry not in self.words:
+            raise LowerError(f"入口地址 0x{entry:08x} 不在可执行指令中")
         self.e = Emit()
         self.block_ids: dict[int, int] = {}
         self.blocks: list[tuple[int, list[int]]] = []   # (起始地址, 指令地址列表)
@@ -534,6 +539,10 @@ class RV32Compiler:
                       for i, addr in enumerate(addrs[:-1])
                       if decode(self.words[addr])['kind'] in ('load', 'store')
                       and self._mem_consts.get(addr) is None}
+            if self.linux_syscalls:
+                splits.update(addrs[i + 1] for _, addrs in self.blocks
+                              for i, addr in enumerate(addrs[:-1])
+                              if self.words[addr] == 0x00000073)
             if not splits - extra_leaders:
                 break
             extra_leaders.update(splits)
@@ -567,6 +576,8 @@ class RV32Compiler:
             self.gen_mem_service_guard(False)
         if 'store' in mem_services:
             self.gen_mem_service_guard(True)
+        if self.linux_syscalls:
+            self.gen_linux_service_guard()
         e.loop_close(e.RUN)
         return e.code()
 
@@ -598,6 +609,11 @@ class RV32Compiler:
         start, addrs = self.blocks[bid]
         for idx, a in enumerate(addrs):
             d = decode(self.words[a])
+            if self.linux_syscalls and self.words[a] == 0x00000073:
+                if idx != len(addrs) - 1:
+                    raise LowerError("Linux ecall 必须位于基本块末尾")
+                self.gen_linux_call(a + 4)
+                return
             if d["kind"] in ("load", "store"):
                 ca = self.mem_addr_const(bid, idx)
                 if ca is not None:
@@ -760,13 +776,14 @@ class RV32Compiler:
                              f"（kind={k}）")
 
     def halt(self) -> None:
-        """结束程序：把 RUN 清零，让最外层分发循环退出。
-
-        `z1` 会先 `at(RUN)` 再清零，之后**不留任何移动指令**，
-        保证清零作用在 RUN 本身上。
-        """
-        self.e.at(0, self.e.RUN)
-        self.e.raw("z1")
+        """结束程序；Linux 模式经 exit(a0) 返回状态。"""
+        if self.linux_syscalls:
+            # Returning from the entry point has the same status as exit(a0).
+            self.e.setc(self.e.reg(17), 93)
+            self.e.setc(self.e.NEXT, len(self.blocks) + 3)
+        else:
+            self.e.at(0, self.e.RUN)
+            self.e.raw("z1")
 
     def set_next(self, target_addr: int) -> None:
         """NEXT = 目标地址所属块号。"""
@@ -1129,7 +1146,8 @@ class RV32Compiler:
         e.setc(e.MEM_RETURN, resume if resume is not None else len(self.blocks) + 2)
         e.setc(e.NEXT, len(self.blocks) + int(store))
 
-    def _select_mapped_word(self, store: bool, writable_only: bool = False) -> None:
+    def _select_mapped_word(self, store: bool, writable_only: bool = False,
+                            check: str | None = None) -> None:
         """按 MEM_ADDR 的字地址选择映射；未映射读取为零，写入无效。
 
         选择树在运行时按地址分支，代码只生成一次。每个叶子仍检查
@@ -1140,12 +1158,28 @@ class RV32Compiler:
         e.shr(e.INDEX, 2)
         if not store:
             e.zero(e.MEM_WORD)
-        addresses = sorted(self.memory_cells if store or writable_only else self.memory_values)
+        masks = self.write_masks if check == "write" else self.read_masks
+        addresses = sorted(masks if check else
+                           self.memory_cells if store or writable_only else self.memory_values)
 
         def emit_leaf(addr: int) -> None:
             e.eq_const(e.INDEX, addr >> 2, e.T4, e.T5)
             e.loop_open(e.T4)
             e.zero(e.T4)
+            if check:
+                mask = masks[addr]
+                if mask == MASK32:
+                    e.setc(self.SC_VALID, 1)
+                else:
+                    for lane in range(4):
+                        if mask & (0xff << (8 * lane)):
+                            e.copy(e.T6, e.MEM_ADDR)
+                            e.at(0, e.T6)
+                            e.raw(f"A1#3 X1#{lane} L1#1")
+                            e.loop_open(e.T6)
+                            e.zero(e.T6)
+                            e.setc(self.SC_VALID, 1)
+                            e.loop_close(e.T6)
             if store:
                 cell = self.memory_cells[addr]
                 mask = self.write_masks[addr]

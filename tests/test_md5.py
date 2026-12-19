@@ -10,6 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'stage0'))
 sys.path.insert(0, str(ROOT / 'stage1'))
 sys.path.insert(0, str(ROOT / 'stage2'))
 import compiler
@@ -44,7 +45,6 @@ class DigestTest(unittest.TestCase):
     @unittest.skipUnless(os.getenv('BFVMN_MD5_BF') == '1', 'large generated BF')
     def test_bf(self):
         runner, bf = self.tmp / 'runner.exe', self.tmp / 'prog.bf'
-        sys.path.insert(0, str(ROOT / 'stage0'))
         import build as bfbuild
         bfbuild.build(runner, opt='-O3')
         compiler.stage1_to_bf(self.tmp / 'prog.s1', bf)
@@ -52,6 +52,23 @@ class DigestTest(unittest.TestCase):
             with self.subTest(line=line):
                 result = subprocess.run([runner, bf], input=line + b'\n', check=True,
                                         stdout=subprocess.PIPE, timeout=600)
+                self.assertEqual(result.stdout, hashlib.md5(line).hexdigest().encode() + b'\n')
+
+    @unittest.skipUnless(os.getenv('BFVMN_MD5_BF') == '1', 'large generated BF')
+    def test_bf_linux_syscalls(self):
+        import build as bfbuild
+        runner = bfbuild.ensure()
+        program = self.tmp / 'linux-md5.bfc'
+        result = subprocess.run([sys.executable, '-X', 'utf8', str(ROOT / 'compiler.py'),
+                                 str(ROOT / 'examples/md5.c'), '--linux-syscalls', '-o', str(program)],
+                                capture_output=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf8', 'replace'))
+        for line in (b'', b'abc', b'a' * 64):
+            with self.subTest(line=line):
+                result = subprocess.run([str(runner), '--quiet', '--linux-syscalls', '--max-steps',
+                                         '1000000000000', str(program)], input=line + b'\n',
+                                        capture_output=True, timeout=600)
+                self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, hashlib.md5(line).hexdigest().encode() + b'\n')
 
 

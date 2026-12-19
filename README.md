@@ -104,6 +104,9 @@ python compiler.py demo.c --entry main_ --ram-bytes 4096 --run
 `--keep` 保留中间文件（`.s` / `.bin` / `.sym.json` / `.s1`），便于逐层验证。  
 编译日志和运行统计走 stderr。`--max-steps` 限制 BF 步数，默认 0 不限。
 
+省略 `--entry` 时依次查找 `_start`、`main`、`main_`。找不到入口或入口不在
+可执行代码中时编译会报错；也可用 `--entry NAME` 显式指定。
+
 ### 解释器
 
 `--run` 会在 `build/bf_run.exe` 缺失或比源文件旧时自动构建。也可手动构建后  
@@ -278,6 +281,8 @@ python tests/run_all.py
 | 项目状态与代码规模                    | [STATUS.md](STATUS.md)                 |
 
 ## 当前边界
+
+Linux 系统调用模式、支持的调用和 BF 输入输出协议见 [SYSCALLS.md](SYSCALLS.md)。
 
 `.data*`、`.sdata*`、`.bss*`、`.sbss*` 按镜像地址提供可写存储，BSS 初始为零；  
 代码和只读节可读取。栈和工作区默认 256 字节，可用 `--ram-bytes` 调整（至少  

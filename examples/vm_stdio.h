@@ -2,6 +2,20 @@
 #define VM_STDIO_H
 #include <stdarg.h>
 
+#if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+#include "linux_syscall.h"
+
+/* The VM reserves byte zero for EOF. Treat read errors as EOF as well. */
+static inline int vm_getbyte(void) {
+    unsigned char ch;
+    return linux_read(0, &ch, 1) == 1 ? ch : 0;
+}
+
+static inline void vm_putbyte(int byte) {
+    unsigned char ch = (unsigned char)byte;
+    linux_write(1, &ch, 1);
+}
+#else
 /* The VM reserves byte zero for EOF. */
 static inline int vm_getbyte(void) {
     register int ch asm("a0");
@@ -15,6 +29,7 @@ static inline void vm_putbyte(int byte) {
     register int service asm("a7") = 2;
     asm volatile("ecall" : : "r"(ch), "r"(service) : "memory");
 }
+#endif
 
 /* Freestanding printf subset: literals, %%, %s and %c. */
 static int printf(const char *fmt, ...) {

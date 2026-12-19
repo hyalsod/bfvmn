@@ -1182,6 +1182,8 @@ static int ib_getc(FILE *in)
     return c == EOF ? -1 : c;
 }
 
+#include "linux_syscalls.h"
+
 /* ==========================================================================
  * 8. 磁带快照（--snapshot-every / --snapshot-dir）
  * ========================================================================== */
@@ -3031,6 +3033,7 @@ typedef struct {
     int64_t min_addr;      /* 到达过的最小地址 */
     int64_t max_addr;      /* 到达过的最大地址 */
     StopReason stop;
+    int guest_exited, guest_status;
     double run_seconds;
 } RunStats;
 
@@ -3076,6 +3079,8 @@ typedef struct {
     int stats_json;
     int check_only;
     int allow_negative;
+    int linux_syscalls;
+    int trace_syscalls;
     int heatmap_all;           /* --heatmap：默认在 <程序名>_heatmap/ 写三张 */
     int pixel;                 /* 1 = 启用像素视图 */
     int pixel_window;
@@ -3137,6 +3142,9 @@ static void usage(FILE *f)
         "                        at exit write raw heatmap counts as TSV\n"
         "                        (sections for enabled heatmaps)\n"
         "      --stats-json      print run statistics as JSON on stderr\n"
+        "      --linux-syscalls  enable the BFSC1 Linux RV32 syscall transport\n"
+        "      --trace-syscalls  print BFSC1 requests and replies to stderr\n"
+        "                        (requires --linux-syscalls; also with --quiet)\n"
         "      --quiet           suppress human-readable statistics (--stats-json\n"
         "                        still emits its JSON line when explicitly given)\n"
         "      --check           parse + validate only (no execution);\n"
@@ -3253,6 +3261,14 @@ static void parse_args(int argc, char **argv, Config *cfg)
         }
         if (strcmp(arg, "--quiet") == 0) {
             cfg->quiet = 1;
+            continue;
+        }
+        if (strcmp(arg, "--linux-syscalls") == 0) {
+            cfg->linux_syscalls = 1;
+            continue;
+        }
+        if (strcmp(arg, "--trace-syscalls") == 0) {
+            cfg->trace_syscalls = 1;
             continue;
         }
         if (strcmp(arg, "--stats-json") == 0) {
@@ -3467,6 +3483,12 @@ static void parse_args(int argc, char **argv, Config *cfg)
     }
 
     /* 像素视图：尺寸和「往哪儿看」都必须明确 */
+    if (cfg->trace_syscalls && !cfg->linux_syscalls) {
+        die(1, "--trace-syscalls requires --linux-syscalls");
+    }
+    if (cfg->pixel && cfg->linux_syscalls) {
+        die(1, "--linux-syscalls cannot be combined with pixel input");
+    }
     if (cfg->pixel) {
         if (cfg->pixel_cols <= 0 || cfg->pixel_rows <= 0) {
             die(1,
@@ -3578,8 +3600,10 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
     uint64_t *h_pdiff = NULL;
     int64_t h_lo = 0;
     int rc = 0;
+    LinuxIO linux_io;
 
     memset(st, 0, sizeof(*st));
+    if (cfg->linux_syscalls) linux_io_init(&linux_io, cfg->trace_syscalls);
     st->min_addr = 0;
     st->max_addr = 0;
 
@@ -3801,14 +3825,19 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
             break;
         }
         case OP_OUT:
-            if (ob->len == IO_BUF_SIZE) {
-                if (ob_flush(ob) != 0) {
+            if (cfg->linux_syscalls) {
+                if (linux_io_out(&linux_io, ob, in, mem[off]) != 0) {
                     st->stop = STOP_IO;
                     goto stop_loop;
                 }
+            } else {
+                if (ob->len == IO_BUF_SIZE && ob_flush(ob) != 0) {
+                    st->stop = STOP_IO;
+                    goto stop_loop;
+                }
+                ob->buf[ob->len++] = mem[off];
+                ob->total++;
             }
-            ob->buf[ob->len++] = mem[off];
-            ob->total++;
             if (prof != NULL) {
                 HEAT_OP();
                 HEAT_TOUCH(1);
@@ -3827,7 +3856,15 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
              * 等输入期间继续泵消息，窗口不会变成「未响应」。
              * 没开窗口时它内部直接退回 ib_getc，行为完全不变。
              */
-            int ch = pixel_getc(pix, in);
+            /* A BF input can block. Publish pending output before waiting,
+               including prompts without a newline and redirected stdout. */
+            if (ob->len && ob_flush(ob) != 0) {
+                st->stop = STOP_IO;
+                goto stop_loop;
+            }
+            int ch = cfg->linux_syscalls && linux_io.reply_pos < linux_io.reply_len
+                         ? (unsigned char)linux_io.reply[linux_io.reply_pos++]
+                         : pixel_getc(pix, in);
             mem[off] = (unsigned char)((ch < 0) ? 0 : ch);
             if (prof != NULL) {
                 HEAT_OP();
@@ -3911,6 +3948,11 @@ static int run_program(const Config *cfg, const Op *ops, size_t n_ops, Tape *tap
     st->stop = STOP_NORMAL;
 
 stop_loop:
+    if (cfg->linux_syscalls) {
+        st->guest_exited = linux_io.exited;
+        st->guest_status = linux_io.exit_status;
+        linux_io_close(&linux_io);
+    }
     st->run_seconds = now_seconds() - t0;
 
     /*
@@ -4185,6 +4227,9 @@ int main(int argc, char **argv)
 #endif
 
     parse_args(argc, argv, &cfg);
+#ifdef _WIN32
+    if (cfg.linux_syscalls) _setmode(_fileno(stderr), _O_BINARY);
+#endif
 
     memset(&heat, 0, sizeof(heat));
     if (cfg.heat_code != NULL || cfg.heat_mem != NULL || cfg.heat_ptr != NULL) {
@@ -4208,7 +4253,7 @@ int main(int argc, char **argv)
 
     /* 自动识别 .bf / .bfc（按魔数），两条路都走同一份扫描与折叠代码 */
     src_open(&src, blob.data, blob.size);
-    if (src.is_bfc) {
+    if (src.is_bfc && !(cfg.linux_syscalls && cfg.quiet)) {
         fprintf(stderr, "[bf_run] format    : compressed (.bfc), %llu bytes on disk\n",
                 (unsigned long long)blob.size);
     }
@@ -4308,6 +4353,9 @@ int main(int argc, char **argv)
             die(1, "cannot open input file '%s': %s", cfg.input_path, strerror(errno));
         }
     }
+    /* Linux syscall read uses the underlying descriptor. Keep stdio from
+       reading ahead if a BF program also uses a plain ',' instruction. */
+    if (cfg.linux_syscalls) setvbuf(inf, NULL, _IONBF, 0);
 
     ob.f = outf;
     ob.buf = (unsigned char *)xmalloc(IO_BUF_SIZE);
@@ -4363,6 +4411,7 @@ int main(int argc, char **argv)
     /* ---- 执行 ---- */
     exit_code = run_program(&cfg, ops, pi.n_ops, &tape, &ob, inf, &st, snap_p, pix_p,
                             heat_p);
+    if (exit_code == 0 && st.guest_exited) exit_code = st.guest_status;
 
     /* ---- 收尾：刷新输出 ---- */
     if (ob_flush(&ob) != 0 && exit_code == 0) {
