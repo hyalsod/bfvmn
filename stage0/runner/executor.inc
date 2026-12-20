@@ -82,6 +82,9 @@ static int run_program_fast(const Config *cfg, Op *ops, size_t n_ops,
     uint64_t max_steps = cfg->max_steps == 0 ? UINT64_MAX : cfg->max_steps;
     LoopCache *cache = NULL;
     LoopResult *pending = NULL;
+    JitProgram native = {0};
+    JitChunks chunks = {0};
+    uint64_t jit_entries = 0;
     size_t pending_end = 0;
     int rc = 0;
 
@@ -105,8 +108,63 @@ static int run_program_fast(const Config *cfg, Op *ops, size_t n_ops,
     int64_t lower = cfg->allow_negative ? lo : 0;
     int64_t upper = tape->hi;
     t0 = now_seconds();
-
+    if (cfg->fast && cfg->max_steps == 0 && n_ops <= 100000) {
+        if (cfg->fold) {
+            /* Classify nested loops from the inside out before emitting code. */
+            for (size_t i = n_ops; i > 0; --i) {
+                Op *ip = &ops[i - 1];
+                if (ip->op == OP_JZ && ip->kind == LOOP_UNCLASSIFIED) {
+                    ip->kind = LOOP_NORMAL;
+                    classify_loop(ip, (size_t)ip->v - (i - 1));
+                }
+            }
+            /* Discover cached loops before emitting native branches. */
+            for (size_t i = 0; i < n_ops; ++i) {
+                if (ops[i].op != OP_JZ || ops[i].kind != LOOP_NORMAL) continue;
+                size_t count = (size_t)ops[i].v - i;
+                if (count >= 12 && count <= LOOP_MAX_OPS)
+                    prepare_cache(&cache, ops + i, count);
+            }
+        }
+        (void)jit_compile_program(ops, n_ops, cache, &native);
+    } else if (cfg->fast && cfg->max_steps == 0 && cfg->fold) {
+        jit_chunks_init(&chunks, n_ops);
+    }
     while (pc < n_ops) {
+        JitEntryFn entry = NULL;
+        size_t jit_start = 0;
+        if (pending == NULL) {
+            if (native.entries != NULL) entry = native.entries[pc];
+            else if (chunks.items != NULL) {
+                entry = jit_chunks_entry(&chunks, pc);
+                jit_start = pc & ~(size_t)(JIT_CHUNK_OPS - 1);
+            }
+        }
+        if (entry == NULL && chunks.items != NULL && pending == NULL &&
+            cfg->fold && pc > 0) {
+            jit_chunks_touch(&chunks, ops, n_ops, pc, cfg->fold, &cache);
+            entry = jit_chunks_entry(&chunks, pc);
+            if (entry != NULL) jit_start = pc & ~(size_t)(JIT_CHUNK_OPS - 1);
+        }
+        if (entry != NULL) {
+            JitState state = {mem, off, tape->cap, lo, amin, amax, steps, lower};
+            ++jit_entries;
+            size_t resume = entry(&state);
+            off = state.off;
+            a = lo + (int64_t)off;
+            amin = state.min_addr;
+            amax = state.max_addr;
+            steps = state.steps;
+            if (resume == 0) {
+                if (native.entries != NULL) pc = n_ops;
+                else {
+                    pc = jit_start + JIT_CHUNK_OPS;
+                    if (pc > n_ops) pc = n_ops;
+                }
+                continue;
+            }
+            pc = jit_start + resume - 1;
+        }
         const Op *ip = &ops[pc];
         uint64_t cost = 1;
         switch ((int)ip->op) {
@@ -182,6 +240,16 @@ static int run_program_fast(const Config *cfg, Op *ops, size_t n_ops,
         }
         case OP_JZ:
         loop_start: {
+            if (ip->kind == LOOP_UNCLASSIFIED) {
+                Op *mutable_ip = &ops[pc];
+                mutable_ip->kind = LOOP_NORMAL;
+                classify_loop(mutable_ip, (size_t)mutable_ip->v - pc);
+            }
+            if (chunks.items != NULL && pending == NULL &&
+                jit_chunks_entry(&chunks, pc) == NULL) {
+                jit_chunks_touch(&chunks, ops, n_ops, pc, cfg->fold, &cache);
+                if (jit_chunks_entry(&chunks, pc) != NULL) continue;
+            }
             unsigned char *cell = mem + off;
             unsigned x = *cell;
             uint64_t budget = max_steps - steps;
@@ -222,6 +290,10 @@ static int run_program_fast(const Config *cfg, Op *ops, size_t n_ops,
             } else if (ip->kind == LOOP_CACHED && pending == NULL) {
                 cost = cached_loop(cache, ip, cell, amin - a, amax - a, steps, budget, &pending);
                 if (pending != NULL) pending_end = end;
+            } else if (ip->kind == LOOP_WALK && budget) {
+                cost = run_walk_loop(&cache->shapes[ip->aux].walk, mem, &off, &a,
+                                     amin, amax, budget);
+                if (mem[off]) end = pc + 1;
             } else if (ip->kind == LOOP_SCAN) {
                 /* [>] / [<] 等搜索：只跨过已访问区间中完整的迭代。 */
                 int64_t d = ip[1].v;
@@ -247,9 +319,31 @@ static int run_program_fast(const Config *cfg, Op *ops, size_t n_ops,
             if (mem[off] != 0) {
                 size_t open = (size_t)ip->v - 1;
                 size_t count = pc + 1 - open;
+                if (chunks.items != NULL && pending == NULL)
+                    jit_chunks_touch(&chunks, ops, n_ops, open + 1, cfg->fold, &cache);
                 if (count >= 12 && count <= LOOP_MAX_OPS &&
                     ops[open].kind == LOOP_NORMAL && cfg->fold) {
                     prepare_cache(&cache, ops + open, count);
+                }
+                if (ops[open].kind == LOOP_CACHED) {
+                    const LoopShape *shape = &cache->shapes[ops[open].aux];
+                    if (shape->byte_loop.kind != BYTE_LOOP_NONE &&
+                        shape->low >= amin - a && shape->high <= amax - a) {
+                        /* The back edge skips the opening bracket. Its one
+                         * command replaces the entry counted by the helper. */
+                        uint64_t tail = run_byte_loop(&shape->byte_loop, mem + off,
+                                                      max_steps - steps);
+                        if (tail) {
+                            ++pc;
+                            cost = tail;
+                            break;
+                        }
+                    }
+                } else if (ops[open].kind == LOOP_WALK && steps < max_steps) {
+                    cost = run_walk_loop(&cache->shapes[ops[open].aux].walk, mem, &off, &a,
+                                         amin, amax, max_steps - steps);
+                    pc = mem[off] ? open + 1 : pc + 1;
+                    break;
                 }
                 pc = open + 1;
             } else {
@@ -269,7 +363,7 @@ static int run_program_fast(const Config *cfg, Op *ops, size_t n_ops,
             goto fast_stop;
         }
         dispatched++;
-        if (cost > max_steps - steps) {
+        if (max_steps != UINT64_MAX && cost > max_steps - steps) {
             steps = max_steps;
             st->stop = STOP_LIMIT;
             goto fast_stop;
@@ -279,7 +373,12 @@ static int run_program_fast(const Config *cfg, Op *ops, size_t n_ops,
     st->stop = STOP_NORMAL;
 
 fast_stop:
+    st->jit_chunks = chunks.compiled + (native.entries != NULL ? 1u : 0u);
+    st->jit_code_bytes = chunks.code_bytes + native.code_size;
+    st->jit_entries = jit_entries;
+    jit_chunks_destroy(&chunks);
     free(cache);
+    jit_program_destroy(&native);
     st->steps = steps;
     st->dispatched = dispatched;
     st->min_addr = amin;

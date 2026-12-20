@@ -14,6 +14,7 @@ typedef enum {
 typedef struct {
     uint64_t steps;        /* 步数（逐字符语义，与折叠无关） */
     uint64_t dispatched;   /* 实际派发的折叠操作数 */
+    uint64_t jit_chunks, jit_code_bytes, jit_entries;
     uint64_t snapshots;    /* 已写出的磁带快照张数 */
     uint64_t pixel_frames; /* 已渲染的像素帧数 */
     int64_t min_addr;      /* 到达过的最小地址 */
@@ -63,6 +64,7 @@ typedef struct {
     size_t heat_width;         /* 热力图每行格数；0 = 自动≈正方形 */
     size_t max_tape;           /* 0 = 不限制 */
     int fold;                  /* 1 = 折叠（默认） */
+    int fast;                  /* --fast：允许热循环 JIT，禁用扩展观测功能 */
     int quiet;
     int stats_json;
     int check_only;
@@ -96,6 +98,7 @@ static void usage(FILE *f)
         "      --max-tape N      tape span limit in bytes (default 67108864 = 1<<26, 0 = unlimited)\n"
         "      --allow-negative  let the data pointer go below address 0 (tape grows left)\n"
         "      --no-fold         disable run-length folding of + - > < (same steps, slower)\n"
+        "      --fast            enable x86-64 JIT; disallows snapshots, pixel, and heatmaps\n"
         "      --dump-tape FILE  at exit write tape cells [min..max] as raw bytes to FILE\n"
         "      --snapshot-every N\n"
         "                        every N tape-write ops (executed + - , characters,\n"
@@ -251,6 +254,10 @@ static void parse_args(int argc, char **argv, Config *cfg)
         }
         if (strcmp(arg, "--no-fold") == 0) {
             cfg->fold = 0;
+            continue;
+        }
+        if (strcmp(arg, "--fast") == 0) {
+            cfg->fast = 1;
             continue;
         }
         if (strcmp(arg, "--quiet") == 0) {
@@ -532,6 +539,13 @@ static void parse_args(int argc, char **argv, Config *cfg)
     }
     if (cfg->heat_region_data != NULL && cfg->heat_region_data[0] == '\0') {
         die(1, "--heatmap-region-data path must not be empty");
+    }
+    if (cfg->fast &&
+        (cfg->snapshot_dir != NULL || cfg->pixel || cfg->heatmap_all ||
+         cfg->heat_code != NULL || cfg->heat_mem != NULL || cfg->heat_ptr != NULL ||
+         cfg->heat_data != NULL || cfg->heat_region_map != NULL ||
+         cfg->heat_region_data != NULL)) {
+        die(1, "--fast cannot be combined with snapshots, pixel, or heatmap options");
     }
 }
 

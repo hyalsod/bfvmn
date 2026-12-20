@@ -90,6 +90,7 @@ static void print_stats(const Config *cfg, const ParseInfo *pi, const RunStats *
                 "\"min_addr\":%lld,\"max_addr\":%lld,\"tape_span\":%llu,"
                 "\"tape_capacity\":%llu,\"output_bytes\":%llu,\"snapshots\":%llu,"
                 "\"pixel_frames\":%llu,"
+                "\"jit_chunks\":%llu,\"jit_code_bytes\":%llu,\"jit_entries\":%llu,"
                 "\"load_seconds\":%.6f,\"parse_seconds\":%.6f,\"run_seconds\":%.6f,"
                 "\"wall_seconds\":%.6f,"
                 "\"steps_per_second\":%.0f,\"stop\":\"%s\"}\n",
@@ -100,7 +101,9 @@ static void print_stats(const Config *cfg, const ParseInfo *pi, const RunStats *
                 (unsigned long long)(st->max_addr - st->min_addr + 1),
                 (unsigned long long)tape->cap, (unsigned long long)out_bytes,
                 (unsigned long long)st->snapshots,
-                (unsigned long long)st->pixel_frames, load_seconds, parse_seconds,
+                (unsigned long long)st->pixel_frames,
+                (unsigned long long)st->jit_chunks, (unsigned long long)st->jit_code_bytes,
+                (unsigned long long)st->jit_entries, load_seconds, parse_seconds,
                 st->run_seconds, wall, rate,
                 st->stop == STOP_NORMAL
                     ? "normal"
@@ -125,6 +128,10 @@ static void print_stats(const Config *cfg, const ParseInfo *pi, const RunStats *
             (unsigned long long)(st->max_addr - st->min_addr + 1),
             (unsigned long long)tape->cap);
     fprintf(stderr, "[bf_run] output    : %llu bytes\n", (unsigned long long)out_bytes);
+    if (cfg->fast)
+        fprintf(stderr, "[bf_run] jit       : %llu chunks, %llu bytes, %llu entries\n",
+                (unsigned long long)st->jit_chunks, (unsigned long long)st->jit_code_bytes,
+                (unsigned long long)st->jit_entries);
     if (cfg->snapshot_dir != NULL) {
         fprintf(stderr, "[bf_run] snapshots : %llu files in '%s' (every %llu write ops)\n",
                 (unsigned long long)st->snapshots, cfg->snapshot_dir,

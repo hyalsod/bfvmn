@@ -188,7 +188,7 @@ static void blob_free(Blob *b)
  * 格式见文件头第六节：整份 BF 文本直接过一遍 LZMA（7-Zip 的 LZMA1），
  * 没有中间编码层。
  *
- * 加载就是一次 LZMA 解压：得到原始 BF 文本，之后走与 .bf 完全相同的路径。
+ * 小程序一次性解压，大程序在两遍解析中分块解压。
  * 相比早先的 LZ4 版本，压缩产物从约 1.3% 降到约 0.2%；编码端是 Python
  * 标准库 lzma 流式写入，解码端是 7-Zip LZMA SDK。
  */
@@ -196,11 +196,13 @@ static void blob_free(Blob *b)
 #define BFC_HEADER_SIZE 24
 #define BFC_PROPS_OFFSET 16
 
-/* 两遍解析共享一份只读源码。普通文件借用 Blob，压缩文件持有解压缓冲。 */
+/* 两遍解析使用同一份文本，或分别读取同一份压缩数据。 */
 typedef struct {
     const unsigned char *data;
     size_t size;
     unsigned char *decoded;
+    const unsigned char *packed;
+    size_t packed_size;
 } Src;
 
 /* 判断一段字节是不是 .bfc（按魔数 + 版本，不看扩展名） */
@@ -257,6 +259,12 @@ static const char *bfc_decode(Src *src, const unsigned char *data, size_t size)
         return NULL;
     }
 
+    if (want > UINT64_C(128) * 1024 * 1024) {
+        src->packed = data;
+        src->packed_size = size;
+        src->size = (size_t)want;
+        return NULL;
+    }
     text = (unsigned char *)xmalloc((size_t)want);
     dest_len = (SizeT)want;
     src_len = (SizeT)(size - BFC_HEADER_SIZE);
@@ -310,10 +318,9 @@ static const unsigned char command[256] = {
 };
 
 static inline int32_t read_run(const unsigned char *data, size_t size, size_t *pos,
-                               unsigned char c)
+                               unsigned char c, size_t count)
 {
     size_t i = *pos;
-    size_t count = 1;
     while (i < size && count < INT32_MAX) {
         if (data[i] != c) {
             if (command[data[i]]) break;
@@ -338,6 +345,82 @@ static inline int32_t read_run(const unsigned char *data, size_t size, size_t *p
     }
     *pos = i;
     return (int32_t)count;
+}
+
+/* Large compressed programs are parsed in two bounded-memory LZMA passes. */
+typedef struct {
+    const unsigned char *data;
+    unsigned char *buf;
+    size_t pos, end, base, size;
+    size_t packed_pos;
+    int error;
+    CLzmaDec decoder;
+} SrcReader;
+
+static void reader_init(SrcReader *r, const Src *s)
+{
+    memset(r, 0, sizeof(*r));
+    r->data = s->data;
+    r->end = r->size = s->size;
+    if (s->packed == NULL) return;
+    r->packed_pos = BFC_HEADER_SIZE;
+    r->end = 0;
+    LzmaDec_Construct(&r->decoder);
+    if (LzmaDec_Allocate(&r->decoder, s->packed + BFC_PROPS_OFFSET, 5,
+                         &bfc_lzma_allocator) != SZ_OK) {
+        r->error = 1;
+        return;
+    }
+    LzmaDec_Init(&r->decoder);
+    r->buf = (unsigned char *)xmalloc(1u << 20);
+    r->data = r->buf;
+}
+
+static void reader_free(SrcReader *r, const Src *s)
+{
+    if (s->packed != NULL) LzmaDec_Free(&r->decoder, &bfc_lzma_allocator);
+    free(r->buf);
+}
+
+static int reader_refill(SrcReader *r, const Src *s)
+{
+    SizeT available, dest, expected;
+    ELzmaStatus status;
+    int final;
+    if (r->error || r->base + r->end == r->size) return 0;
+    r->base += r->end;
+    r->pos = r->end = 0;
+    expected = r->size - r->base;
+    final = expected <= (1u << 20);
+    if (!final) expected = 1u << 20;
+    dest = expected;
+    available = s->packed_size - r->packed_pos;
+    if (LzmaDec_DecodeToBuf(&r->decoder, r->buf, &dest, s->packed + r->packed_pos,
+                            &available, final ? LZMA_FINISH_END : LZMA_FINISH_ANY,
+                            &status) != SZ_OK || dest != expected ||
+        (final && status != LZMA_STATUS_FINISHED_WITH_MARK &&
+         status != LZMA_STATUS_MAYBE_FINISHED_WITHOUT_MARK)) {
+        r->error = 1;
+        return 0;
+    }
+    r->packed_pos += available;
+    r->end = dest;
+    return 1;
+}
+
+static inline int reader_ready(SrcReader *r, const Src *s)
+{
+    return r->pos < r->end || (s->packed != NULL && reader_refill(r, s));
+}
+
+static int32_t reader_run(SrcReader *r, const Src *s, unsigned char c)
+{
+    int32_t count = 1;
+    do {
+        count = read_run(r->data, r->end, &r->pos, c, count);
+        if (r->pos < r->end || count == INT32_MAX) break;
+    } while (s->packed != NULL && reader_refill(r, s));
+    return count;
 }
 
 typedef struct {
@@ -371,18 +454,19 @@ static int scan_program(const Src *s, int fold, ParseInfo *pi)
     size_t stack_cap = 0;
     size_t stack_len = 0;
     int stack_ok = 1;       /* 栈分配失败后退化为「只数深度、不记位置」 */
-    size_t pos = 0;
+    SrcReader reader;
 
     memset(pi, 0, sizeof(*pi));
-    while (pos < s->size) {
-        size_t i = pos;
-        unsigned char c = s->data[pos++];
+    reader_init(&reader, s);
+    while (reader_ready(&reader, s)) {
+        size_t i = reader.base + reader.pos;
+        unsigned char c = reader.data[reader.pos++];
         switch (c) {
         case '+':
         case '-':
         case '>':
         case '<':
-            n_cmd += fold ? read_run(s->data, s->size, &pos, c) : 1;
+            n_cmd += fold ? reader_run(&reader, s, c) : 1;
             n_ops++;
             break;
 
@@ -432,6 +516,7 @@ static int scan_program(const Src *s, int fold, ParseInfo *pi)
                     pi->n_ops = n_ops;
                     pi->max_depth = max_depth;
                     free(stack);
+                    reader_free(&reader, s);
                     return -1;
                 }
                 depth--;
@@ -445,6 +530,11 @@ static int scan_program(const Src *s, int fold, ParseInfo *pi)
             /* 注释字符：不参与折叠、也不打断 run */
             break;
         }
+    }
+    reader_free(&reader, s);
+    if (reader.error) {
+        free(stack);
+        return -2;
     }
 
     pi->n_cmd = n_cmd;
@@ -474,7 +564,7 @@ static int scan_program(const Src *s, int fold, ParseInfo *pi)
 
 enum {
     LOOP_NORMAL, LOOP_CLEAR, LOOP_LINEAR, LOOP_EVEN, LOOP_WIDE, LOOP_IF_CLEAR, LOOP_SCAN,
-    LOOP_CACHED, LOOP_UNCACHED
+    LOOP_CACHED, LOOP_UNCACHED, LOOP_WALK, LOOP_UNCLASSIFIED
 };
 
 /* 线性循环只含移动和加减，结束时回到起点。若起点每轮增量 d 为奇数，
@@ -572,9 +662,10 @@ static void build_program(const Src *s, int fold, Op *ops, size_t n_ops,
 {
     size_t o = 0;
     size_t sp = 0;
-    size_t pos = 0;
-    while (pos < s->size) {
-        unsigned char c = s->data[pos++];
+    SrcReader reader;
+    reader_init(&reader, s);
+    while (reader_ready(&reader, s)) {
+        unsigned char c = reader.data[reader.pos++];
         int32_t len = 1;
         Op op = {0};
         switch (c) {
@@ -582,7 +673,7 @@ static void build_program(const Src *s, int fold, Op *ops, size_t n_ops,
         case '-':
         case '>':
         case '<':
-            if (fold) len = read_run(s->data, s->size, &pos, c);
+            if (fold) len = reader_run(&reader, s, c);
             op.v = (c == '+' || c == '>') ? len : -len;
             op.op = (c == '+' || c == '-') ? OP_ADD : OP_MOVE;
             break;
@@ -613,6 +704,8 @@ static void build_program(const Src *s, int fold, Op *ops, size_t n_ops,
             classify_loop(ops + open, o - open);
         }
     }
+    reader_free(&reader, s);
+    if (reader.error) die(2, "corrupt .bfc stream during program build");
 
     /* 自检：两遍的折叠规则必须给出完全一致的尺寸，否则内存已经越界了 */
     if (o != n_ops) {
@@ -622,4 +715,93 @@ static void build_program(const Src *s, int fold, Op *ops, size_t n_ops,
     if (sp != 0) {
         die(2, "internal error: bracket stack not empty after build");
     }
+}
+
+/* The fast path for large uncompressed sources emits and validates in one
+ * pass. Capacity is only an estimate; bracket positions are indices so an
+ * expanding operation array cannot invalidate them. */
+static int build_program_single_pass(const Src *s, Op **out, ParseInfo *pi)
+{
+    typedef struct { int32_t op; size_t byte; } Open;
+    size_t cap = s->size / 4 + 1, used = 0, pos = 0;
+    size_t depth = 0, stack_cap = 0;
+    Open *stack = NULL;
+    if (cap > INT32_MAX) cap = INT32_MAX;
+    if (cap > SIZE_MAX / sizeof(Op)) die(1, "program too large");
+    Op *ops = (Op *)xmalloc(cap * sizeof(*ops));
+    memset(pi, 0, sizeof(*pi));
+    while (pos < s->size) {
+        size_t byte = pos;
+        unsigned char c = s->data[pos++];
+        if (!command[c]) continue;
+        int32_t len = 1;
+        if (c == '+' || c == '-' || c == '>' || c == '<')
+            len = read_run(s->data, s->size, &pos, c, 1);
+        if (used == INT32_MAX) die(1, "program too large: more than INT32_MAX operations");
+        if (used == cap) {
+            size_t next = cap > INT32_MAX / 2 ? INT32_MAX : cap * 2;
+            if (next > SIZE_MAX / sizeof(*ops)) die(1, "program too large");
+            Op *grown = (Op *)realloc(ops, next * sizeof(*ops));
+            if (grown == NULL) die(1, "out of memory growing program");
+            ops = grown;
+            cap = next;
+        }
+        Op op = {0};
+        pi->n_cmd += (size_t)len;
+        switch (c) {
+        case '+': case '-': case '>': case '<':
+            op.op = (c == '+' || c == '-') ? OP_ADD : OP_MOVE;
+            op.v = (c == '+' || c == '>') ? len : -len;
+            break;
+        case '.': op.op = OP_OUT; break;
+        case ',': op.op = OP_IN; break;
+        case '[':
+            if (depth == stack_cap) {
+                size_t next = stack_cap ? stack_cap * 2 : 256;
+                if (next <= stack_cap || next > SIZE_MAX / sizeof(*stack))
+                    die(1, "bracket stack too large");
+                Open *grown = (Open *)realloc(stack, next * sizeof(*stack));
+                if (grown == NULL) die(1, "out of memory growing bracket stack");
+                stack = grown;
+                stack_cap = next;
+            }
+            stack[depth].op = (int32_t)used;
+            stack[depth++].byte = byte;
+            if ((int64_t)depth > pi->max_depth) pi->max_depth = (int64_t)depth;
+            op.op = OP_JZ;
+            op.kind = LOOP_UNCLASSIFIED;
+            break;
+        case ']':
+            if (!depth) {
+                pi->err_ch = c; pi->err_pos = byte; pi->err_cmd = pi->n_cmd - 1;
+                pi->err_known = 1; pi->n_ops = used + 1;
+                free(stack); free(ops);
+                return -1;
+            }
+            op.op = OP_JNZ;
+            op.v = stack[--depth].op + 1;
+            ops[op.v - 1].v = (int32_t)(used + 1);
+            break;
+        }
+        ops[used++] = op;
+        if (op.op == OP_JNZ) {
+            size_t open = (size_t)op.v - 1;
+            size_t count = used - open;
+            if (count <= 16) {
+                ops[open].kind = LOOP_NORMAL;
+                classify_loop(ops + open, count);
+            }
+        }
+    }
+    pi->n_ops = used;
+    if (depth) {
+        pi->err_ch = '['; pi->err_known = 1; pi->err_cmd = (size_t)-1;
+        pi->err_pos = stack[depth - 1].byte;
+        free(stack); free(ops);
+        return -1;
+    }
+    free(stack);
+    pi->balanced = 1;
+    *out = ops;
+    return 0;
 }

@@ -314,7 +314,11 @@
 #include "runner/pixel.inc"
 #include "runner/heatmap.inc"
 #include "runner/config.inc"
+#include "runner/byte_loops.inc"
+#include "runner/walk_loops.inc"
 #include "runner/loop_cache.inc"
+#include "runner/jit.inc"
+#include "runner/jit_chunks.inc"
 #include "runner/executor.inc"
 #include "runner/reporting.inc"
 
@@ -341,6 +345,8 @@ int main(int argc, char **argv)
     double t_parse0;
     double load_seconds;
     double parse_seconds;
+    int scan_status;
+    int single_pass = 0;
     int exit_code = 0;
 
 #ifdef _WIN32
@@ -392,8 +398,15 @@ int main(int argc, char **argv)
 
     /* ---- 第一遍：统计 + 校验括号 ---- */
     t_parse0 = now_seconds();
-    if (scan_program(&src, cfg.fold, &pi) != 0) {
-        report_bracket_error(&pi);
+    single_pass = cfg.fast && cfg.fold && !cfg.check_only && heat_p == NULL &&
+                  src.packed == NULL && src.size >= (1u << 20);
+    if (single_pass)
+        scan_status = build_program_single_pass(&src, &ops, &pi);
+    else
+        scan_status = scan_program(&src, cfg.fold, &pi);
+    if (scan_status != 0) {
+        if (scan_status == -2) fprintf(stderr, "[bf_run] parse error: corrupt .bfc stream\n");
+        else report_bracket_error(&pi);
         free(src.decoded);
         blob_free(&blob);
         return 2;
@@ -417,10 +430,10 @@ int main(int argc, char **argv)
     }
 
     /* ---- 第二遍：发射操作 + 跳转表 ---- */
-    if (pi.n_ops > 0) {
+    if (!single_pass && pi.n_ops > 0) {
         ops = (Op *)xmalloc(pi.n_ops * sizeof(Op));
     }
-    if (pi.max_depth > 0) {
+    if (!single_pass && pi.max_depth > 0) {
         bstack = (int32_t *)xmalloc((size_t)pi.max_depth * sizeof(int32_t));
     }
     heat.n_ops = pi.n_ops;
@@ -434,7 +447,7 @@ int main(int argc, char **argv)
             }
         }
     }
-    build_program(&src, cfg.fold, ops, pi.n_ops, bstack, heat.op_len);
+    if (!single_pass) build_program(&src, cfg.fold, ops, pi.n_ops, bstack, heat.op_len);
     if (bstack != NULL) {
         free(bstack);
         bstack = NULL;

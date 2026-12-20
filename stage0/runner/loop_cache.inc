@@ -3,7 +3,7 @@
 #define LOOP_MAX_OPS 128
 #define LOOP_MAX_CELLS 8
 #define LOOP_SHAPES 1024
-#define LOOP_RESULT_BITS 14
+#define LOOP_RESULT_BITS 16
 #define LOOP_RESULTS (1u << LOOP_RESULT_BITS)
 
 typedef struct {
@@ -12,6 +12,8 @@ typedef struct {
     int16_t low, high;
     int16_t offsets[LOOP_MAX_CELLS];
     unsigned cells;
+    ByteLoop byte_loop;
+    WalkLoop walk;
 } LoopShape;
 
 typedef struct {
@@ -32,6 +34,8 @@ static void prepare_cache(LoopCache **cache, Op *ip, size_t count)
     int16_t stack[LOOP_MAX_OPS];
     size_t depth = 0;
     int64_t pos = 0;
+    int unbalanced = 0;
+    int too_many_cells = 0;
     uint32_t hash = 0;
     ip->kind = LOOP_UNCACHED;
     for (size_t j = 0; j < count; ++j) {
@@ -41,19 +45,28 @@ static void prepare_cache(LoopCache **cache, Op *ip, size_t count)
         if (op->op == OP_ADD || op->op == OP_MOVE) hash = hash * 31u + (uint32_t)op->v;
         if (op->op == OP_MOVE) {
             pos += op->v;
-            if (pos < INT16_MIN || pos > INT16_MAX) return;
-            if (pos < shape.low) shape.low = (int16_t)pos;
-            if (pos > shape.high) shape.high = (int16_t)pos;
+            if (pos < INT16_MIN || pos > INT16_MAX) too_many_cells = 1;
+            else {
+                if (pos < shape.low) shape.low = (int16_t)pos;
+                if (pos > shape.high) shape.high = (int16_t)pos;
+            }
             continue;
         }
         if (op->op == OP_JZ) stack[depth++] = (int16_t)pos;
-        if (op->op == OP_JNZ && stack[--depth] != pos) return;
+        if (op->op == OP_JNZ && stack[--depth] != pos) unbalanced = 1;
+        if (too_many_cells) continue;
         unsigned k = 0;
         while (k < shape.cells && shape.offsets[k] != pos) ++k;
         if (k == shape.cells) {
-            if (k == LOOP_MAX_CELLS) return;
-            shape.offsets[shape.cells++] = (int16_t)pos;
+            if (k == LOOP_MAX_CELLS) too_many_cells = 1;
+            else shape.offsets[shape.cells++] = (int16_t)pos;
         }
+    }
+    int walking = pos && decode_walk_loop(ip, count, &shape.walk);
+    if (!walking && too_many_cells) return;
+    if (!walking && unbalanced) {
+        if (!decode_byte_loop(ip, count, &shape.byte_loop) || shape.low == INT16_MIN) return;
+        --shape.low; /* The second branch can reach one cell below its nominal path. */
     }
     if (*cache == NULL) {
         *cache = (LoopCache *)calloc(1, sizeof(LoopCache));
@@ -74,7 +87,7 @@ static void prepare_cache(LoopCache **cache, Op *ip, size_t count)
                 saved->code[j].v != ip[j].v) return;
         }
     }
-    ip->kind = LOOP_CACHED;
+    ip->kind = walking ? LOOP_WALK : LOOP_CACHED;
     ip->aux = (uint16_t)slot;
 }
 
@@ -94,6 +107,8 @@ static uint64_t cached_loop(LoopCache *cache, const Op *ip, unsigned char *cell,
 {
     const LoopShape *shape = &cache->shapes[ip->aux];
     if (shape->low < left || shape->high > right) return 0;
+    if (shape->byte_loop.kind != BYTE_LOOP_NONE)
+        return run_byte_loop(&shape->byte_loop, cell, budget);
     uint64_t input = loop_cells(shape, cell);
     uint64_t hash = (input + ip->aux) * UINT64_C(11400714819323198485);
     LoopResult *entry = &cache->results[hash >> (64 - LOOP_RESULT_BITS)];
