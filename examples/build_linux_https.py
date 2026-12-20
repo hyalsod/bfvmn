@@ -63,12 +63,16 @@ def main():
     parser.add_argument("ca", type=Path, help="trusted root certificate in DER format")
     parser.add_argument("--port", type=int, default=443)
     parser.add_argument("--path", default="/")
+    parser.add_argument("--rsa-progress", type=int, default=1,
+                        help="report every N RSA exponent windows (0: start/finish only)")
     parser.add_argument("-o", "--output", type=Path, default=Path("build/https.bfc"))
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9.-]{1,253}", args.host):
         parser.error("host must be an ASCII DNS name")
     if not 1 <= args.port <= 65535 or not re.fullmatch(r"/[!-~]{0,2047}", args.path) or "#" in args.path:
         parser.error("expected a TCP port and a percent-encoded request path")
+    if args.rsa_progress < 0:
+        parser.error("--rsa-progress must be non-negative")
     if args.ca.stat().st_size > 8192:
         parser.error("expected a single DER certificate of at most 8192 bytes")
     ca = args.ca.read_bytes()
@@ -85,7 +89,8 @@ def main():
         write_target(work / "https_target.h", args, ca)
         flags = [str(gcc), "-march=rv32im", "-mabi=ilp32", "-Os", "-ffreestanding",
                  "-ffunction-sections", "-fdata-sections", "-mno-relax", "-msmall-data-limit=0",
-                 "-DBR_USE_URANDOM=0", "-DBR_USE_UNIX_TIME=0", "-I", str(work),
+                 "-DBR_USE_URANDOM=0", "-DBR_USE_UNIX_TIME=0",
+                 f"-DHTTPS_RSA_PROGRESS_INTERVAL={args.rsa_progress}", "-I", str(work),
                  "-I", str(bearssl / "inc"), "-I", str(bearssl / "src")]
 
         def build_object(item):
@@ -96,7 +101,11 @@ def main():
 
         print("Building the RV32 guest and BearSSL", flush=True)
         with ThreadPoolExecutor(max_workers=6) as pool:
-            objects = list(pool.map(build_object, enumerate([ROOT / "examples/linux_https.c", *sources])))
+            objects = list(pool.map(build_object, enumerate([
+                ROOT / "examples/linux_https.c",
+                ROOT / "examples/https_rsa_debug.c",
+                *sources,
+            ])))
         script = work / "image.ld"
         script.write_text("""PHDRS { ro PT_LOAD FLAGS(5); rw PT_LOAD FLAGS(6); }
 SECTIONS {

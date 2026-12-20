@@ -30,6 +30,12 @@ static br_x509_decoder_context ca_decoder;
 static unsigned char ca_dn[1024];
 static size_t ca_dn_len;
 
+static void debug_write(const void *ctx, const char *data, size_t len)
+{
+    (void)ctx;
+    fwrite(data, 1, len, stderr);
+}
+
 static void append_dn(void *unused, const void *data, size_t len)
 {
     (void)unused;
@@ -198,6 +204,8 @@ static int https_get(const char *host, const char *port, const char *target,
     unsigned char records[BR_SSL_BUFSIZE_MONO];
     br_ssl_client_context client;
     br_x509_minimal_context verifier;
+    HttpsDebugX509 debug_x509;
+    HttpsDebugCrypto debug_crypto;
     br_sslio_context io;
     char request[4096];
     Socket fd;
@@ -214,6 +222,9 @@ static int https_get(const char *host, const char *port, const char *target,
     }
 
     configure_tls(&client, &verifier, ca);
+    configure_debug_x509(&debug_x509, &verifier, debug_write, NULL);
+    configure_debug_crypto(&debug_crypto, &client, &verifier, debug_write, NULL);
+    br_ssl_engine_set_x509(&client.eng, &debug_x509.vtable);
     br_x509_minimal_set_time(&verifier, (uint32_t)(now / 86400) + 719528u,
                             (uint32_t)(now % 86400));
     br_ssl_engine_set_buffer(&client.eng, records, sizeof(records), 0);

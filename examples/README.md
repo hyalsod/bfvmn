@@ -455,9 +455,30 @@ python examples/build_linux_https.py path/to/bearssl-0.6 www.bearssl.org $addres
 响应通过 `Content-Length` 或 TLS 的认证关闭定界。HTTP 重定向作为响应返回。
 示例运行耗时主要取决于客体执行 TLS 所需的运算。
 建议使用当前源码构建 runner，较大的 `.bfc` 会分块解压并解析。
+不要在客体里给这类连接设置很短的真实时间 socket 超时：Brainfuck 中的证书验证和
+密钥交换可能需要数分钟，过短的 `SO_RCVTIMEO` 会在协议本身仍然正确时中断握手。
 
 本地端到端测试使用 Python `cryptography` 临时签发证书。将 `BFVMN_BEARSSL` 设为
 BearSSL 源码路径后运行 `python tests/test_linux_https.py`。
+
+`examples/run_guest_https.py` 启动本地 TLS 1.2 测试服务器、运行客体并核对完整响应。
+客户端通过 stdout 报告信任锚、证书链、RSA/ECDSA 验签、EC 点乘、连接、TLS 握手、
+请求发送和响应完成等阶段；每个耗时密码运算只在开始和结束各输出一行，避免逐轮输出
+拖慢客体。失败时还会打印 BearSSL 错误码，运行脚本会把这些调试行加 `guest:` 前缀显示。
+构建时可用 `--rsa-progress N` 控制 RSA 验签内部进度：每完成 N 个 RSA 指数窗口输出
+一行，默认 `1` 为每个窗口都输出；设为 `0` 则只保留验签开始/结束。该选项只适用于使用
+BearSSL 默认 i15 RSA 实现的构建，会增加相应输出开销。
+使用本地已经准备好的 BearSSL 源码和测试证书可一键重建并运行：
+
+```powershell
+python examples/run_guest_https.py --rebuild
+```
+
+运行已有的成功产物而不重建：
+
+```powershell
+python examples/run_guest_https.py
+```
 
 ### https_client.c —— 原生 TCP socket 客户端
 

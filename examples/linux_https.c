@@ -13,6 +13,41 @@ static unsigned char records[BR_SSL_BUFSIZE_MONO];
 static unsigned char io_buf[512];
 static size_t dn_size;
 
+static int write_all(int fd, const void *data, size_t len)
+{
+    const unsigned char *p = data;
+    while (len) {
+        long n = linux_write(fd, p, len);
+        if (n == -4) continue;
+        if (n <= 0) return 0;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 1;
+}
+
+#define DEBUG(text) write_all(1, text, sizeof(text) - 1)
+
+static void debug_number(unsigned value)
+{
+    char digits[10];
+    size_t pos = sizeof(digits);
+    do {
+        digits[--pos] = (char)('0' + value % 10u);
+        value /= 10u;
+    } while (value);
+    write_all(1, digits + pos, sizeof(digits) - pos);
+}
+
+static HttpsDebugX509 debug_x509;
+static HttpsDebugCrypto debug_crypto;
+
+static void debug_write(const void *ctx, const char *data, size_t len)
+{
+    (void)ctx;
+    write_all(1, data, len);
+}
+
 static void store_dn(void *unused, const void *data, size_t len)
 {
     (void)unused;
@@ -28,7 +63,19 @@ static int receive(void *ctx, unsigned char *data, size_t len)
 {
     int fd = *(const int *)ctx;
     long n;
+    DEBUG("https: TLS read request ");
+    debug_number((unsigned)len);
+    DEBUG(" bytes\n");
     do { n = linux_read(fd, data, len); } while (n == -4);
+    if (n > 0) {
+        DEBUG("https: TLS received ");
+        debug_number((unsigned)n);
+        DEBUG(" bytes, first byte ");
+        debug_number((unsigned)data[0]);
+        DEBUG("\n");
+    } else {
+        DEBUG("https: TLS receive failed\n");
+    }
     return n > 0 ? (int)n : -1;
 }
 
@@ -36,21 +83,12 @@ static int send_record(void *ctx, const unsigned char *data, size_t len)
 {
     int fd = *(const int *)ctx;
     long n;
+    DEBUG("https: TLS send ");
+    debug_number((unsigned)len);
+    DEBUG(" bytes\n");
     do { n = linux_send(fd, data, len, LINUX_MSG_NOSIGNAL); } while (n == -4);
+    if (n <= 0) DEBUG("https: TLS send failed\n");
     return n > 0 ? (int)n : -1;
-}
-
-static int write_all(int fd, const void *data, size_t len)
-{
-    const unsigned char *p = data;
-    while (len) {
-        long n = linux_write(fd, p, len);
-        if (n == -4) continue;
-        if (n <= 0) return 0;
-        p += n;
-        len -= (size_t)n;
-    }
-    return 1;
 }
 
 static int header_is(const char *label, size_t len)
@@ -132,44 +170,80 @@ int main_(void)
     };
     static unsigned char seed[32];
     static struct linux_timespec now;
-    static const struct linux_timeval_socket timeout = {30, 0};
     const br_x509_pkey *key;
     br_sslio_context io;
     int fd, ok;
 
+    DEBUG("https: decoding trust anchor\n");
     br_x509_decoder_init(&decoder, store_dn, NULL);
     br_x509_decoder_push(&decoder, https_ca_der, sizeof(https_ca_der));
     key = br_x509_decoder_get_pkey(&decoder);
-    if (!key || !br_x509_decoder_isCA(&decoder) || !dn_size || dn_size == sizeof(dn)) return 2;
+    if (!key || !br_x509_decoder_isCA(&decoder) || !dn_size || dn_size == sizeof(dn)) {
+        DEBUG("https: invalid CA certificate\n");
+        return 2;
+    }
+    DEBUG("https: trust anchor ready\n");
     trust.dn.data = dn;
     trust.dn.len = dn_size;
     trust.flags = BR_X509_TA_CA;
     trust.pkey = *key;
     if (linux_clock_gettime(LINUX_CLOCK_REALTIME, &now) != 0 || now.tv_sec < 0 ||
-        linux_getrandom(seed, sizeof(seed), 0) != sizeof(seed)) return 3;
+        linux_getrandom(seed, sizeof(seed), 0) != sizeof(seed)) {
+        DEBUG("https: clock or random source failed\n");
+        return 3;
+    }
+    DEBUG("https: clock and random ready\n");
 
+    DEBUG("https: creating socket\n");
     fd = (int)linux_socket(LINUX_AF_INET, LINUX_SOCK_STREAM, 0);
-    if (fd < 0) return 4;
+    if (fd < 0) {
+        DEBUG("https: socket creation failed\n");
+        return 4;
+    }
+    DEBUG("https: connecting\n");
     if (linux_connect(fd, &endpoint, sizeof(endpoint)) != 0) {
+        DEBUG("https: connect failed\n");
         linux_close(fd);
         return 4;
     }
-    if (linux_setsockopt(fd, LINUX_SOL_SOCKET, LINUX_SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-        linux_setsockopt(fd, LINUX_SOL_SOCKET, LINUX_SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
-        linux_close(fd);
-        return 4;
-    }
-
+    DEBUG("https: connected\n");
     configure_tls(&client, &verifier, &trust);
+    configure_debug_x509(&debug_x509, &verifier, debug_write, 0);
+    configure_debug_crypto(&debug_crypto, &client, &verifier, debug_write, 0);
+    br_ssl_engine_set_x509(&client.eng, &debug_x509.vtable);
     br_x509_minimal_set_time(&verifier, (uint32_t)now.tv_sec / 86400u + 719528u,
                             (uint32_t)now.tv_sec % 86400u);
     br_ssl_engine_set_buffer(&client.eng, records, sizeof(records), 0);
     br_ssl_engine_inject_entropy(&client.eng, seed, sizeof(seed));
     ok = br_ssl_client_reset(&client, HTTPS_HOST, 0);
     if (ok) {
+        DEBUG("https: TLS session ready\n");
         br_sslio_init(&io, &client.eng, receive, &fd, send_record, &fd);
-        ok = br_sslio_write_all(&io, HTTPS_REQUEST, sizeof(HTTPS_REQUEST) - 1) == 0 &&
-             br_sslio_flush(&io) == 0 && copy_response(&io);
+        DEBUG("https: writing HTTP request to TLS buffer\n");
+        ok = br_sslio_write_all(&io, HTTPS_REQUEST, sizeof(HTTPS_REQUEST) - 1) == 0;
+        if (ok) {
+            DEBUG("https: flushing TLS handshake and request\n");
+            ok = br_sslio_flush(&io) == 0;
+        }
+        if (ok) {
+            DEBUG("https: TLS handshake complete, request sent\n");
+            ok = copy_response(&io);
+            if (ok) DEBUG("https: response complete\n");
+            else DEBUG("https: response parsing or transfer failed, BearSSL error ");
+        } else {
+            DEBUG("https: TLS handshake or request failed, BearSSL error ");
+        }
+        if (!ok) {
+            DEBUG("https: TLS engine state ");
+            debug_number(br_ssl_engine_current_state(&client.eng));
+            DEBUG(", BearSSL error ");
+            debug_number((unsigned)br_ssl_engine_last_error(&client.eng));
+            DEBUG("\n");
+        }
+    } else {
+        DEBUG("https: TLS reset failed, BearSSL error ");
+        debug_number((unsigned)br_ssl_engine_last_error(&client.eng));
+        DEBUG("\n");
     }
     linux_close(fd);
     if (!ok) {
