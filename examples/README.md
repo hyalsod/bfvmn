@@ -433,7 +433,33 @@ python compiler.py examples/linux_http.c --entry main_ --linux-syscalls --run
 
 浏览器访问 [http://127.0.0.1:8080/](http://127.0.0.1:8080/)。
 
-### https_client.c —— 从 TCP socket 发起 HTTPS GET
+### linux_https.c —— 在 Brainfuck 客体中发起 HTTPS GET
+
+构建脚本把 BearSSL 和客户端链接为 RV32IM，然后沿项目的 stage1 后端生成 `.bfc`。
+客体通过现有 Linux RV32 `socket`、`connect`、`sendto` 和 `read` 调用访问 TCP，
+并使用宿主提供的系统时间和随机字节。TLS 握手、证书链和域名校验、HTTP 请求和响应处理均在客体执行。
+
+准备 BearSSL 0.6 源码、目标 IPv4 地址及对应的 DER 根证书。构建时填写 DNS 名称，
+程序用它发送 SNI、验证证书及设置 HTTP `Host`。这是编译时指定目标的 HTTP/1.0 GET 客户端。
+
+```powershell
+python stage0/build.py
+$address = Resolve-DnsName www.bearssl.org -Type A |
+    Where-Object IPAddress | Select-Object -First 1 -ExpandProperty IPAddress
+Invoke-WebRequest https://letsencrypt.org/certs/isrgrootx1.der -OutFile build/isrgrootx1.der
+python examples/build_linux_https.py path/to/bearssl-0.6 www.bearssl.org $address build/isrgrootx1.der
+.\build\bf_run.exe --linux-syscalls --quiet build/https.bfc
+```
+
+可用 `--port` 和 `--path` 指定端口和请求路径。输出包含状态行、响应头和二进制正文。
+响应通过 `Content-Length` 或 TLS 的认证关闭定界。HTTP 重定向作为响应返回。
+示例运行耗时主要取决于客体执行 TLS 所需的运算。
+建议使用当前源码构建 runner，较大的 `.bfc` 会分块解压并解析。
+
+本地端到端测试使用 Python `cryptography` 临时签发证书。将 `BFVMN_BEARSSL` 设为
+BearSSL 源码路径后运行 `python tests/test_linux_https.py`。
+
+### https_client.c —— 原生 TCP socket 客户端
 
 这是独立的原生示例。客户端解析域名后调用 `socket` 和 `connect`，通过 `send` 和
 `recv` 给 BearSSL 提供 TCP 字节流。BearSSL 在进程内完成 TLS 1.2、SNI 和证书验证。

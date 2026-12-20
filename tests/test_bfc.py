@@ -139,6 +139,26 @@ class TestBfcRoundTrip(unittest.TestCase):
 
 @unittest.skipUnless(BF_RUN.parent.exists(), "需要 build 目录")
 class TestBfcExecutes(unittest.TestCase):
+    def test_large_stream_reads_folded_run_across_chunks(self):
+        compressor = bfc.Compressor()
+        compressor.write(b"[")
+        chunk = b">" * (1 << 20)
+        for _ in range(129):
+            compressor.write(chunk)
+        compressor.write(b"]+.")
+        with tempfile.TemporaryDirectory() as td:
+            program = Path(td) / "large.bfc"
+            blob = compressor.finish()
+            program.write_bytes(blob)
+            result = subprocess.run([str(BF_RUN), "--quiet", str(program)],
+                                    capture_output=True, timeout=60)
+            self.assertEqual((result.returncode, result.stdout), (0, b"\x01"), result.stderr)
+            program.write_bytes(blob[:-10])
+            result = subprocess.run([str(BF_RUN), "--check", str(program)],
+                                    capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"corrupt .bfc", result.stderr)
+
     """bf_run 执行 .bfc 与执行 .bf 必须完全等价。"""
 
     def _compare(self, name: str, src: str):

@@ -20,17 +20,19 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
+import re
 
 MASK32 = 0xFFFFFFFF
 
 # 带「#立即数」或「@绝对下标」后缀的操作符（§2 §4）
 _IMM_OPS = set("kabAOXMDEGHILJ")
 # 支持操作数形态的指令（含二元 + 传送）
-_OPERAND_OPS = _IMM_OPS | set("qr&|^*duestcwx")
+_OPERAND_OPS = _IMM_OPS | set("qr&|^*duestcwxfF")
 # 带「=字节下标」后缀的操作符（§5）
 _LANE_OPS = set("pP")
 # 普通一字指令的操作符（§1.1 §3）
-_PLAIN_OPS = set("+-<>[].,qr&|^*duest~ghinzcwx")
+_PLAIN_OPS = set("+-<>[]{}.,qr&|^*duest~ghinzcwx")
+_WORD_DATA = re.compile(r"Y([123])@([0-9]+):([0-9a-fA-F]+)")
 
 
 class S1Error(Exception):
@@ -50,7 +52,7 @@ class Ins:
 def _read_literal(src: str, i: int, line: int) -> tuple[int, int]:
     """读 `#` 之后的字面量：十进制（默认）、0x 十六进制、0b 二进制。
 
-    返回 (值, 新下标)。值不做 32 位截断，由调用方处理。
+    返回 (值, 新下标)。十六进制和二进制值的截断或范围检查由调用方处理。
     """
     n = len(src)
     if i + 1 < n and src[i] == "0" and src[i + 1] in "xX":
@@ -92,6 +94,14 @@ def parse(src: str) -> list[Ins]:
             continue
         if ch in " \t\r":
             i += 1; continue
+        if ch == "Y":
+            data = _WORD_DATA.match(src, i)
+            if data is None or len(data[3]) % 8:
+                raise S1Error(f"第 {line} 行：无效的字数据段")
+            ins.append(Ins(ch, int(data[1]) - 1, (int(data[2]), bytes.fromhex(data[3])),
+                           "data", line))
+            i = data.end()
+            continue
         if ch not in _PLAIN_OPS and ch not in _OPERAND_OPS and ch not in _LANE_OPS:
             raise S1Error(f"第 {line} 行：未定义字符 {ch!r}")
         i += 1
@@ -100,7 +110,12 @@ def parse(src: str) -> list[Ins]:
         tape = int(src[i]) - 1
         i += 1
 
-        if ch in _LANE_OPS:                 # pN=j / PN=j
+        if ch in "><" and i + 1 < n and src[i] == "#" and src[i + 1].isdigit():
+            count, i = _read_literal(src, i + 1, line)
+            if count > MASK32:
+                raise S1Error(f"第 {line} 行：移动格数超过 32 位")
+            ins.append(Ins(ch, tape, count, "imm", line))
+        elif ch in _LANE_OPS:               # pN=j / PN=j
             if i >= n or src[i] != "=":
                 raise S1Error(f"第 {line} 行：{ch}{tape+1} 后应为 '='")
             i += 1
@@ -129,17 +144,17 @@ def parse(src: str) -> list[Ins]:
 
     stack: list[int] = []
     for idx, it in enumerate(ins):
-        if it.op == "[":
+        if it.op in "[{":
             stack.append(idx)
-        elif it.op == "]":
-            if not stack:
-                raise S1Error(f"第 {it.pos} 行：多余的 ']'")
+        elif it.op in "]}":
+            if not stack or ins[stack[-1]].op != ("[" if it.op == "]" else "{"):
+                raise S1Error(f"第 {it.pos} 行：括号 {it.op!r} 没有匹配的开头")
             o = stack.pop()
             ins[o].match = idx
             it.match = o
     if stack:
         bad = ins[stack[-1]]
-        raise S1Error(f"第 {bad.pos} 行：'{bad.op}{bad.tape+1}' 没有匹配的 ']'")
+        raise S1Error(f"第 {bad.pos} 行：'{bad.op}{bad.tape+1}' 没有匹配的结束括号")
     return ins
 
 
@@ -172,7 +187,7 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
         if p < 0:
             raise S1Error(f"步 {steps}：磁带{t+1} 指针 < 0")
         if p + 1 >= len(T[t]):                       # 需要 P 和 P+1
-            T[t].extend([0] * max(len(T[t]), 64))
+            T[t].extend([0] * max(len(T[t]), 64, p + 2 - len(T[t])))
         return p
 
     while pc < n:
@@ -189,18 +204,18 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
         elif op == "-":
             p = cur(t); tp[p] = (tp[p] - 1) & MASK32
         elif op == ">":
-            P[t] += 1
+            P[t] += 1 if it.arg is None else it.arg
         elif op == "<":
-            if P[t] == 0:
-                raise S1Error(f"步 {steps}：磁带{t+1} 在 0 处 '<'")
-            P[t] -= 1
-        elif op == "[":
+            P[t] -= 1 if it.arg is None else it.arg
+            if P[t] < 0:
+                raise S1Error(f"步 {steps}：磁带{t+1} 向左移动越界")
+        elif op in "[{":
             p = cur(t)
-            if tp[p] == 0:
+            if (tp[p] if op == "[" else tp[p] & 255) == 0:
                 pc = it.match
-        elif op == "]":
+        elif op in "]}":
             p = cur(t)
-            if tp[p] != 0:
+            if (tp[p] if op == "]" else tp[p] & 255) != 0:
                 pc = it.match
         elif op == ".":
             p = cur(t); out.append(tp[p] & 0xFF)
@@ -287,6 +302,24 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
                 tp[p + 1] = tp[p]
         elif op == "x":
             p = cur(t); tp[p], tp[p + 1] = tp[p + 1], tp[p]
+        elif op == "Y":
+            start, data = it.arg
+            cells = [int.from_bytes(data[i:i + 4], "little") for i in range(0, len(data), 4)]
+            end = start + len(cells)
+            if end > len(tp):
+                tp.extend([0] * (end - len(tp)))
+            tp[start:end] = cells
+        elif op in "fF":
+            if it.form != "abs" or it.arg < 256:
+                raise S1Error(f"第 {it.pos} 行：间接访存基址至少为 256")
+            p = cur(t)
+            target = it.arg + (tp[p] & 65535)
+            if target >= len(tp):
+                tp.extend([0] * (target + 1 - len(tp)))
+            if op == "f":
+                tp[p + 1] = tp[target]
+            else:
+                tp[target] = tp[p + 1]
 
         # ---- §4 立即数 ----
         elif op in _IMM_OPS:

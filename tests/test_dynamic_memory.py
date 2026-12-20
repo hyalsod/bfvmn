@@ -182,6 +182,18 @@ main:
         self.assertEqual(tape[11], 0x12345600)  # bytes at the start of RAM
         self.assertEqual(tape[12], asm.image[0] << 8)
 
+    def test_paged_ram_aligned_and_cross_page(self):
+        self.compare('''
+main:
+    li t0, 0x100fc
+    li a0, 0x12345678
+    sw a0, 0(t0)
+    lw a1, 0(t0)
+    sw a0, 3(t0)
+    lw a2, 3(t0)
+    ret
+''', ram_bytes=4096, brainfuck=True)
+
     def test_static_invalid_access_and_size(self):
         asm = assemble('main: lw a0,-196(sp)\nret\n')
         with self.assertRaises(LowerError):

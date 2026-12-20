@@ -41,6 +41,12 @@ class RuntimeOpsMixin:
         """
         assert len(T) >= 6 and len(set(T)) >= 6
         n, p, q, half, tmp, sp = T[0], T[1], T[2], T[3], T[4], T[5]
+        if (p, q) == (n + 1, n + 2):
+            self.clear(n).clear(sp).ncopy(src, n, sp)
+            for bit in bits:
+                self.halve_byte(n, p, q, half, bit)
+                self.move_val(half, n)
+            return self
         for i in range(8):
             self.clear(bits[i])
         self.clear(n)
@@ -250,19 +256,14 @@ class RuntimeOpsMixin:
             self.dec(ltf)
             self.setv(lt, 1)
             self.at(ltf).raw("]")
-            # eq = NOT(a[j]<b[j]) AND NOT(b[j]<a[j])
-            self.lt_var(a[j], b[j], ltf, inner)
-            self.clear(eq)
-            self.setv(eq, 1)
-            self.at(ltf).raw("[")
-            self.dec(ltf)
-            self.clear(eq)
-            self.at(ltf).raw("]")
-            self.lt_var(b[j], a[j], ltf, inner)
-            self.at(ltf).raw("[")
-            self.dec(ltf)
-            self.clear(eq)
-            self.at(ltf).raw("]")
+            if j:
+                # Equality of two bytes is equality of their modular difference to zero.
+                self.clear(inner[0]).clear(inner[1])
+                self.ncopy(a[j], inner[0], sp)
+                self.ncopy(b[j], inner[1], sp)
+                self.b_sub(inner[0], inner[1])
+                self.iszero(inner[0], eq, sp)
+                self.clear(inner[0])
             self.at(g).raw("]")
             self.clear(g)
         for j in range(4):
@@ -304,15 +305,18 @@ class RuntimeOpsMixin:
         self.w_copy(sh, a, sp)              # sh = a
         for j in range(4):
             self.clear(acc[j])              # acc = 0
-        for i in range(32):
-            # bitf = b 的第 i 位
-            self._get_bit32(b, i, bitf, wt[2:16])   # 需 10 格
-            self.at(bitf).raw("[")
-            self.dec(bitf)
-            self.w_add_var(acc, sh, wt, keep_src=True)
-            self.at(bitf).raw("]")
-            self.clear(bitf)
-            self.w_shl_const(sh, 1, wt[:16])   # w_shl_const 需要 16 格
+        count, pending = wt[20], wt[21]
+        work = wt[:20]
+        for byte in b:
+            self.clear(pending).ncopy(byte, pending, sp)
+            self.setv(count, 8)
+            self.loop(count).dec(count)
+            self._div2(pending, work, remainder=bitf)
+            self.loop(bitf).dec(bitf)
+            self.w_add_var(acc, sh, work, keep_src=True)
+            self.endloop(bitf)
+            self.w_shl_const(sh, 1, work)
+            self.endloop(count)
         self.w_copy(out, acc, sp)
         for j in range(4):
             self.clear(acc[j])

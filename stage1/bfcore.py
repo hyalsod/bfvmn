@@ -259,6 +259,37 @@ class BF:
     def endloop(self, p: int) -> "BF":
         return self.at(p).raw("]")
 
+    def decrement_pair(self, left: int, flag: int, join: int, right: int,
+                       exhausted: int, result: int) -> "BF":
+        """Subtract right from left until a byte is exhausted.
+
+        The two brackets converge at a zero byte beside left, so the
+        nonzero test leaves left in place. Requires consecutive left, flag
+        and join cells. The result is set only if right outlasts left.
+        """
+        assert (flag, join) == (left + 1, left + 2)
+        self.clear(join)
+        self.loop(right).dec(right).setv(flag, 1)
+        self.loop(left).dec(left).clear(flag).endloop(flag)
+        self.at(join).raw("[")
+        self.pos = flag
+        self.clear(flag).clear(right).setv(exhausted, result).endloop(join)
+        self.endloop(right)
+        return self
+
+    def halve_byte(self, value: int, flag: int, join: int, half: int,
+                   odd: int) -> "BF":
+        """Consume a byte two units at a time, leaving its quotient and remainder."""
+        assert (flag, join) == (value + 1, value + 2)
+        self.clear(join).clear(half).clear(odd)
+        self.loop(value).dec(value).setv(flag, 1)
+        self.loop(value).dec(value).inc(half).clear(flag).endloop(flag)
+        self.at(join).raw("[")
+        self.pos = flag
+        self.clear(flag).inc(odd).endloop(join)
+        self.endloop(value)
+        return self
+
     def input(self, p: int) -> "BF":
         return self.at(p).raw(",")
 

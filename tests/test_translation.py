@@ -11,8 +11,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'stage1'))
 
-from ref_s1 import run
-from s1_to_bf import Translator, bytes_of, translate
+from ref_s1 import S1Error, run
+from s1_to_bf import LowerError, Translator, bytes_of, translate
 
 
 class StreamingTranslationTest(unittest.TestCase):
@@ -97,6 +97,29 @@ class TranslationTest(unittest.TestCase):
 
     def test_large_shift(self):
         self.check_translation('k1#1 G1#32 k2#2 H2#33 k3#0x80000000 I3#32')
+
+    def test_counted_pointer_moves(self):
+        source = 'k1#2 [1 >1#57 a1#6 <1#57 -1 ]1 >1#0 >1#57 c2@0 .1 >2# comment\n'
+        self.check_translation(source)
+        self.assertEqual(run('>2#257 k2#42 <2#257 c2@257 .2', tape0=2).out, b'*')
+        with self.assertRaises(S1Error):
+            run('>3#1 <3#2')
+        with self.assertRaises(LowerError):
+            translate('>3#1 <3#2')
+
+    def test_indexed_word_read_write(self):
+        self.check_translation(
+            '>1#259 k1#0x12345678 <1#259 k1#3 f1@256 '
+            '>1 c2@0 X1#0x01010101 <1 F1@256 k1#0 f1@256 >1 .1 '
+            '<1 k1#3 f1@256 >1 .1 <1 k1#3 f1@256 >1 .1')
+
+    def test_indexed_word_moves_carry_between_slots(self):
+        self.check_translation(
+            '>2#577 k2#0x87654321 <2#577 k2#321 f2@256 >2 .2 '
+            'k2#0xbadc0ffe <2 F2@256 f2@256 >2 .2')
+
+    def test_word_data_does_not_move_the_stage1_pointer(self):
+        self.check_translation('>3 Y3@0:01020304aabbccdd .3 <3 .3')
 
     def test_mul_in_loop(self):
         self.check_translation('k1#2 k2#3 >2 k2#7 <2 [1 *2@1 -1 ]1 .2')

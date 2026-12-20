@@ -909,7 +909,7 @@ class LinuxSyscallsMixin:
         e.setc(e.MEM_RETURN, target if target is not None else len(self.blocks) + 2)
         e.setc(e.NEXT, len(self.blocks) + 3)
 
-    def gen_linux_service_guard(self):
+    def gen_linux_service_guard(self, syscall_numbers):
         e = self.e
         e.eq_const(e.NEXT, len(self.blocks) + 3, e.GUARD, e.T5)
         e.loop_open(e.GUARD)
@@ -921,7 +921,11 @@ class LinuxSyscallsMixin:
         e.setc(self.OUT_KIND, 0)
         e.zero(self.SO_MODE)
         e.setc(self.EXIT_FLAG, 0)
-        descs = sorted(LINUX_SYSCALLS, key=lambda d: d["nr"])
+        descs = sorted((d for d in LINUX_SYSCALLS
+                        if syscall_numbers is None or d["nr"] in syscall_numbers),
+                       key=lambda d: d["nr"])
+        has_messages = any(d["output"] is not None and d["output"].kind == "message"
+                           for d in descs)
 
         def emit_nr_range(lo, hi):
             if hi - lo == 1:
@@ -942,10 +946,13 @@ class LinuxSyscallsMixin:
         with self.sc_if(self.SC_MATCH):
             e.setc(self.SC_OK, 1)
             e.setc(self.SC_RESULT, -14)  # EFAULT during preparation
-            with self.sc_lt(self.SO_MODE, 4):
+            if has_messages:
+                with self.sc_lt(self.SO_MODE, 4):
+                    self.sc_engine()
+                with self.sc_lt(self.SO_MODE, 4, invert=True):
+                    self._sc_msg_engine()
+            else:
                 self.sc_engine()
-            with self.sc_lt(self.SO_MODE, 4, invert=True):
-                self._sc_msg_engine()
 
         e.copy(e.reg(10), self.SC_RESULT)
         e.copy(e.NEXT, e.MEM_RETURN)

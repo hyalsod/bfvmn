@@ -1347,9 +1347,16 @@ static void sc_now_realtime(int64_t *sec, long *nsec)
 static void sc_now_monotonic(int64_t *sec, long *nsec)
 {
 #ifdef _WIN32
-    ULONGLONG ms = GetTickCount64();
-    *sec = (int64_t)(ms / 1000ULL);
-    *nsec = (long)((ms % 1000ULL) * 1000000ULL);
+    LARGE_INTEGER ticks, frequency;
+    if (QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&ticks)) {
+        *sec = ticks.QuadPart / frequency.QuadPart;
+        *nsec = (long)((ticks.QuadPart % frequency.QuadPart) * 1000000000.0 /
+                       frequency.QuadPart);
+    } else {
+        ULONGLONG ms = GetTickCount64();
+        *sec = (int64_t)(ms / 1000ULL);
+        *nsec = (long)((ms % 1000ULL) * 1000000ULL);
+    }
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) { *sec = 0; *nsec = 0; }
@@ -1357,11 +1364,8 @@ static void sc_now_monotonic(int64_t *sec, long *nsec)
 #endif
 }
 
-static uint64_t sc_xorshift_state;
-
-static void sc_random_fill(unsigned char *buf, size_t n)
+static int sc_random_fill(unsigned char *buf, size_t n)
 {
-    size_t i;
 #ifdef _WIN32
     typedef BOOLEAN(WINAPI *ScRtlGenRandomFn)(PVOID, ULONG);
     static ScRtlGenRandomFn fn;
@@ -1371,7 +1375,7 @@ static void sc_random_fill(unsigned char *buf, size_t n)
         tried = 1;
         if (mod) *(void **)(&fn) = (void *)GetProcAddress(mod, "SystemFunction036");
     }
-    if (fn && fn(buf, (ULONG)n)) return;
+    return fn && fn(buf, (ULONG)n) ? 0 : -1;
 #else
     {
         int fd = open("/dev/urandom", O_RDONLY);
@@ -1379,29 +1383,16 @@ static void sc_random_fill(unsigned char *buf, size_t n)
             size_t got = 0;
             while (got < n) {
                 ssize_t r = read(fd, buf + got, n - got);
+                if (r < 0 && errno == EINTR) continue;
                 if (r <= 0) break;
                 got += (size_t)r;
             }
             close(fd);
-            if (got == n) return;
+            if (got == n) return 0;
         }
     }
+    return -1;
 #endif
-    if (!sc_xorshift_state) {
-        int64_t s; long ns;
-        sc_now_realtime(&s, &ns);
-        sc_xorshift_state = (uint64_t)s ^ ((uint64_t)ns << 21) ^
-                            ((uint64_t)(unsigned)sc_getpid_compat() << 7) ^ 0x9e3779b97f4a7c15ULL;
-        if (!sc_xorshift_state) sc_xorshift_state = 1;
-    }
-    for (i = 0; i < n; ++i) {
-        uint64_t x = sc_xorshift_state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        sc_xorshift_state = x;
-        buf[i] = (unsigned char)(x >> 24);
-    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2165,7 +2156,7 @@ static int32_t sc_dispatch(LinuxIO *s, OutBuf *ob, FILE *in, const ScReq *r,
     case 278: { /* getrandom(buf, len, flags) */
         size_t n = r->a1 > SC_MAX_DATA ? SC_MAX_DATA : r->a1;
         if (r->a2 & ~7u) return -LX_EINVAL;
-        if (n) sc_random_fill(out, n);
+        if (n && sc_random_fill(out, n) != 0) return -LX_EIO;
         *has_out = 1; *outlen = n;
         return (int32_t)n;
     }

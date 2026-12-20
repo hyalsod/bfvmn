@@ -4,7 +4,7 @@
 
 ## 核心洞察：stage1 的指针是**编译期常量**
 
-stage1 的 `>N`/`<N` 每次只移动 1 格，且 `[N`/`]N` 必须配对、循环进出时指针相同。
+stage1 可用 `>N`/`<N` 移一格，或 `>N#k`/`<N#k` 移 k 格；`[N`/`]N` 必须配对、循环进出时指针相同。
 因此**每条 stage1 指令执行时，三条磁带的指针 P1/P2/P3 都是编译期可算出的常量**。
 于是整份翻译是**纯静态**的：每条指令作用在哪个单元的哪个字节，编译期完全已知。
 `>N` / `<N` 只是编译期记账，**不生成任何 BF 代码**。
@@ -42,7 +42,7 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 
-from bytebf import ByteBF, bytes_of, scratch, NBYTES, SCRATCH_N  # noqa: E402
+from bytebf import ByteBF, bytes_of, scratch, NBYTES, SCRATCH_N, SLOT, WALK  # noqa: E402
 from wordops import WordOpsMixin                       # noqa: E402
 from runtimeops import RuntimeOpsMixin                 # noqa: E402
 from ref_s1 import Ins, S1Error, parse, MASK32        # noqa: E402
@@ -82,6 +82,7 @@ class Translator:
         # 记录每条 stage1 指令生成的 BF 字节区间 [start, end)，相邻同归属合并。
         self.line_owners = line_owners
         self._record = line_owners is not None
+        self._walk_max = 0
         self.segments: list[tuple[int, int, str]] = []
         # 编译解释（可选）：与 segments 一一对应的明细（stage1 操作构成、
         # 源码行范围和 BF 片段预览）。只有 explain=True 时才采集。
@@ -91,6 +92,7 @@ class Translator:
     PREVIEW_CHARS = 160
     CACHE_BYTES = 8 << 20
     CACHE_ENTRIES = 4096
+
 
     # ---------------- 地址 ----------------
     def W(self, tape: int) -> list[int]:
@@ -122,14 +124,12 @@ class Translator:
         # u = src
         self.b.clear(u)
         self.b.ncopy(src, u, S[12])
-        # while u >= per: u -= per
-        for _ in range(256 // per + 1):
+        if per < 256:
             self.b.ge_const(u, per, ge, [S[12], S[13], S[14], S[16]])
             self.b.at(ge).raw("[")
-            self.b.dec(ge)
             self.b.add(u, (-per) & 0xFF)
+            self.b.ge_const(u, per, ge, [S[12], S[13], S[14], S[16]])
             self.b.at(ge).raw("]")
-            self.b.clear(ge)
         # bit = (u >= half)
         out = S[17]
         self.b.ge_const(u, half, out, [S[12], S[13], S[14], S[16]])
@@ -139,16 +139,6 @@ class Translator:
         self.b.clear(S[14])
         self.b.clear(S[16])
         return out
-
-    def _clear_bit_if_set(self, a: int, i: int, S: list[int]) -> None:
-        """若 a 的第 i 位为 1，则 a -= 2^i（用于 & 常量）。a 保持其它位。"""
-        w = 1 << i
-        f = self._extract_bit(a, i, S)
-        self.b.at(f).raw("[")
-        self.b.dec(f)
-        self.b.add(a, (-w) & 0xFF)
-        self.b.at(f).raw("]")
-        self.b.clear(f)
 
     def _set_bit(self, a: int, i: int, S: list[int]) -> None:
         """把 a 的第 i 位置 1（不变则不动）。"""
@@ -235,21 +225,30 @@ class Translator:
             for cell in operand:
                 self.b.clear(cell)
             self._tick(op.lower() + "-imm")
-        elif op in ("a", "q"):
-            self.b.w_add_const(W, v, [S[i] for i in T_ADD])
-            self._tick("add-imm")
-        elif op in ("b", "r"):
-            self.b.w_add_const(W, (-v) & MASK32, [S[i] for i in T_ADD])
-            self._tick("sub-imm")
+        elif op in "aqbr":
+            subtract = op in "br"
+            delta = (-v if subtract else v) & MASK32
+            if delta == 1:
+                self.b.w_inc(W, S[:10])
+            elif delta == MASK32:
+                self.b.w_dec(W, S[:10])
+            else:
+                self.b.w_add_const(W, delta, S[:10])
+            self._tick("sub-imm" if subtract else "add-imm")
         elif op in ("A", "&"):
             for j in range(4):
                 vb = (v >> (8 * j)) & 0xFF
                 if vb == 0:
                     self.b.clear(W[j])
-                    continue
-                for i in range(8):
-                    if not ((vb >> i) & 1):
-                        self._clear_bit_if_set(W[j], i, S)
+                elif vb != 255:
+                    bits = S[0:8]
+                    self.b.byte_to_bits(W[j], bits, S[8:14])
+                    self.b.clear(W[j])
+                    for i, bit in enumerate(bits):
+                        self.b.loop(bit).dec(bit)
+                        if vb & (1 << i):
+                            self.b.add(W[j], 1 << i)
+                        self.b.endloop(bit)
             self._tick("and-imm")
         elif op in ("O", "|"):
             for j in range(4):
@@ -279,7 +278,12 @@ class Translator:
             self._cmp_const(W, v, S, signed=False)
             self._tick("ltu-imm")
         elif op in ("J", "s"):
-            self._cmp_const(W, v, S, signed=True)
+            if v == 0:
+                self.b.ge_const(W[3], 128, S[17], S[10:14])
+                self.b.w_set_const(W, 0)
+                self.b.move_val(S[17], W[0])
+            else:
+                self._cmp_const(W, v, S, signed=True)
             self._tick("lt-imm")
         elif op in ("G", "H"):
             if v >= 32:
@@ -307,6 +311,9 @@ class Translator:
         支持的双操作数：`q r & | ^ c w * s t`
         """
         k = it.arg
+        if op in "fF":
+            self._indexed_word(it, store=op == "F")
+            return
         O = bytes_of(k, it.tape)
         GT = [S[i] for i in T_GEN]
         if op == "c":                       # C = O（整格复制）
@@ -339,6 +346,64 @@ class Translator:
             self._tick("mul@" if op == "*" else "cmp@")
         else:
             raise LowerError(f"第 {it.pos} 行：@ 形态的 {op} 尚未实现")
+
+    def _indexed_word(self, it: Ins, *, store: bool) -> None:
+        """Walk first in groups of 256 slots, then in individual slots."""
+        if it.arg < 256:
+            raise LowerError(f"第 {it.pos} 行：间接访存基址至少为 256")
+        b = self.b
+        home = it.arg * SLOT
+        self._walk_max = max(self._walk_max, home + 65535 * SLOT + WALK + 8)
+        high, high_mark, low, low_mark, temp = (home + WALK + i for i in range(5))
+        carry = list(range(temp + 1, temp + 5))
+        index = self.W(it.tape)
+        operand = bytes_of(self.P[it.tape] + 1, it.tape)
+        data = bytes_of(it.arg, it.tape)
+        b.ncopy(index[0], low, temp)
+        b.ncopy(index[1], high, temp)
+        if store:
+            for src, dst in zip(operand, carry):
+                b.ncopy(src, dst, temp)
+
+        def walk(count, mark, stride, values):
+            b.loop(count).dec(count).inc(mark)
+            for cell in (*values, count):
+                b.move_val(cell, cell + stride)
+            b.endloop(count + stride)
+            b.pos = count  # following offsets are relative to the selected slot
+
+        staged = carry if store else []
+        walk(high, high_mark, 256 * SLOT, [low, *staged])
+        walk(low, low_mark, SLOT, staged)
+        if store:
+            for src, dst in zip(carry, data):
+                b.clear(dst).move_val(src, dst)
+        else:
+            for src, dst in zip(data, carry):
+                b.ncopy(src, dst, temp)
+
+        def rewind(mark, stride):
+            previous = mark - stride
+            b.loop(previous).dec(previous)
+            if not store:
+                for cell in carry:
+                    b.move_val(cell, cell - stride)
+            b.at(previous).raw("<" * stride + "]")
+            b.pos = previous
+
+        rewind(low_mark, SLOT)
+        rewind(high_mark, 256 * SLOT)
+        if not store:
+            for src, dst in zip(carry, operand):
+                b.clear(dst).move_val(src, dst)
+        self._tick("store-indexed" if store else "load-indexed")
+
+    def _init_words(self, it: Ins) -> None:
+        start, data = it.arg
+        for i in range(0, len(data), 4):
+            for cell, value in zip(bytes_of(start + i // 4, it.tape), data[i:i + 4]):
+                self.b.setv(cell, value)
+        self._tick("init-words")
 
     def _mul_div(self, op: str, W: list[int], O: list[int], S: list[int],
                  tape: int) -> None:
@@ -441,7 +506,7 @@ class Translator:
                 lt |= (w[j] < vb)
                 eq  = (w[j] == vb)
 
-        全部用常量比较（`ge_const`，O(256) 常数）实现，无运行时比较指令。
+        用 `ge_const` 判定大小，按字节减去常量并判零来检验相等。
         """
         eq, lt = S[15], S[16]
         g, lt_w, ge_w = S[17], S[18], S[19]
@@ -455,36 +520,15 @@ class Translator:
             self.b.at(g).raw("[")
             self.b.dec(g)
             # ---- lt |= (w[j] < vb) ----
-            self._lt_c(W[j], vb, lt_w, S)
-            self.b.at(lt_w).raw("[")
-            self.b.dec(lt_w)
-            self.b.setv(lt, 1)
-            self.b.at(lt_w).raw("]")
-            self.b.clear(lt_w)
-            # ---- eq = (w[j] == vb) = (w[j] >= vb) AND NOT (w[j] >= vb+1) ----
-            self.b.ge_const(W[j], vb, ge_w, [S[10], S[11], S[12], S[13]])
-            if vb >= 255:
-                # w[j] > 255 不可能 ⇒ eq = ge_w
-                self.b.clear(eq)
-                self.b.at(ge_w).raw("[")
-                self.b.dec(ge_w)
-                self.b.setv(eq, 1)
-                self.b.at(ge_w).raw("]")
-            else:
-                self._ge_c(W[j], vb + 1, lt_w, S)     # lt_w = (w[j] > vb)
-                self.b.clear(eq)
-                # eq = ge_w AND NOT lt_w
-                # 先置 eq = ge_w，若 lt_w 则清 0
-                self.b.at(ge_w).raw("[")
-                self.b.dec(ge_w)
-                self.b.setv(eq, 1)
-                self.b.at(ge_w).raw("]")
-                self.b.at(lt_w).raw("[")
-                self.b.dec(lt_w)
-                self.b.clear(eq)
-                self.b.at(lt_w).raw("]")
-            self.b.clear(ge_w)
-            self.b.clear(lt_w)
+            if vb:
+                self._lt_c(W[j], vb, lt_w, S)
+                self.b.loop(lt_w).dec(lt_w).setv(lt, 1).endloop(lt_w)
+            if j:
+                self.b.clear(ge_w)
+                self.b.ncopy(W[j], ge_w, S[13])
+                self.b.add(ge_w, -vb)
+                self.b.iszero(ge_w, eq, S[13])
+                self.b.clear(ge_w)
             self.b.at(g).raw("]")
             self.b.clear(g)
         # 结果写进 W
@@ -509,23 +553,22 @@ class Translator:
         self.b.clear(out)
         self.b.at(inv).raw("]")
 
-    def _ge_c(self, a: int, k: int, out: int, S: list[int]) -> None:
-        """out = (a >= k) ? 1 : 0，k 常量。a 保持。O(256)。"""
-        self.b.ge_const(a, k, out, [S[10], S[11], S[12], S[13]])
-
     # ---------------- 主翻译 ----------------
     def translate_ins(self, it: Ins) -> None:
         op, t = it.op, it.tape
         self.n_ins += 1
 
         if op == ">":
-            self.P[t] += 1
+            self.P[t] += 1 if it.arg is None else it.arg
             return
         if op == "<":
-            if self.P[t] == 0:
+            self.P[t] -= 1 if it.arg is None else it.arg
+            if self.P[t] < 0:
                 raise LowerError(
-                    f"第 {it.pos} 行：磁带{t+1} 在位置 0 执行 '<'，会越界")
-            self.P[t] -= 1
+                    f"第 {it.pos} 行：磁带{t+1} 向左移动越界")
+            return
+        if op == "Y":
+            self._init_words(it)
             return
 
         W = self.W(t)
@@ -564,6 +607,12 @@ class Translator:
             self._loop_depth -= 1
             ok = self._emit_flag(W, S)
             self.b.endloop(ok); self._tick("endloop")
+        elif op == "{":
+            self.b.loop(W[0]); self._loop_depth += 1
+            self._tick("loop-byte")
+        elif op == "}":
+            self.b.endloop(W[0]); self._loop_depth -= 1
+            self._tick("endloop-byte")
         elif op in "qr&|^*duestcwx":
             # 双操作数指令：操作数 O 在 P+1
             O = bytes_of(self.P[t] + 1, t)
@@ -733,7 +782,7 @@ class Translator:
             elif it.op == 'L' and it.form == 'imm' and it.arg == 1:
                 eq_value = 0
 
-            if cache_fragments and it.op not in "><":
+            if cache_fragments and it.op not in "><Y":
                 # BF 位移取决于指令使用的槽位和当前磁头。命中时重放
                 # 完全相同的字节，宏内部访问过的最高地址已经计入 max_addr。
                 key = (it.op, it.form, it.arg, it.tape, self.P[it.tape],
@@ -770,6 +819,7 @@ class Translator:
                 self._finish_item(start, owner, [it, nxt] if count == 2 else [it])
         if self._loop_depth != 0:
             raise LowerError("内部错误：循环深度不平衡")
+        self.b.max_addr = max(self.b.max_addr, self._walk_max)
 
     def run(self, src: str) -> str:
         """返回完整 BF 文本（一次性路径，测试与 --no-compress 使用）。"""

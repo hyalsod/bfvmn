@@ -86,7 +86,7 @@ GCC，可用 `-DBFVMN_LINUX_SYSCALLS=1` 选择 Linux 版本。
 | `nanosleep` (101) | 睡眠 `linux_timespec`（RV32 旧式 8 字节：`tv_sec`, `tv_nsec`） |
 | `clock_gettime` (113) / `clock_getres` (114) | 实时/单调等时钟；`clock_getres` 允许 `NULL` 缓冲区 |
 | `gettimeofday` (169) | 返回 8 字节 `linux_timeval` |
-| `getrandom` (278) | 从宿主随机源填充最多 4096 字节，可接受标志 `0..7` |
+| `getrandom` (278) | 从宿主操作系统随机源填充最多 4096 字节，可接受标志 `0..7`，系统随机源失败时返回 `-EIO` |
 | `uname` (160) | 填充 390 字节 `linux_utsname`（`Linux` / `riscv32` 等） |
 | `getpid` (172) / `getppid` (173) / `getuid` (174) / `geteuid` (175) / `getgid` (176) / `getegid` (177) / `gettid` (178) | 宿主进程身份（Windows 上 uid/gid 为 0） |
 | `set_tid_address` (96) / `sched_yield` (124) | 单线程语义的轻量实现 |

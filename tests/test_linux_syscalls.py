@@ -58,6 +58,16 @@ class LinuxSyscallTest(unittest.TestCase):
         p = self.run_bf(bf_output(data) + ",.", input=b"Z")
         self.assertEqual((p.returncode, p.stdout), (0, data + b"Z"))
 
+    def test_fast_mode_keeps_linux_syscall_transport(self):
+        data = frame(999)
+        for trace in (False, True):
+            extra = ("--trace-syscalls",) if trace else ()
+            p = self.run_bf(bf_output(data) + ",." * 8,
+                            options=("--fast", "--linux-syscalls", *extra))
+            self.assertEqual((p.returncode, p.stdout), (0, b"ffffffda"), p.stderr)
+            if trace:
+                self.assertIn(b"[bf_run:syscall]", p.stderr)
+
     def test_protocol_and_bad_frames(self):
         requests = [(frame(999), b"ffffffda"),       # ENOSYS
                     (b"\x1eBFSC1 bad\n", b"ffffffea"),  # EINVAL

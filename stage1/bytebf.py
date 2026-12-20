@@ -22,29 +22,31 @@ stage1 磁带下标 i 对应 BF 槽 i：
     0..3           tape1 第 i 格的 4 个字节（小端）
     4..7           tape2 第 i 格
     8..11          tape3 第 i 格
-    12..63         私有暂存（52 格）
+    12..47         算术和逻辑运算暂存区
+    48..63         间接访存暂存区
 
     绝对地址(i, tape t, byte j) = i*64 + t*4 + j
-    暂存地址(i, s)             = i*64 + 12 + s      (s < 52)
+    暂存地址(i, s)             = i*64 + 12 + s      (s < 36)
 
-## 为什么 scratch 要 52 格
+## 暂存格分配
 - 字节级位运算：两个字节各分解成 8 个 0/1 位（16 格）+ 结果 8 格 + 临时 ≈ 26 格
 - 32 位运行时比较：内层 `lt_var` 要 4 格 + 外层 eq/lt/g/ltf/sp 5 格，且
   结果需要 4 个独立格（不能落在临时表里）≈ 13 格
 早期只留 20 格，实现位运算时越界；后来加到 32 仍不够比较用。
 
-槽宽 64 = 12（三条磁带的 4 字节）+ 52（scratch）。
+槽宽 64 = 12（三条磁带的 4 字节）+ 36（算术和逻辑）+ 16（间接访存）。
 """
 
 from __future__ import annotations
 
 from bfcore import BF, BFError
 
-SLOT = 48
+SLOT = 64
 NBYTES = 4
 TAPE_OFF = (0, 4, 8)
 SCRATCH = 12
 SCRATCH_N = 36
+WALK = 48  # Dedicated cells for bounded indirect word access.
 
 
 def addr(i: int, tape: int, byte: int = 0) -> int:
@@ -238,6 +240,13 @@ class ByteBF(BF):
         等价于 `NOT (a < k)`。本宏清空 out 与 T[0..3]。
         """
         assert out not in T and a not in T and len(T) >= 4
+        if T[1:3] == [T[0] + 1, T[0] + 2]:
+            u, flag, join, count = T[:4]
+            self.setv(out, 1).clear(u).clear(flag)
+            self.ncopy(a, u, flag).setv(count, k)
+            self.decrement_pair(u, flag, join, count, out, 0)
+            self.clear(u)
+            return self
         u, v, wf, h = T[0], T[1], T[2], T[3]
         self.clear(out)
         self.clear(u)

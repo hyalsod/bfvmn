@@ -36,15 +36,15 @@ class WordOpsMixin:
 
     # ==================== 运行时字节比较 ====================
     def lt_var(self, a: int, b: int, out: int, T: list[int]) -> "BF":
-        """out = (a < b) ? 1 : 0，a、b 都是运行时字节值。O(256)。两者都保持。
-
-        做法：把 a、b 复制到 ua、ub，然后
-            ub[ ub- ; 若 ua==0 则 out=1 ; ua- ]
-        当 a < b 时，第 a+1 轮 ub 仍非 0，此时 ua 已到 0 → 置 1 ✓
-        当 a == b 时，最后一轮 ub 减到 0，检查 ua：此时 ua = a-(b-1) = 1 ≠ 0 → 不置位 ✓
-        当 a > b 时，ua 始终 > 0 → 不置位 ✓
-        """
+        """Compare two bytes, consuming temporary copies until one reaches zero."""
         assert out not in T and len(T) >= 4
+        if T[1:3] == [T[0] + 1, T[0] + 2]:
+            ua, flag, join, ub = T[:4]
+            self.clear(out).clear(ua).clear(ub).clear(flag)
+            self.ncopy(a, ua, flag).ncopy(b, ub, flag)
+            self.decrement_pair(ua, flag, join, ub, out, 1)
+            self.clear(ua)
+            return self
         ua, ub, wf, h = T[0], T[1], T[2], T[3]
         self.clear(out)
         self.clear(ua)
@@ -57,6 +57,7 @@ class WordOpsMixin:
         self.at(wf).raw("[")
         self.dec(wf)
         self.setv(out, 1)
+        self.clear(ub)
         self.at(wf).raw("]")
         self.dec(ua)
         self.at(ub).raw("]")
@@ -79,14 +80,7 @@ class WordOpsMixin:
         所以 `carry = (t < a)` 在「加 b」这一步是精确的。
         再单独对 cin 做一次同样的判定，两者相或即得总进位。
         """
-        cin = T[0]          # 进位输入/输出
-        old = T[1]          # 加之前的字节值
-        mid = T[2]          # 加完 src 之后、加 cin 之前的字节值
-        c1 = T[3]           # 第一步进位
-        c2 = T[4]           # 第二步进位
-        c3 = T[5]           # 进位合并结果
-        sp = T[6]           # 通用临时（ncopy 的 tmp，绝不与上面重叠）
-        # lt_var 用 T[7..10]
+        cin, old, copy, c1, c2, sp = T[:6]
         LT = T[7:11]
 
         self.clear(cin)
@@ -94,34 +88,27 @@ class WordOpsMixin:
             a = dst[j]
             b = src[j]
             # ---- 第一步：a += b，判 carry1 = (新 a < 旧 a) ----
-            self.clear(old)
-            self.ncopy(a, old, sp)
-            if keep_src:
-                self.clear(sp)
-                self.ncopy(b, sp, c1)        # sp = b 的副本
-                self.b_add(a, sp)            # a += b（sp 被消耗）
+            if j < NBYTES - 1:
+                self.clear(old)
+                self.ncopy(a, old, sp)
+            if keep_src and a != b:
+                self.ncopy(b, a, sp)
+            elif keep_src:
+                self.clear(copy)
+                self.ncopy(b, copy, sp)
+                self.b_add(a, copy)
             else:
                 self.b_add(a, b)
-            self.lt_var(a, old, c1, LT)      # c1 = (a_new < a_old)
-            # ---- 第二步：a += cin，判 carry2 ----
-            self.clear(mid)
-            self.ncopy(a, mid, sp)
-            self.b_add(a, cin)               # a += cin（cin 被消耗）
-            self.lt_var(a, mid, c2, LT)      # c2 = (a_new < a_mid)
-            # ---- cout = c1 | c2 ----
-            self.clear(c3)
-            self.ncopy(c1, c3, sp)
-            self.at(c2).raw("[")
-            self.dec(c2)
-            self.setv(c3, 1)
-            self.at(c2).raw("]")
-            self.clear(cin)
-            self.move_val(c3, cin)
-            self.clear(old)
-            self.clear(mid)
-            self.clear(c1)
-            self.clear(c2)
-            self.clear(sp)
+            if j == NBYTES - 1:
+                self.b_add(a, cin)
+                break
+            self.lt_var(a, old, c1, LT)
+            if j:
+                self.loop(cin).dec(cin).inc(a)
+                self.iszero(a, c2, sp)
+                self.loop(c2).dec(c2).setv(c1, 1).endloop(c2)
+                self.endloop(cin)
+            self.move_val(c1, cin)
         self.clear(cin)                     # 最高字节进位丢弃（模 2^32）
         for t in T:
             self.clear(t)
@@ -138,15 +125,27 @@ class WordOpsMixin:
     def w_shl_const(self, w: list[int], n: int, T: list[int]) -> "BF":
         """w <<= n（n = 0..31），高位丢弃。字节通道下 = 字节内移位 + 跨字节搬位。
 
-        做法：重复 n 次「左移 1 位」。
+        先移动完整字节，再处理剩余位。
         """
-        for _ in range(n & 31):
+        whole, rest = divmod(n & 31, 8)
+        if whole:
+            for j in range(NBYTES - 1, -1, -1):
+                self.clear(w[j])
+                if j >= whole:
+                    self.move_val(w[j - whole], w[j])
+        for _ in range(rest):
             self._shl1(w, T)
         return self
 
     def w_shr_const(self, w: list[int], n: int, T: list[int]) -> "BF":
         """w >>= n（逻辑右移）。"""
-        for _ in range(n & 31):
+        whole, rest = divmod(n & 31, 8)
+        if whole:
+            for j in range(NBYTES):
+                self.clear(w[j])
+                if j + whole < NBYTES:
+                    self.move_val(w[j + whole], w[j])
+        for _ in range(rest):
             self._shr1(w, T, arith=False)
         return self
 
@@ -208,8 +207,7 @@ class WordOpsMixin:
             self._byte_msb(w[NBYTES - 1], sign, T)
             self.move_val(sign, save)               # save = 符号位
         for j in range(NBYTES - 1, -1, -1):
-            self._byte_lsb(w[j], lsb, T)            # 先取最低位
-            self._div2(w[j], T)                     # w[j] //= 2
+            self._div2(w[j], T, remainder=lsb)
             self.clear(T[3])
             self.ncopy(cs, T[3], T[4])
             self.at(T[3]).raw("[")
@@ -267,7 +265,7 @@ class WordOpsMixin:
         self.clear(tmp)
         return self
 
-    def _div2(self, a: int, T: list[int]) -> "BF":
+    def _div2(self, a: int, T: list[int], remainder: int | None = None) -> "BF":
         """a //= 2（就地）。O(a)，无分支。
 
         ## 为什么不用 `a[ a- a[ a- cnt+ ] ]`
@@ -281,6 +279,17 @@ class WordOpsMixin:
 
             while a: a -= 1 ; swap(p,q) ; if p: cnt += 1
         """
+        work, flag, join, half, temp = T[5:10]
+        if (flag, join) == (work + 1, work + 2):
+            self.clear(work).move_val(a, work)
+            odd = remainder if remainder is not None else temp
+            self.halve_byte(work, flag, join, half, odd)
+            self.move_val(half, a)
+            if remainder is None:
+                self.clear(odd)
+            return self
+        if remainder is not None:
+            self._byte_lsb(a, remainder, T)
         n = a
         p, q, cnt, tmp = T[5], T[6], T[7], T[8]
         self.clear(p)

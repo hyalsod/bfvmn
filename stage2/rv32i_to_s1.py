@@ -29,13 +29,11 @@ RV32I 是任意 CFG，而 stage1 只有循环、没有 goto。做法：
 2. 每个块编成一段 stage1 代码，以「块号 == 本块」为守卫：
         _dispatch_flag = (next_block == k)
         _dispatch_flag[ ... 执行本块体 ... ]
-   其中 `_dispatch_flag` 是一个**每块独立**的临时单元，避免嵌套冲突。
-3. 最外层是一个永不退出的 `RUN` 循环，体内按块号顺序生成各块；每个块执行完
-   把 `next_block` 设成它的后继，于是下一轮外层循环进入正确的块。
-   `halt`（ecall 退出）会把 `RUN` 清零。
+   各块依次检查，可以复用同一个守卫单元。
+3. `RUN` 循环按块号顺序检查各块，再检查共享服务。每个块将后继写入 `NEXT`。
+   间接跳转通过共享服务将目标地址换成块号。`halt` 最终会把 `RUN` 清零。
 
-这个「大循环 + 每块守卫」的结构是标准的 CFG → 结构化转换，代价是每块一次
-守卫比较（O(1)），而不是 O(块数) 的分派。
+每轮外层循环检查一次每个守卫，每个守卫与一个常量块号比较。
 
 ## 为什么直接编译而不是写解释器
 
@@ -50,6 +48,7 @@ import json
 import struct
 import sys
 from pathlib import Path
+from collections.abc import Callable
 from linux_syscalls import LinuxSyscallsMixin
 
 _HERE = Path(__file__).resolve().parent
@@ -113,9 +112,10 @@ def decode(word: int) -> dict:
 class FlatRAM:
     """可写的连续栈和工作区；每个字对应一个 stage1 单元。"""
 
-    def __init__(self, base_cell: int, nwords: int):
+    def __init__(self, base_cell: int, nwords: int, indexed: bool = False):
         self.base_cell = base_cell
         self.nwords = nwords
+        self.indexed = indexed
 
     def cell(self, word_index: int) -> int:
         return self.base_cell + word_index
@@ -126,7 +126,7 @@ class FlatRAM:
 class Emit:
     """生成 stage1 文本，精确跟踪三条磁带的指针位置。
 
-    stage1 的 `>N`/`<N` 是相对移动，但**指针位置在编译期已知**（循环必须平衡），
+    stage1 的 `>N`/`<N`（可附带格数）是相对移动，但**指针位置在编译期已知**（循环必须平衡），
     所以这里维护 `pos[3]`，`at(tape, cell)` 生成最少的相对移动。
 
     所有指令都设计成**结束时指针位置确定**，因此跟踪永远精确。
@@ -154,10 +154,10 @@ class Emit:
         assert cell >= 0
         d = cell - self.pos[tape]
         t = tape + 1
-        if d > 0:
-            self._append_line(f">{t}" * d)
-        elif d < 0:
-            self._append_line(f"<{t}" * (-d))
+        if d:
+            op = f">{t}" if d > 0 else f"<{t}"
+            count = abs(d)
+            self._append_line(f"{op}#{count}" if count > 2 else op * count)
         self.pos[tape] = cell
 
     def raw(self, s: str) -> None:
@@ -191,9 +191,9 @@ class Emit:
     T6 = 88
     T7 = 92
     T8 = 96
-    DVAL = 68          # set_next_dynamic 的待比较目标地址
-    MATCHED = 72       # set_next_dynamic 的匹配标志
-    MATCHFLAG = 100    # set_next_dynamic 专用匹配格（不复用 GUARD）
+    MEM_INDEX = 97     # The next stage1 cell is the indexed word operand.
+    DVAL = 68          # 共享间接跳转服务的目标地址
+    MATCHFLAG = 100    # 共享间接跳转服务的比较格（不复用 GUARD）
 
     # 动态访存服务的状态在整个服务调用期间保持有效。
     MEM_ADDR = 104
@@ -229,6 +229,11 @@ class Emit:
         """dst = src（src 保持）。结束时磁头**留在 dst**。"""
         self.at(tape, dst)
         self.raw(f"c{tape+1}@{src}")
+
+    def write(self, dst: int, src: int) -> None:
+        """dst = src，stage1 磁头留在 src，省去中间代码里的定位指令。"""
+        self.at(0, src)
+        self.raw(f"w1@{dst}")
 
     def add_to(self, dst: int, src: int, tape: int = 0) -> None:
         """dst += src（src 保持）。"""
@@ -289,6 +294,14 @@ class Emit:
     def loop_close(self, cell: int, tape: int = 0) -> None:
         self.at(tape, cell)
         self.raw(f"]{tape+1}")
+
+    def flag_open(self, cell: int) -> None:
+        self.at(0, cell)
+        self.raw("{1")
+
+    def flag_close(self, cell: int) -> None:
+        self.at(0, cell)
+        self.raw("}1")
 
 
     # ---------- 展开式间接寻址（load/store 的基础） ----------
@@ -414,6 +427,8 @@ class RV32Compiler(LinuxSyscallsMixin):
     RAM_WORDS = 64
     #: RAM 槽在 stage1 tape1 上的起始 cell（紧跟标量单元区之后）
     RAM_CELL_BASE = 120
+    INDIRECT_SERVICE_OFFSET = 4  # Reserved IDs below this belong to memory and Linux services.
+    DISPATCH_LIMIT = 64
 
     def __init__(self, prog_image: bytes, symbols: dict, entry: int,
                  base: int = 0, max_steps_note: str = "",
@@ -485,7 +500,8 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.ram_base = (max(end for _, end in ranges) + 0xfff) & ~0xfff
         if self.ram_base + ram_bytes > 1 << 32:
             raise LowerError("RAM 地址范围超出 RV32 地址空间")
-        self.ram = FlatRAM(self.RAM_CELL_BASE, ram_bytes // 4)
+        indexed = ram_bytes // 4 + len(self.write_masks) >= 1024
+        self.ram = FlatRAM(256 if indexed else self.RAM_CELL_BASE, ram_bytes // 4, indexed)
         self.memory_cells: dict[int, int] = {}
         for i in range(self.ram.nwords):
             addr = self.ram_base + 4 * i
@@ -496,9 +512,15 @@ class RV32Compiler(LinuxSyscallsMixin):
         # 可写镜像节使用独立的单元，地址仍是汇编器给出的地址。
         for i, addr in enumerate(sorted(a for a in self.write_masks
                                         if a not in self.memory_cells)):
-            self.memory_cells[addr] = self.RAM_CELL_BASE + self.ram.nwords + i
+            self.memory_cells[addr] = self.ram.cell(self.ram.nwords + i)
         self.rom = {a: v for a, v in self.memory_values.items()
                     if a not in self.memory_cells}
+        self.read_cells = self.memory_cells.copy()
+        if self.ram.indexed:
+            next_cell = len(self.memory_cells)
+            rom_order = sorted(self.rom, key=lambda addr: (addr in exec_words, addr))
+            for i, addr in enumerate(rom_order, next_cell):
+                self.read_cells[addr] = self.ram.cell(i)
         # Syscall data buffers live in writable RAM/data or read-only data
         # sections.  Executable code words are excluded from the syscall
         # buffer selection tree so larger programs do not blow up the
@@ -578,6 +600,8 @@ class RV32Compiler(LinuxSyscallsMixin):
         mem_services = {decode(word)['kind'] for addr, word in self.words.items()
                         if self._mem_consts.get(addr) is None
                         and decode(word)['kind'] in ('load', 'store')}
+        syscall_numbers = self.linux_syscall_numbers() if self.linux_syscalls else None
+        self.has_indirect_jump = False
         e = self.e
         e.set_owner("init")
         # 初始化
@@ -593,29 +617,80 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.setc(e.reg(1), 0xFFFFFFFC)
         # 栈指针 x2 指向模拟 RAM 末尾（向下增长）
         e.setc(e.reg(2), self.sp_init)
-        for addr, cell in self.memory_cells.items():
-            if self.memory_values[addr]:
-                e.setc(cell, self.memory_values[addr])
+        if self.ram.indexed:
+            run = bytearray()
+            start, last = 0, -2
+            for addr, cell in sorted(self.read_cells.items(), key=lambda item: item[1]):
+                value = self.memory_values[addr]
+                if not value:
+                    continue
+                if cell != last + 1:
+                    if run:
+                        e.raw(f"Y1@{start}:{run.hex()}")
+                    run.clear()
+                    start = cell
+                run.extend(value.to_bytes(4, "little"))
+                last = cell
+            if run:
+                e.raw(f"Y1@{start}:{run.hex()}")
+        else:
+            for addr, cell in self.read_cells.items():
+                if self.memory_values[addr]:
+                    e.setc(cell, self.memory_values[addr])
         e.setc(e.RUN, 1)
         e.setc(e.NEXT, self.block_of(self.entry) or 0)
         # 外层分发循环：RUN 被 halt 清零后自然退出
         e.set_owner("dispatch")
         e.loop_open(e.RUN)
-        for i, (start, _) in enumerate(self.blocks):
-            self.gen_block_guard(i)
+        if len(self.blocks) < self.DISPATCH_LIMIT:
+            for i in range(len(self.blocks)):
+                self.gen_block_guard(i)
+        else:
+            self._gen_block_tree(0, len(self.blocks))
         if 'load' in mem_services:
             e.set_owner("mem:load")
             self.gen_mem_service_guard(False)
         if 'store' in mem_services:
             e.set_owner("mem:store")
             self.gen_mem_service_guard(True)
+        if self.has_indirect_jump:
+            e.set_owner("dispatch")
+            self.gen_indirect_service_guard()
         if self.linux_syscalls:
             e.set_owner("linux:service")
-            self.gen_linux_service_guard()
+            self.gen_linux_service_guard(syscall_numbers)
         e.set_owner("dispatch")
         e.loop_close(e.RUN)
         self.line_owners = e.owner_lines()
         return e.code()
+
+    def _gen_block_tree(self, lo: int, hi: int) -> None:
+        if hi - lo == 1:
+            self.gen_block_guard(lo)
+            return
+        mid = (lo + hi) // 2
+        self.e.set_owner("dispatch")
+        self._partition(self.e.NEXT, mid, self.e.MATCHFLAG,
+                        lambda: self._gen_block_tree(lo, mid),
+                        lambda: self._gen_block_tree(mid, hi))
+
+    def linux_syscall_numbers(self) -> set[int] | None:
+        """Find numbers assigned within each ecall's block, or keep the full table."""
+        numbers = {93}  # halt() uses exit even if the original image has no ecall.
+        for _, addrs in self.blocks:
+            if self.words[addrs[-1]] != 0x73:
+                continue
+            for addr in reversed(addrs[:-1]):
+                d = decode(self.words[addr])
+                if d['rd'] != 17 or d['kind'] not in ('imm', 'reg', 'load', 'lui', 'auipc'):
+                    continue
+                if (d['kind'], d['f3'], d['rs1']) != ('imm', 0, 0):
+                    return None
+                numbers.add(d['imm'] & MASK32)
+                break
+            else:
+                return None
+        return numbers
 
     def gen_block_guard(self, bid: int) -> None:
         """NEXT == bid 时执行一次块体。"""
@@ -624,11 +699,11 @@ class RV32Compiler(LinuxSyscallsMixin):
         owner = f"guard:0x{start:08x}"
         e.set_owner(owner)
         e.eq_const(e.NEXT, bid, e.GUARD, e.T5)
-        e.loop_open(e.GUARD)
+        e.flag_open(e.GUARD)
         e.zero(e.GUARD)
         self.gen_block_body(bid)
         e.set_owner(owner)
-        e.loop_close(e.GUARD)
+        e.flag_close(e.GUARD)
         # 每个守卫结束都要把磁头拉回 RUN 的位置：外层 `[1 … ]1` 要求两端
         # 在同一 cell；块体内部移动过，不归位就会让下一轮从错误位置开始。
         e.at(0, e.RUN)
@@ -851,35 +926,56 @@ class RV32Compiler(LinuxSyscallsMixin):
         self.e.setc(self.e.NEXT, bid)
 
     def set_next_dynamic(self, cell: int) -> None:
-        """NEXT = 由运行时地址换算块号；未匹配任何块 = 结束程序。
+        """将已经算好的目标地址交给共享间接跳转服务。"""
+        self.has_indirect_jump = True
+        self.e.copy(self.e.DVAL, cell)
+        self.e.setc(self.e.NEXT, len(self.blocks) + self.INDIRECT_SERVICE_OFFSET)
 
-        ## 为什么不能用「目标是 0 就 halt」
-        本项目里 `--entry main` 时，`fib` 恰好被链接在地址 0x0（它排在最前）。
-        gcc 的 `tail fib` 生成 `auipc x6,0 ; jalr x0,-60(x6)`，**目标就是 0x0**。
-        如果把 0 当 halt，`main` 就永远跳不到 `fib` —— 实测程序在块 5 死循环。
-
-        正确做法：**所有块（含起始地址 0）都参与匹配**。程序结束靠
-        「没匹配到任何块」来判定，而不是靠地址值。
-        """
+    def gen_indirect_service_guard(self) -> None:
+        """把运行时的代码地址（含地址 0）换算为块号，未匹配则退出。"""
         e = self.e
-        e.copy(e.DVAL, cell)                 # DVAL = 目标地址
-        e.at(0, e.MATCHED)
-        e.raw("z1")                         # MATCHED = 0
-        for i, (start, _) in enumerate(self.blocks):
-            e.eq_const(e.DVAL, start, e.MATCHFLAG, e.T5)
-            e.loop_open(e.MATCHFLAG)
-            e.zero(e.MATCHFLAG)
-            e.setc(e.NEXT, i)
-            e.setc(e.MATCHED, 1)
-            e.loop_close(e.MATCHFLAG)
-        # MATCHED == 0 ⇒ 未匹配 ⇒ 结束（这才是「跳到了代码段外」）
-        e.copy(e.MATCHFLAG, e.MATCHED)
-        e.at(0, e.MATCHFLAG)
-        e.raw("L1#0x00000001")
+        service = len(self.blocks) + self.INDIRECT_SERVICE_OFFSET
+        e.eq_const(e.NEXT, service, e.GUARD, e.T5)
+        e.loop_open(e.GUARD)
+        e.zero(e.GUARD)
+
+        def resolve(lo: int, hi: int) -> None:
+            if hi - lo == 1:
+                e.eq_const(e.DVAL, self.blocks[lo][0], e.MATCHFLAG, e.T5)
+                e.flag_open(e.MATCHFLAG)
+                e.zero(e.MATCHFLAG)
+                e.setc(e.NEXT, lo)
+                e.flag_close(e.MATCHFLAG)
+                return
+            mid = (lo + hi) // 2
+            self._partition(e.DVAL, self.blocks[mid][0], e.MATCHFLAG,
+                            lambda: resolve(lo, mid), lambda: resolve(mid, hi))
+
+        resolve(0, len(self.blocks))
+        e.eq_const(e.NEXT, service, e.MATCHFLAG, e.T5)
         e.loop_open(e.MATCHFLAG)
-        e.raw("-1")
+        e.zero(e.MATCHFLAG)
         self.halt()
         e.loop_close(e.MATCHFLAG)
+        e.loop_close(e.GUARD)
+        e.at(0, e.RUN)
+
+    def _partition(self, value: int, pivot: int, flag: int,
+                   left: Callable[[], None], right: Callable[[], None]) -> None:
+        """Emit mutually exclusive branches on an unsigned range boundary."""
+        e = self.e
+        e.copy(flag, value)
+        e.raw(f"L1#0x{pivot:08x}")
+        e.flag_open(flag)
+        e.zero(flag)
+        left()
+        e.flag_close(flag)
+        e.copy(flag, value)
+        e.raw(f"L1#0x{pivot:08x} X1#1")
+        e.flag_open(flag)
+        e.zero(flag)
+        right()
+        e.flag_close(flag)
 
     # ---------------- OP-IMM ----------------
     def gen_op_imm(self, d: dict, addr: int) -> None:
@@ -1165,7 +1261,7 @@ class RV32Compiler(LinuxSyscallsMixin):
             count = min(4 - lane, width - done)
             cell = self.memory_cells[addr & ~3]
             if count == 4:
-                e.copy(cell, value)
+                e.write(cell, value)
             else:
                 mask = ((1 << (count * 8)) - 1) << (lane * 8)
                 e.copy(part, value)
@@ -1179,7 +1275,7 @@ class RV32Compiler(LinuxSyscallsMixin):
                 e.at(0, old)
                 e.raw(f"A1#0x{(~mask) & MASK32:08x}")
                 e.add_to(part, old)  # 掩码保证两部分不重叠
-                e.copy(cell, part)
+                e.write(cell, part)
             done += count
         e.zero(value)
 
@@ -1232,14 +1328,14 @@ class RV32Compiler(LinuxSyscallsMixin):
         else:
             addresses = sorted(self.memory_values)
 
-        def emit_leaf(addr: int) -> None:
-            e.eq_const(e.INDEX, addr >> 2, e.T4, e.T5)
-            e.loop_open(e.T4)
-            e.zero(e.T4)
+        def emit_leaf(addr: int, index: int, word: int, flag: int, valid: int) -> None:
+            e.eq_const(index, addr >> 2, flag, e.T5)
+            e.loop_open(flag)
+            e.zero(flag)
             if check:
                 mask = masks[addr]
                 if mask == MASK32:
-                    e.setc(self.SC_VALID, 1)
+                    e.setc(valid, 1)
                 else:
                     for lane in range(4):
                         if mask & (0xff << (8 * lane)):
@@ -1248,47 +1344,88 @@ class RV32Compiler(LinuxSyscallsMixin):
                             e.raw(f"A1#3 X1#{lane} L1#1")
                             e.loop_open(e.T6)
                             e.zero(e.T6)
-                            e.setc(self.SC_VALID, 1)
+                            e.setc(valid, 1)
                             e.loop_close(e.T6)
             if store:
                 cell = self.memory_cells[addr]
                 mask = self.write_masks[addr]
                 if mask == MASK32:
-                    e.copy(cell, e.MEM_WORD)
+                    e.write(cell, word)
                 else:
-                    e.copy(e.MEM_TMP, e.MEM_WORD)
+                    e.copy(e.MEM_TMP, word)
                     e.at(0, e.MEM_TMP)
                     e.raw(f"A1#0x{mask:08x}")
                     e.at(0, cell)
                     e.raw(f"A1#0x{(~mask) & MASK32:08x}")
                     e.add_to(cell, e.MEM_TMP)
-            elif addr in self.memory_cells:
-                e.copy(e.MEM_WORD, self.memory_cells[addr])
+            elif addr in self.read_cells:
+                e.copy(word, self.read_cells[addr])
             else:
-                e.setc(e.MEM_WORD, self.rom[addr])
-            e.loop_close(e.T4)
+                e.setc(word, self.rom[addr])
+            e.loop_close(flag)
 
-        def emit_tree(lo: int, hi: int) -> None:
+        def emit_tree(lo: int, hi: int, index: int, word: int, flag: int, valid: int) -> None:
             if lo == hi:
                 return
             if hi - lo == 1:
-                emit_leaf(addresses[lo])
+                emit_leaf(addresses[lo], index, word, flag, valid)
                 return
             mid = (lo + hi) // 2
             pivot = addresses[mid] >> 2
-            for right in (False, True):
-                e.copy(e.T4, e.INDEX)
-                e.at(0, e.T4)
-                e.raw(f"L1#0x{pivot:08x}")
-                if right:
-                    e.at(0, e.T4)
-                    e.raw("X1#0x00000001")
+            self._partition(index, pivot, flag,
+                            lambda: emit_tree(lo, mid, index, word, flag, valid),
+                            lambda: emit_tree(mid, hi, index, word, flag, valid))
+
+        if not self.ram.indexed:
+            emit_tree(0, len(addresses), e.INDEX, e.MEM_WORD, e.T4, self.SC_VALID)
+            return
+
+        # A single indirect BF fragment handles each contiguous interval.
+        ranges = []
+        cells = self.memory_cells if store else self.read_cells
+        for i, addr in enumerate(addresses):
+            cell = cells.get(addr)
+            if check or store:
+                mask = masks[addr]
+                if mask != MASK32:
+                    cell = None
+            if ranges and cell is not None:
+                start, end, base = ranges[-1]
+                if (base is not None and i - start < 65536 and cell == base + i - start
+                        and addr == addresses[start] + (i - start) * 4):
+                    ranges[-1] = (start, i + 1, base)
+                    continue
+            ranges.append((i, i + 1, cell))
+
+        def emit_ranges(lo: int, hi: int) -> None:
+            if lo == hi:
+                return
+            if hi - lo == 1:
+                start, end, base = ranges[lo]
+                if end - start == 1:
+                    emit_leaf(addresses[start], e.INDEX, e.MEM_WORD, e.T4, self.SC_VALID)
+                    return
+                e.copy(e.MEM_INDEX, e.INDEX)
+                e.addi(e.MEM_INDEX, -(addresses[start] >> 2))
+                e.copy(e.T4, e.MEM_INDEX)
+                e.raw(f"L1#{end - start}")
                 e.loop_open(e.T4)
                 e.zero(e.T4)
-                emit_tree(mid if right else lo, hi if right else mid)
+                if store:
+                    e.copy(e.MEM_INDEX + 1, e.MEM_WORD)
+                e.at(0, e.MEM_INDEX)
+                e.raw(f"{'F' if store else 'f'}1@{base}")
+                if not store:
+                    e.copy(e.MEM_WORD, e.MEM_INDEX + 1)
+                if check:
+                    e.setc(self.SC_VALID, 1)
                 e.loop_close(e.T4)
+                return
+            mid = (lo + hi) // 2
+            self._partition(e.INDEX, addresses[ranges[mid][0]] >> 2, e.T4,
+                            lambda: emit_ranges(lo, mid), lambda: emit_ranges(mid, hi))
 
-        emit_tree(0, len(addresses))
+        emit_ranges(0, len(ranges))
 
     def _shift_mem_lanes(self, cells: tuple[int, ...], left: bool) -> None:
         """按地址低两位选择固定的字节移位。"""
@@ -1326,18 +1463,48 @@ class RV32Compiler(LinuxSyscallsMixin):
     def _gen_mem_read_service(self) -> None:
         """从高地址向低地址逐字节组装，跨字访问也使用同一条路径。"""
         e = self.e
+        e.zero(e.MEM_VALUE)
+        if self.ram.indexed:
+            e.zero(e.MEM_MASK)
+            e.eq_const(e.MEM_COUNT, 4, e.T7, e.T5)
+            e.loop_open(e.T7)
+            e.zero(e.T7)
+            e.copy(e.T4, e.MEM_ADDR)
+            e.raw("A1#3 L1#1")
+            e.loop_open(e.T4)
+            e.zero(e.T4)
+            e.setc(e.MEM_MASK, 1)
+            e.loop_close(e.T4)
+            e.loop_close(e.T7)
+            e.eq_const(e.MEM_MASK, 0, e.T7, e.T5)
+            e.loop_open(e.T7)
+            e.zero(e.T7)
         e.copy(e.T8, e.MEM_COUNT)
         e.addi(e.T8, -1)
         e.add_to(e.MEM_ADDR, e.T8)
-        e.zero(e.MEM_VALUE)
+        if self.ram.indexed:
+            e.loop_close(e.T7)
         e.loop_open(e.MEM_COUNT)
         self._select_mapped_word(False)
+        if self.ram.indexed:
+            e.loop_open(e.MEM_MASK)
+            e.zero(e.MEM_MASK)
+            e.copy(e.MEM_VALUE, e.MEM_WORD)
+            e.setc(e.MEM_COUNT, 1)
+            e.setc(e.T7, 1)
+            e.loop_close(e.MEM_MASK)
+            e.at(0, e.T7)
+            e.raw("X1#1")
+            e.loop_open(e.T7)
+            e.zero(e.T7)
         self._shift_mem_lanes((e.MEM_WORD,), False)
         e.at(0, e.MEM_WORD)
         e.raw("A1#0x000000ff")
         e.shl(e.MEM_VALUE, 8)
         e.add_to(e.MEM_VALUE, e.MEM_WORD)
         e.addi(e.MEM_ADDR, -1)
+        if self.ram.indexed:
+            e.loop_close(e.T7)
         e.addi(e.MEM_COUNT, -1)
         e.loop_close(e.MEM_COUNT)
         for kind, bit, mask in ((0, 0x80, 0xffffff00), (1, 0x8000, 0xffff0000)):
