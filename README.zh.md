@@ -6,6 +6,80 @@
 汇编文件之后的部分都由本仓库实现。每一级都能单独运行和测试，因此同一个程序可以
 在 RV32I 模拟器、stage1 参考解释器和真实 Brainfuck 执行三条路径上逐层比对。
 
+## 主要成果
+
+下面三个程序都经过本仓库的完整编译链从 C 源码生成 Brainfuck，并在 `bfr` 上运行。
+
+### MD5
+
+[`examples/md5.c`](examples/md5.c) 是完整的 RFC 1321 MD5 实现，经 GCC、RV32I
+后端和 stage1 polyfill 编译为 [`examples/md5.bfc`](examples/md5.bfc)（113,339
+字节，5,306,022 条 BF 命令，1,165,449 个折叠操作）。程序从 stdin 读入一行，
+输出小写十六进制摘要：
+
+```powershell
+'abc' | .\build\bfr.exe --linux-syscalls --quiet .\examples\md5.bfc
+# 900150983cd24fb0d6963f7d28e17f72
+```
+
+截图为优化解释器上的一次运行：派发 5,277,386 个优化操作、执行 816,033,725 个
+BF 步，在开发机上耗时约 0.48 秒（17.07 G steps/s）。首次运行会在程序旁写入
+`md5.bfr_cache`，后续运行直接加载优化后的 IR。
+
+![bfr 运行 MD5](docs/md5.png)
+
+### HTTPS 客户端
+
+[`examples/linux_https.c`](examples/linux_https.c) 与 BearSSL 0.6 一起编译为
+RV32IM 镜像并降低为 Brainfuck（`build/https-debug.bfc`，2,534,973 字节，
+616,426,478 条 BF 命令）。TLS 1.2 握手、证书链和域名校验、HTTP/1.0 GET 以及
+响应解析都在客体中执行；只有 TCP 和宿主时间/随机字节通过 Linux RV32 系统调用
+传输（`socket`、`connect`、`sendto`、`read`、`clock_gettime`、`getrandom`）。
+
+```powershell
+python examples/run_guest_https.py --rebuild   # 重建并运行本地 TLS 测试
+python examples/run_https.py local --aot       # 本地测试，使用 AOT 后端
+python examples/run_https.py public https://www.bearssl.org/ --print-body
+```
+
+`build_linux_https.py` 在构建时嵌入目标主机、IPv4 地址、端口、路径和 DER 根
+证书。截图显示客体完成 TLS 握手并发送请求时的系统调用跟踪。
+
+![HTTPS 客户端系统调用跟踪](docs/https_cliect.png)
+
+### Linux 内核移植
+
+[`examples/linux_kernel/`](examples/linux_kernel/README.zh.md) 让真实的最小
+Linux 6.12 `!MMU` RV32IMA 内核带着 busybox initramfs 运行。当前 BF 路线把
+freestanding RV32IMA 模拟器
+[`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) 编译为
+[`spike_rv32sim_linux.bfc`](examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc)
+（3,106,264 字节）。加上 `--linux-syscalls` 后，模拟器通过 Linux 系统调用加载
+`vmlinux.sim.bin` 和 `virt4m.dtb`，在 BF 目标上解释执行客体。内核启动到
+`/init`，运行 `bash -c 'uname -a'` 并输出：
+
+```
+Run /init as init process
+Linux (none) 6.12.0 ... riscv32
+Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
+```
+
+```powershell
+python compiler.py examples/linux_kernel/sim/spike_rv32sim.c `
+  -o examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc `
+  --arch rv32im --ram-bytes 4096 --linux-syscalls
+.\build\bfr.exe --linux-syscalls --max-tape 134217728 `
+  .\examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc
+```
+
+加 `--jit` 或 `--aot` 会在运行时把热点循环编译为原生代码；截图为 JIT 后端的
+运行。把整个内核直接降低为 Brainfuck 仍是实验路线：4 MiB 镜像会生成约 24 MB
+的 `.bfc` 和 67 亿条 BF 命令，目前还不能完成启动。BF 编译的模拟器是当前可行
+路线；原生参考模拟器约一秒即可启动同一镜像。里程碑与时间估算见
+[`examples/linux_kernel/docs/SPIKE.zh.md`](examples/linux_kernel/docs/SPIKE.zh.md)。
+
+![Linux 内核在 bfr 上启动](docs/a_running_linux.png)
+
 ## 流水线
 
 ```
@@ -353,3 +427,9 @@ Linux 系统调用模式、支持的调用与 BF 输入输出协议见 [SYSCALLS
   `putc`。`printf` 支持普通文本、`%%`、`%s`、`%c`。EOF 与 NUL 的返回值均为零。
 - RV32M 的八条乘除指令均已实现，使用 `--arch rv32im` 启用。完整清单见
   [LIMITATIONS.zh.md](LIMITATIONS.zh.md)。
+
+## 致谢
+
+本项目大量使用 AI Agent 书写，感谢 DeepSeek v4.1 Flash 1214 和 GPT 6.3 Astra。
+
+欢迎打赏，USDT-BEP20 收款地址：`0x8043457D5887a29c864F5628fE5b61dF0d000721`。

@@ -8,6 +8,90 @@ repository. Each stage can be run and tested on its own, which makes it possible
 to compare the same program at every level: RV32I simulation, the stage1
 reference interpreter, and real Brainfuck execution.
 
+## Highlights
+
+The three results below are built through the complete chain in this
+repository, from C source to Brainfuck, and run on `bfr`.
+
+### MD5
+
+[`examples/md5.c`](examples/md5.c) is a full RFC 1321 MD5 implementation. It is
+compiled through GCC, the RV32I backend and the stage1 polyfill into
+[`examples/md5.bfc`](examples/md5.bfc) (113,339 bytes, 5,306,022 BF commands,
+1,165,449 folded operations). The program reads one line from stdin and prints
+the lowercase hex digest:
+
+```powershell
+'abc' | .\build\bfr.exe --linux-syscalls --quiet .\examples\md5.bfc
+# 900150983cd24fb0d6963f7d28e17f72
+```
+
+The screenshot shows a run on the optimizing interpreter: 5,277,386
+dispatched operations and 816,033,725 BF steps, about 0.48 s on the development
+machine (17.07 G steps/s). The first run writes `md5.bfr_cache` next to the
+program; later runs load the optimized IR from it.
+
+![MD5 in bfr](docs/md5.png)
+
+### HTTPS client
+
+[`examples/linux_https.c`](examples/linux_https.c) and BearSSL 0.6 are compiled
+as an RV32IM image and lowered to Brainfuck (`build/https-debug.bfc`,
+2,534,973 bytes, 616,426,478 BF commands). The TLS 1.2 handshake, certificate
+chain and hostname verification, HTTP/1.0 GET and response parsing run in the
+guest. Only TCP and host time/random bytes go through the Linux RV32 syscall
+transport (`socket`, `connect`, `sendto`, `read`, `clock_gettime`,
+`getrandom`).
+
+```powershell
+python examples/run_guest_https.py --rebuild   # rebuild and run local TLS test
+python examples/run_https.py local --aot       # local test with AOT backend
+python examples/run_https.py public https://www.bearssl.org/ --print-body
+```
+
+`build_linux_https.py` embeds the target host, IPv4 address, port, path and
+DER root certificate at build time. The screenshot shows the syscall trace
+while the guest completes the TLS handshake and sends the request.
+
+![HTTPS client syscall trace](docs/https_cliect.png)
+
+### Linux kernel port
+
+[`examples/linux_kernel/`](examples/linux_kernel/README.md) runs a real minimal
+Linux 6.12 `!MMU` RV32IMA kernel with a busybox initramfs. The current BF route
+compiles the freestanding RV32IMA simulator
+[`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) into
+[`spike_rv32sim_linux.bfc`](examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc)
+(3,106,264 bytes). With `--linux-syscalls` the simulator loads
+`vmlinux.sim.bin` and `virt4m.dtb` through Linux syscalls and interprets the
+guest on the BF target. The kernel reaches `/init`, runs `bash -c 'uname -a'`
+and prints:
+
+```
+Run /init as init process
+Linux (none) 6.12.0 ... riscv32
+Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
+```
+
+```powershell
+python compiler.py examples/linux_kernel/sim/spike_rv32sim.c `
+  -o examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc `
+  --arch rv32im --ram-bytes 4096 --linux-syscalls
+.\build\bfr.exe --linux-syscalls --max-tape 134217728 `
+  .\examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc
+```
+
+Adding `--jit` or `--aot` compiles hot loops into native code at runtime; the
+screenshot shows a run with the JIT backend. Directly lowering the whole
+kernel to Brainfuck remains experimental: the 4 MiB image lowers to about
+24 MB of `.bfc` with 6.7 billion BF commands and does not yet complete a boot.
+The BF-compiled simulator is the current feasible route; the native reference
+simulator boots the same image in about one second. See
+[`examples/linux_kernel/docs/SPIKE.md`](examples/linux_kernel/docs/SPIKE.md)
+for milestones and timing.
+
+![Linux kernel booting on bfr](docs/a_running_linux.png)
+
 ## Pipeline
 
 ```
@@ -399,3 +483,11 @@ in [SYSCALLS.md](SYSCALLS.md). The full implemented/unimplemented list is in
   EOF and NUL both return zero.
 - All eight RV32M multiply/divide instructions are implemented; enable them with
   `--arch rv32im`. See [LIMITATIONS.md](LIMITATIONS.md).
+
+## Acknowledgements
+
+Most of this project was written with AI agents. Thanks to DeepSeek v4.1 Flash
+1214 and GPT 6.3 Astra.
+
+Donations are welcome: USDT-BEP20 address
+`0x8043457D5887a29c864F5628fE5b61dF0d000721`.
