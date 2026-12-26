@@ -15,31 +15,40 @@ SYSCALLS.md for the Linux RV32 syscall convention.
 ## Memory layout (stage1 tape1 / tape2)
 
     tape1 cell 0..31      x0..x31 (RV32I general registers; x0 is always 0 and never written)
-    tape1 cell 32..35     scratch t0
-    tape1 cell 36..39     scratch t1
-    tape1 cell 40..43     scratch t2
-    tape1 cell 44..47     PC
-    tape1 cell 48..51     next block id (for dispatch)
-    tape1 cell 52         RUN (run flag)
-    tape1 cell 56         exit code
-    tape1 cell 104..119   dynamic memory-service arguments and temporaries
-    tape1 cell 120+k      RAM[4k .. 4k+3] (one word, little-endian byte order)
+    tape1 cell 32..40     scratch t0..t8
+    tape1 cell 41..47     NEXT, GUARD, MATCHFLAG, RUN, EXIT, PC, DVAL
+    tape1 cell 48..62     dynamic memory-service state and bank-selection temporaries
+    tape1 cell 64..130    Linux syscall state (linux_syscalls.py)
+    tape1 cell 256+k      mapped memory word k (one word per cell, little-endian bytes)
+
+Mapped words include RAM, writable image sections, read-only data and
+executable image words.  Each contiguous run is split into `MemoryBank`s of at
+most `MEM_BANK_WORDS` (65536) words, the limit of stage1's 16-bit `f`/`F`
+offset; a bank is accessed by writing the bank-local word index to `MEM_INDEX`
+and using `f1@base_cell` / `F1@base_cell`.  Static addresses use direct cell
+offsets, dynamic addresses select a bank and index it through `f`/`F`, and
+partial-mask boundary words use a small fallback tree.  Initialization writes
+every non-zero mapped word in chunks of at most `INIT_CHUNK_WORDS` words.
 
 ## Control flow
 
 RV32I is an arbitrary CFG while stage1 only has loops, no goto.  Approach:
 
-1. Split the image into basic blocks at **jump targets**.
+1. Split the image into basic blocks at **jump targets**, dynamic loads/stores
+   and Linux ecall instructions.
 2. Compile each block into a stage1 fragment guarded by "block id == this block":
-        _dispatch_flag = (next_block == k)
-        _dispatch_flag[ ... execute this block body ... ]
-   Blocks are tested in turn and can reuse the same guard cell.
-3. The `RUN` loop tests each block in block-id order, then the shared services.
-   Each block writes its successor into `NEXT`.  Indirect jumps translate the
-   target address into a block id through a shared service.  `halt` eventually
-   clears `RUN`.
+        GUARD = (NEXT == k)
+        GUARD[ ... execute this block body ... ]
+   Blocks are tested in turn and reuse the same guard cell; larger images use
+   a binary partition tree over block ids.
+3. The `RUN` loop dispatches blocks, then the shared services.  Each block
+   writes its successor into `NEXT`.  Indirect jumps translate the target
+   address into a block id through a shared service.  `halt` eventually clears
+   `RUN`.
 
-Each outer iteration checks every guard once; each guard compares against a
+Dynamic loads and stores use the shared read and write services so their
+`f`/`F` expansions are emitted once instead of once per access site.  Each
+outer iteration checks each block guard once; each guard compares against a
 constant block id.
 
 ## Why compile directly instead of writing an interpreter
@@ -121,13 +130,30 @@ def decode(word: int) -> dict:
 class FlatRAM:
     """Writable contiguous stack and workspace; each word maps to one stage1 cell."""
 
-    def __init__(self, base_cell: int, nwords: int, indexed: bool = False):
+    def __init__(self, base_cell: int, nwords: int, indexed: bool = True):
         self.base_cell = base_cell
         self.nwords = nwords
         self.indexed = indexed
 
     def cell(self, word_index: int) -> int:
         return self.base_cell + word_index
+
+
+class MemoryBank:
+    """A contiguous run of fully mapped RV32 words mapped to consecutive stage1 cells.
+
+    ``start_word`` is ``byte_address >> 2``; word ``start_word + i`` lives in
+    stage1 cell ``base_cell + i``.  Banks are capped at ``MEM_BANK_WORDS``
+    words and accessed with stage1's indirect ``f``/``F`` at a base cell
+    >= 256.
+    """
+
+    __slots__ = ("start_word", "nwords", "base_cell")
+
+    def __init__(self, start_word: int, base_cell: int, nwords: int = 1):
+        self.start_word = start_word
+        self.base_cell = base_cell
+        self.nwords = nwords
 
 # =========================================================================== #
 # stage1 code emitter
@@ -187,37 +213,45 @@ class Emit:
         return [o for x, o in zip(self.lines, self.owners) if x]
 
     # ---------- registers / cells ----------
+    # Cells 0..31 are the RV32 register file, so x0..x31 stay at fixed low
+    # addresses (tests and heatmaps rely on that).  Everything the hot paths
+    # touch repeatedly is packed immediately after it: a stage1 cell costs
+    # 64 BF cells of head movement, so distance between cooperating cells is
+    # the dominant cost of the generated code.
     REG = 0          # x0..x31
     T0 = 32
-    T1 = 36
-    T2 = 40
-    PC = 44
-    NEXT = 48
-    RUN = 52
-    EXIT = 56
-    GUARD = 60
-    T3 = 76
-    INDEX = 79         # Adjacent to the condition cell to reduce head movement during expanded memory access
-    T4 = 80
-    T5 = 84
-    T6 = 88
-    T7 = 92
-    T8 = 96
-    MEM_INDEX = 97     # The next stage1 cell is the indexed word operand.
-    DVAL = 68          # Target address for the shared indirect-jump service
-    MATCHFLAG = 100    # Comparison cell for the shared indirect-jump service (does not reuse GUARD)
+    T1 = 33
+    T2 = 34
+    T3 = 35
+    T4 = 36
+    T5 = 37
+    T6 = 38
+    T7 = 39
+    T8 = 40
+    NEXT = 41          # successor block id
+    GUARD = 42         # block guard flag, adjacent to NEXT
+    MATCHFLAG = 43     # dispatch partition flag, adjacent to NEXT
+    RUN = 44           # outer dispatch loop flag
+    EXIT = 45          # ecall exit status
+    PC = 46            # reserved for debug/heatmap metadata
+    DVAL = 47          # target address for the indirect-jump service
 
     # Dynamic memory-service state remains valid throughout a service call.
-    MEM_ADDR = 104
-    MEM_VALUE = 105
-    MEM_COUNT = 106
-    MEM_KIND = 107
-    MEM_RD = 108
-    MEM_RETURN = 109
-    MEM_WORD = 110
-    MEM_BYTE = 111
-    MEM_MASK = 112
-    MEM_TMP = 113
+    MEM_ADDR = 48
+    MEM_VALUE = 49
+    MEM_COUNT = 50
+    MEM_KIND = 51
+    MEM_RD = 52
+    MEM_RETURN = 53
+    MEM_WORD = 54
+    MEM_BYTE = 55
+    MEM_MASK = 56
+    MEM_TMP = 57
+    MEM_INDEX = 58      # index cell for f/F; the next cell is the operand/result
+    MEM_INDEX_OP = 59   # must stay adjacent to MEM_INDEX
+    MEM_WINDEX = 60     # word address (byte address >> 2)
+    MEM_BFLAG = 61      # bank-tree partition flag, adjacent to MEM_WINDEX
+    MEM_RFLAG = 62      # bank range-check flag
 
     @staticmethod
     def reg(i: int) -> int:
@@ -239,11 +273,15 @@ class Emit:
     def copy(self, dst: int, src: int, tape: int = 0,
              sp: int | None = None) -> None:
         """dst = src (src preserved). The head **stays on dst** when done."""
+        if dst == src:
+            return
         self.at(tape, dst)
         self.raw(f"c{tape+1}@{src}")
 
     def write(self, dst: int, src: int) -> None:
         """dst = src; the stage1 head stays on src, avoiding positioning instructions in the middle of the code."""
+        if dst == src:
+            return
         self.at(0, src)
         self.raw(f"w1@{dst}")
 
@@ -325,10 +363,9 @@ class Emit:
     def eq_const(self, src: int, k: int, out: int, scratch: int) -> None:
         """out = (src == k) ? 1 : 0.  src is preserved; k is a compile-time constant.
 
-        Implementation: out = src ^ k ; out = (out == 0).
-        Warning: every step must call at() explicitly -- stage1's X/L act only
-        on the cell under the **current head**, and relying on the previous
-        instruction's position drifts out of sync after repeated calls.
+        Implementation: out = src ^ k ; out = (out == 0).  The polyfill fuses
+        `X#k` followed by `L#1` into a single equality test, so keeping the two
+        instructions adjacent matters.
         """
         self.copy(out, src)
         if k:
@@ -347,19 +384,19 @@ class Emit:
         forever (observed in practice in this project).
         """
         self.copy(scratch, cond)
-        self.loop_open(scratch)
-        self.raw("-1")                   # clear (executed only once)
+        self.flag_open(scratch)
+        self.zero(scratch)
         self.copy(dst, src)
-        self.loop_close(scratch)
+        self.flag_close(scratch)
 
     def if_assign_const(self, dst: int, k: int, cond: int,
                         scratch: int) -> None:
         """If cond is non-zero then dst = k (constant)."""
         self.copy(scratch, cond)
-        self.loop_open(scratch)
-        self.raw("-1")
+        self.flag_open(scratch)
+        self.zero(scratch)
         self.setc(dst, k)
-        self.loop_close(scratch)
+        self.flag_close(scratch)
 
     # ---------- predicate helpers ----------
     def is_zero(self, dst: int, src: int, tape: int = 0) -> None:
@@ -389,10 +426,10 @@ class Emit:
         """
         f = self.T2                      # dedicated flag cell
         self.e.is_nonzero(f, cond, tape)
-        self.loop_open(f, tape)
-        self.raw(f"-{tape+1}")           # clear (runs only once)
+        self.flag_open(f)
+        self.zero(f)
         body()
-        self.loop_close(f, tape)
+        self.flag_close(f)
 
     def if_else_cell(self, cond: int, then_body, else_body,
                      tape: int = 0) -> None:
@@ -400,14 +437,14 @@ class Emit:
         f, nf = self.T1, self.T2
         self.e.is_nonzero(f, cond, tape)
         self.e.is_zero(nf, cond, tape)
-        self.loop_open(f, tape)
-        self.raw(f"-{tape+1}")
+        self.flag_open(f)
+        self.zero(f)
         then_body()
-        self.loop_close(f, tape)
-        self.loop_open(nf, tape)
-        self.raw(f"-{tape+1}")
+        self.flag_close(f)
+        self.flag_open(nf)
+        self.zero(nf)
         else_body()
-        self.loop_close(nf, tape)
+        self.flag_close(nf)
 
 # =========================================================================== #
 # RV32I -> stage1 compiler
@@ -448,8 +485,21 @@ class RV32Compiler(LinuxSyscallsMixin):
     #: grows downward from the top, and gcc stack frames commonly use positive
     #: offsets such as `sw ra,60(sp)`, so enough space is needed.
     RAM_WORDS = 64
-    #: Starting cell of the RAM slots on stage1 tape1 (right after the scalar cells)
-    RAM_CELL_BASE = 120
+    #: First stage1 cell of the mapped-memory region.  Cells 0..130 hold the
+    #: register file, temporaries, dispatch state and the Linux syscall engine.
+    #: stage1's indirect word access ``fN@k``/``FN@k`` requires ``k >= 256``,
+    #: so RAM, writable image words and read-only image words all live from
+    #: here upward and are addressed through contiguous banks.
+    MEM_CELL_BASE = 256
+    #: Maximum words per indirect bank.  stage1's ``f``/``F`` offset is 16-bit
+    #: (0..65535), so one bank covers up to 256 KiB; larger runs are split into
+    #: several banks and each leaf stays within the offset range.  Each ``f``
+    #: expands to about 700 KB of BF text, so using the largest legal bank
+    #: avoids duplicating that expansion across many leaves.
+    MEM_BANK_WORDS = 65536
+    #: Longest ``Y`` initialization run, bounding single stage1 lines for
+    #: large images.
+    INIT_CHUNK_WORDS = 1024
     INDIRECT_SERVICE_OFFSET = 4  # Reserved IDs below this belong to memory and Linux services.
     DISPATCH_LIMIT = 64
 
@@ -458,9 +508,6 @@ class RV32Compiler(LinuxSyscallsMixin):
                  sections: dict | None = None, ram_bytes: int | None = None,
                  linux_syscalls: bool = False):
         self.linux_syscalls = linux_syscalls
-        # The syscall message marshaller uses cells 120..143 for its state.
-        if linux_syscalls:
-            self.RAM_CELL_BASE = 144
         self.image = prog_image
         self.symbols = symbols
         self.base = base
@@ -523,36 +570,68 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.ram_base = (max(end for _, end in ranges) + 0xfff) & ~0xfff
         if self.ram_base + ram_bytes > 1 << 32:
             raise LowerError("RAM 地址范围超出 RV32 地址空间")
-        indexed = ram_bytes // 4 + len(self.write_masks) >= 1024
-        self.ram = FlatRAM(256 if indexed else self.RAM_CELL_BASE, ram_bytes // 4, indexed)
         self.memory_cells: dict[int, int] = {}
-        for i in range(self.ram.nwords):
-            addr = self.ram_base + 4 * i
-            self.memory_cells[addr] = self.ram.cell(i)
+        self.read_cells: dict[int, int] = {}
+        next_cell = self.MEM_CELL_BASE
+
+        def group_runs(addr_list: list[int]) -> list[list[int]]:
+            runs: list[list[int]] = []
+            cur: list[int] = []
+            for a in addr_list:
+                if cur and a != cur[-1] + 4:
+                    runs.append(cur)
+                    cur = []
+                cur.append(a)
+            if cur:
+                runs.append(cur)
+            return runs
+
+        def alloc_run(addrs: list[int], cells: dict[int, int]) -> None:
+            nonlocal next_cell
+            for start in range(0, len(addrs), self.MEM_BANK_WORDS):
+                chunk = addrs[start:start + self.MEM_BANK_WORDS]
+                base = next_cell
+                for i, a in enumerate(chunk):
+                    cells[a] = base + i
+                next_cell = base + len(chunk)
+
+        ram_words = ram_bytes // 4
+        ram_addrs = [self.ram_base + 4 * i for i in range(ram_words)]
+        for addr in ram_addrs:
             self.memory_values[addr] = 0
             self.read_masks[addr] = MASK32
             self.write_masks[addr] = MASK32
+        alloc_run(ram_addrs, self.memory_cells)
+        self.ram = FlatRAM(self.memory_cells[ram_addrs[0]], ram_words, True)
         # Writable image sections use separate cells; addresses remain the ones the assembler gave.
-        for i, addr in enumerate(sorted(a for a in self.write_masks
-                                        if a not in self.memory_cells)):
-            self.memory_cells[addr] = self.ram.cell(self.ram.nwords + i)
+        writable_addrs = sorted(a for a in self.write_masks
+                                if a not in self.memory_cells)
+        for run in group_runs(writable_addrs):
+            alloc_run(run, self.memory_cells)
         self.rom = {a: v for a, v in self.memory_values.items()
                     if a not in self.memory_cells}
+        # Every read-only image word also gets a cell so runtime reads can use
+        # chunked indirect f/F banks instead of a per-address tree over all
+        # memory.  Non-executable data is placed first so hot rodata banks get
+        # the lowest base cells.
         self.read_cells = self.memory_cells.copy()
-        if self.ram.indexed:
-            next_cell = len(self.memory_cells)
-            rom_order = sorted(self.rom, key=lambda addr: (addr in exec_words, addr))
-            for i, addr in enumerate(rom_order, next_cell):
-                self.read_cells[addr] = self.ram.cell(i)
+        nonexec_rom = sorted(a for a in self.rom if a not in exec_words)
+        exec_rom = sorted(a for a in self.rom if a in exec_words)
+        for run in group_runs(nonexec_rom):
+            alloc_run(run, self.read_cells)
+        for run in group_runs(exec_rom):
+            alloc_run(run, self.read_cells)
         # Syscall data buffers live in writable RAM/data or read-only data
         # sections.  Executable code words are excluded from the syscall
-        # buffer selection tree so larger programs do not blow up the
-        # generated syscall service.
+        # buffer banks so larger programs do not expose code through syscall
+        # buffer validation.
         self.exec_words = exec_words
         self.syscall_read_masks = {w: m for w, m in self.read_masks.items()
                                    if w not in exec_words}
         self.syscall_memory_values = {w: v for w, v in self.memory_values.items()
                                       if w not in exec_words}
+        self._bank_cache: dict[
+            str, tuple[list[MemoryBank], list[int], list[int], list[int]]] = {}
         # Initial stack pointer: the **top** of RAM (the stack grows downward,
         # but gcc's in-frame offsets are positive `xx(sp)`, so sp should point
         # to a top position that leaves space below).
@@ -611,10 +690,11 @@ class RV32Compiler(LinuxSyscallsMixin):
         while True:
             self.build_blocks(extra_leaders)
             self.scan_sp_consts()
-            splits = {addrs[i + 1] for _, addrs in self.blocks
-                      for i, addr in enumerate(addrs[:-1])
-                      if decode(self.words[addr])['kind'] in ('load', 'store')
-                      and self._mem_consts.get(addr) is None}
+            splits = set()
+            splits.update(addrs[i + 1] for _, addrs in self.blocks
+                          for i, addr in enumerate(addrs[:-1])
+                          if decode(self.words[addr])['kind'] in ('load', 'store')
+                          and self._mem_consts.get(addr) is None)
             if self.linux_syscalls:
                 splits.update(addrs[i + 1] for _, addrs in self.blocks
                               for i, addr in enumerate(addrs[:-1])
@@ -645,26 +725,27 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.setc(e.reg(1), 0xFFFFFFFC)
         # Stack pointer x2 points to the end of simulated RAM (grows downward)
         e.setc(e.reg(2), self.sp_init)
-        if self.ram.indexed:
-            run = bytearray()
-            start, last = 0, -2
-            for addr, cell in sorted(self.read_cells.items(), key=lambda item: item[1]):
-                value = self.memory_values[addr]
-                if not value:
-                    continue
-                if cell != last + 1:
-                    if run:
-                        e.raw(f"Y1@{start}:{run.hex()}")
-                    run.clear()
-                    start = cell
-                run.extend(value.to_bytes(4, "little"))
-                last = cell
-            if run:
-                e.raw(f"Y1@{start}:{run.hex()}")
-        else:
-            for addr, cell in self.read_cells.items():
-                if self.memory_values[addr]:
-                    e.setc(cell, self.memory_values[addr])
+        # Initialise all nonzero mapped words with chunked Y runs.  Chunking
+        # bounds a single stage1 line for large images; zero words (RAM and
+        # .bss) are left at the tape's default zero value.
+        run = bytearray()
+        start, last = 0, -2
+        run_words = 0
+        for addr, cell in sorted(self.read_cells.items(), key=lambda item: item[1]):
+            value = self.memory_values[addr]
+            if not value:
+                continue
+            if cell != last + 1 or run_words >= self.INIT_CHUNK_WORDS:
+                if run:
+                    e.raw(f"Y1@{start}:{run.hex()}")
+                run.clear()
+                start = cell
+                run_words = 0
+            run.extend(value.to_bytes(4, "little"))
+            last = cell
+            run_words += 1
+        if run:
+            e.raw(f"Y1@{start}:{run.hex()}")
         e.setc(e.RUN, 1)
         e.setc(e.NEXT, self.block_of(self.entry) or 0)
         # Outer dispatch loop: exits naturally once halt clears RUN
@@ -972,7 +1053,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         e = self.e
         service = len(self.blocks) + self.INDIRECT_SERVICE_OFFSET
         e.eq_const(e.NEXT, service, e.GUARD, e.T5)
-        e.loop_open(e.GUARD)
+        e.flag_open(e.GUARD)
         e.zero(e.GUARD)
 
         def resolve(lo: int, hi: int) -> None:
@@ -989,11 +1070,11 @@ class RV32Compiler(LinuxSyscallsMixin):
 
         resolve(0, len(self.blocks))
         e.eq_const(e.NEXT, service, e.MATCHFLAG, e.T5)
-        e.loop_open(e.MATCHFLAG)
+        e.flag_open(e.MATCHFLAG)
         e.zero(e.MATCHFLAG)
         self.halt()
-        e.loop_close(e.MATCHFLAG)
-        e.loop_close(e.GUARD)
+        e.flag_close(e.MATCHFLAG)
+        e.flag_close(e.GUARD)
         e.at(0, e.RUN)
 
     def _partition(self, value: int, pivot: int, flag: int,
@@ -1017,42 +1098,78 @@ class RV32Compiler(LinuxSyscallsMixin):
     def gen_op_imm(self, d: dict, addr: int) -> None:
         e = self.e
         rd, rs1, imm, f3, f7 = d["rd"], d["rs1"], d["imm"], d["f3"], d["f7"]
+        if rd == 0:
+            return
+        r = e.reg(rd)
+        uimm = imm & MASK32
+
+        def move_if_needed() -> None:
+            if rd != rs1:
+                e.copy(r, e.reg(rs1))
+
         if f3 == 0:                                   # ADDI
-            if rd == 0:
+            if rs1 == 0:
+                self.set_reg_const(rd, uimm)
                 return
-            if rd == rs1:
-                e.addi(e.reg(rd), imm)
-            else:
-                self.set_reg(rd, e.reg(rs1))
-                if rd:
-                    e.addi(e.reg(rd), imm)
+            move_if_needed()
+            if uimm:
+                e.addi(r, imm)
         elif f3 == 2:                                 # SLTI
             self.gen_slti(d, signed=True)
         elif f3 == 3:                                 # SLTIU
             self.gen_slti(d, signed=False)
         elif f3 == 4:                                 # XORI
-            self.set_reg(rd, e.reg(rs1))
-            if rd:
-                e.at(0, e.reg(rd)); e.raw(f"X1#0x{imm & MASK32:08x}")
+            if rs1 == 0:
+                self.set_reg_const(rd, uimm)
+                return
+            if uimm == 0:
+                move_if_needed()
+            elif uimm == MASK32:
+                move_if_needed()
+                e.not_(r)
+            else:
+                move_if_needed()
+                e.at(0, r)
+                e.raw(f"X1#0x{uimm:08x}")
         elif f3 == 6:                                 # ORI
-            self.set_reg(rd, e.reg(rs1))
-            if rd:
-                e.at(0, e.reg(rd)); e.raw(f"O1#0x{imm & MASK32:08x}")
+            if rs1 == 0:
+                self.set_reg_const(rd, uimm)
+                return
+            if uimm == 0:
+                move_if_needed()
+            elif uimm == MASK32:
+                self.set_reg_const(rd, MASK32)
+            else:
+                move_if_needed()
+                e.at(0, r)
+                e.raw(f"O1#0x{uimm:08x}")
         elif f3 == 7:                                 # ANDI
-            self.set_reg(rd, e.reg(rs1))
-            if rd:
-                e.at(0, e.reg(rd)); e.raw(f"A1#0x{imm & MASK32:08x}")
+            if uimm == MASK32:
+                move_if_needed()
+            elif uimm == 0 or rs1 == 0:
+                e.zero(r)
+            else:
+                move_if_needed()
+                e.at(0, r)
+                e.raw(f"A1#0x{uimm:08x}")
         elif f3 == 1:                                 # SLLI
-            self.set_reg(rd, e.reg(rs1))
-            if rd:
-                e.shl(e.reg(rd), imm & 31)
-        elif f3 == 5:
-            self.set_reg(rd, e.reg(rs1))
-            if rd:
-                if f7 & 0x20:
-                    e.sar(e.reg(rd), imm & 31)
-                else:
-                    e.shr(e.reg(rd), imm & 31)
+            sh = imm & 31
+            if rs1 == 0:
+                e.zero(r)
+            elif sh == 0:
+                move_if_needed()
+            else:
+                move_if_needed()
+                e.shl(r, sh)
+        elif f3 == 5:                                 # SRLI / SRAI
+            sh = imm & 31
+            if rs1 == 0:
+                e.zero(r)
+            elif sh == 0:
+                move_if_needed()
+            else:
+                move_if_needed()
+                (e.sar if (f7 & 0x20) else e.shr)(r, sh)
         else:
             raise LowerError(f"0x{addr:08x}: 未实现的 OP-IMM f3={f3}")
 
@@ -1062,16 +1179,19 @@ class RV32Compiler(LinuxSyscallsMixin):
         rd, rs1, imm = d["rd"], d["rs1"], d["imm"]
         if rd == 0:
             return
-        e.at(0, e.T0)
-        e.raw(f"c1@{e.reg(rs1)}")
-        if signed:
-            e.at(0, e.T0)
-            e.raw(f"J1#0x{imm & MASK32:08x}")
-        else:
-            e.at(0, e.T0)
-            e.raw(f"L1#0x{imm & MASK32:08x}")
-        e.at(0, e.reg(rd))
-        e.raw("c1@%d" % e.T0)
+        uimm = imm & MASK32
+        if rs1 == 0:
+            if signed:
+                v = 1 if imm > 0 else 0
+            else:
+                v = 1 if uimm else 0
+            self.set_reg_const(rd, v)
+            return
+        r = e.reg(rd)
+        if rd != rs1:
+            e.copy(r, e.reg(rs1))
+        e.at(0, r)
+        e.raw(("J" if signed else "L") + f"1#0x{uimm:08x}")
 
     # ---------------- OP (register-register) ----------------
     def gen_op_reg(self, d: dict, addr: int) -> None:
@@ -1090,34 +1210,89 @@ class RV32Compiler(LinuxSyscallsMixin):
         rd, rs1, rs2, f3, f7 = d["rd"], d["rs1"], d["rs2"], d["f3"], d["f7"]
         if rd == 0:
             return
+        r = e.reg(rd)
+        a = e.reg(rs1)
+        b = e.reg(rs2)
         if f7 == 1:                                   # M extension
             self.gen_m_op(rd, rs1, rs2, f3)
-        elif f3 == 0 and f7 == 0x20:                  # SUB
-            e.copy(e.T7, e.reg(rs2))                  # save rs2 first (prevent aliasing)
-            self.set_reg(rd, e.reg(rs1))
-            self.e.sub_from(e.reg(rd), e.T7)
-            e.zero(e.T7)
-        elif f3 == 0:                                 # ADD
-            e.copy(e.T7, e.reg(rs2))
-            self.set_reg(rd, e.reg(rs1))
-            self.e.add_to(e.reg(rd), e.T7)
-            e.zero(e.T7)
-        elif f3 == 4:                                 # XOR
-            e.copy(e.T7, e.reg(rs2))
-            self.set_reg(rd, e.reg(rs1))
-            self.e.xor_to(e.reg(rd), e.T7)
-            e.zero(e.T7)
-        elif f3 == 6:                                 # OR
-            e.copy(e.T7, e.reg(rs2))
-            self.set_reg(rd, e.reg(rs1))
-            self.e.or_to(e.reg(rd), e.T7)
-            e.zero(e.T7)
-        elif f3 == 7:                                 # AND
-            e.copy(e.T7, e.reg(rs2))
-            self.set_reg(rd, e.reg(rs1))
-            self.e.and_to(e.reg(rd), e.T7)
-            e.zero(e.T7)
-        elif f3 == 2:                                 # SLT (signed)
+            return
+        if f3 == 0 and f7 == 0x20:                    # SUB
+            if rs2 == 0:
+                if rd != rs1:
+                    e.copy(r, a)
+                return
+            if rs1 == 0:
+                if rd != rs2:
+                    e.copy(r, b)
+                e.not_(r)
+                e.addi(r, 1)
+                return
+            if rd == rs1:
+                if rs1 == rs2:
+                    e.zero(r)
+                else:
+                    e.sub_from(r, b)
+                return
+            if rd == rs2:
+                e.copy(e.T0, b)
+                e.copy(r, a)
+                e.sub_from(r, e.T0)
+                e.zero(e.T0)
+                return
+            e.copy(r, a)
+            e.sub_from(r, b)
+            return
+        if f3 in (4, 6, 7):                           # XOR / OR / AND
+            op = {4: e.xor_to, 6: e.or_to, 7: e.and_to}[f3]
+            if rs1 == rs2:
+                if f3 == 4:
+                    e.zero(r)
+                elif rd != rs1:
+                    e.copy(r, a)
+                return
+            if rs2 == 0:
+                if f3 == 7:
+                    e.zero(r)
+                elif rd != rs1:
+                    e.copy(r, a)
+                return
+            if rs1 == 0:
+                if f3 == 7:
+                    e.zero(r)
+                elif rd != rs2:
+                    e.copy(r, b)
+                return
+            if rd == rs1:
+                op(r, b)
+                return
+            if rd == rs2:
+                op(r, a)
+                return
+            e.copy(r, a)
+            op(r, b)
+            return
+        if f3 == 0:                                   # ADD
+            if rs2 == 0:
+                if rd != rs1:
+                    e.copy(r, a)
+                return
+            if rs1 == 0:
+                if rd != rs2:
+                    e.copy(r, b)
+                return
+            if rd == rs1:
+                if rs1 == rs2:
+                    e.shl(r, 1)
+                else:
+                    e.add_to(r, b)
+                return
+            if rd == rs2:
+                e.add_to(r, a)
+                return
+            e.copy(r, a)
+            e.add_to(r, b)
+            return
+        if f3 == 2:                                   # SLT (signed)
             self.gen_slt_var(d, signed=True)
         elif f3 == 3:                                 # SLTU (unsigned)
             self.gen_slt_var(d, signed=False)
@@ -1129,12 +1304,12 @@ class RV32Compiler(LinuxSyscallsMixin):
             raise LowerError(f"0x{addr:08x}: 未实现的 OP f3={f3}")
 
     def gen_m_op(self, rd: int, rs1: int, rs2: int, f3: int) -> None:
-        """RV32M; save both sources first, then write back to rd, supporting every register alias pattern."""
+        """RV32M; support every register alias pattern and keep temporaries near the register file."""
         e = self.e
-        a, b, result = e.T0, e.T1, e.T2
-        sa, sb, flag, nonzero, adjust = e.T3, e.T4, e.T5, e.T6, e.T8
-        e.copy(a, e.reg(rs1))
-        e.copy(b, e.reg(rs2))
+        r = e.reg(rd)
+        a, b = e.reg(rs1), e.reg(rs2)
+        t0, t1 = e.T0, e.T1
+        sa, sb, flag, nonzero, adjust = e.T2, e.T3, e.T4, e.T5, e.T6
 
         def negate(cell: int) -> None:
             e.not_(cell)
@@ -1144,37 +1319,76 @@ class RV32Compiler(LinuxSyscallsMixin):
             e.copy(flag, src)
             e.at(0, flag)
             e.raw("J1#0")
-            e.loop_open(flag)
-            e.raw("-1")
+            e.flag_open(flag)
+            e.zero(flag)
             negate(dst)
-            e.loop_close(flag)
+            e.flag_close(flag)
 
-        if f3 <= 3:
-            e.copy(result, a)
-            e.at(0, result)
-            e.raw(f"{'*' if f3 == 0 else 'u'}1@{b}")
+        if f3 == 0:                                   # MUL
+            if rs1 == rs2 == rd:
+                e.copy(t0, r)
+                e.at(0, r)
+                e.raw(f"*1@{t0}")
+                e.zero(t0)
+            elif rd == rs1:
+                e.at(0, r)
+                e.raw(f"*1@{b}")
+            elif rd == rs2:
+                e.at(0, r)
+                e.raw(f"*1@{a}")
+            else:
+                e.copy(r, a)
+                e.at(0, r)
+                e.raw(f"*1@{b}")
+            return
+        if f3 == 3:                                   # MULHU
+            if rs1 == rs2 == rd:
+                e.copy(t0, r)
+                e.at(0, r)
+                e.raw(f"u1@{t0}")
+                e.zero(t0)
+            elif rd == rs1:
+                e.at(0, r)
+                e.raw(f"u1@{b}")
+            elif rd == rs2:
+                e.at(0, r)
+                e.raw(f"u1@{a}")
+            else:
+                e.copy(r, a)
+                e.at(0, r)
+                e.raw(f"u1@{b}")
+            return
+        if f3 in (1, 2):                              # MULH / MULHSU
+            e.copy(t0, a)
+            e.copy(t1, b)
+            e.copy(r, t0)
+            e.at(0, r)
+            e.raw(f"u1@{t1}")
             # Signed high = unsigned high minus the opposite operand for
             # each signed input whose sign bit is set.
-            for src, other in ((a, b), (b, a))[:(2 if f3 == 1 else 1 if f3 == 2 else 0)]:
+            for src, other in ((t0, t1), (t1, t0))[:(2 if f3 == 1 else 1)]:
                 e.copy(flag, src)
                 e.at(0, flag)
                 e.raw("J1#0")
-                e.loop_open(flag)
-                e.raw("-1")
-                e.sub_from(result, other)
-                e.loop_close(flag)
-        elif f3 in (4, 5, 6, 7):
+                e.flag_open(flag)
+                e.zero(flag)
+                e.sub_from(r, other)
+                e.flag_close(flag)
+            return
+        if f3 in (4, 5, 6, 7):
             signed = f3 in (4, 6)
             remainder = f3 in (6, 7)
+            e.copy(t0, a)
+            e.copy(t1, b)
             if signed:
-                for dst, sign in ((a, sa), (b, sb)):
+                for dst, sign in ((t0, sa), (t1, sb)):
                     e.copy(sign, dst)
                     e.at(0, sign)
                     e.raw("J1#0")
                     if_negative(dst, dst)
-            e.copy(result, a)
-            e.at(0, result)
-            e.raw(f"{'e' if remainder else 'd'}1@{b}")
+            e.copy(r, t0)
+            e.at(0, r)
+            e.raw(f"{'e' if remainder else 'd'}1@{t1}")
             if signed:
                 if remainder:
                     e.copy(adjust, sa)
@@ -1182,19 +1396,18 @@ class RV32Compiler(LinuxSyscallsMixin):
                     # Division by zero returns all ones regardless of signs.
                     e.copy(flag, sa)
                     e.xor_to(flag, sb)
-                    e.is_nonzero(nonzero, b)
+                    e.is_nonzero(nonzero, t1)
                     e.zero(adjust)
-                    e.loop_open(nonzero)
-                    e.raw("-1")
+                    e.flag_open(nonzero)
+                    e.zero(nonzero)
                     e.copy(adjust, flag)
-                    e.loop_close(nonzero)
-                e.loop_open(adjust)
-                e.raw("-1")
-                negate(result)
-                e.loop_close(adjust)
-        else:
-            raise LowerError(f"非法 M 指令 f3={f3}")
-        self.set_reg(rd, result)
+                    e.flag_close(nonzero)
+                e.flag_open(adjust)
+                e.zero(adjust)
+                negate(r)
+                e.flag_close(adjust)
+            return
+        raise LowerError(f"非法 M 指令 f3={f3}")
 
     # ---------------- LOAD / STORE ----------------
     _LOAD_WIDTH = {0: 1, 1: 2, 2: 4, 4: 1, 5: 2}
@@ -1225,8 +1438,10 @@ class RV32Compiler(LinuxSyscallsMixin):
             raise LowerError(f"非法 load f3={f3}")
         width = self._LOAD_WIDTH[f3]
         self._check_static_access(const_addr, width, False)
+        if rd == 0:
+            return
         e = self.e
-        res, part = e.T7, e.T8
+        res = e.reg(rd)
         if (const_addr & 3) + width <= 4:
             self._static_word(res, const_addr & ~3)
             if const_addr & 3:
@@ -1238,10 +1453,9 @@ class RV32Compiler(LinuxSyscallsMixin):
                 self._sign_extend(res, 0x80, 0xffffff00)
             elif f3 == 1:
                 self._sign_extend(res, 0x8000, 0xffff0000)
-            self.set_reg(rd, res)
-            e.zero(res)
             return
         e.zero(res)
+        part = e.T0
         done = 0
         while done < width:
             addr = (const_addr + done) & MASK32
@@ -1261,8 +1475,6 @@ class RV32Compiler(LinuxSyscallsMixin):
             self._sign_extend(res, 0x80, 0xffffff00)
         elif f3 == 1:
             self._sign_extend(res, 0x8000, 0xffff0000)
-        self.set_reg(rd, res)
-        e.zero(res)
 
     def _sign_extend(self, cell: int, sign_bit: int, mask: int) -> None:
         """If the sign bit is 1, fill the high bits."""
@@ -1273,11 +1485,11 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.raw(f"L1#0x{sign_bit:08x}")
         e.at(0, c)
         e.raw("X1#0x00000001")
-        e.loop_open(c)
-        e.raw("-1")
+        e.flag_open(c)
+        e.zero(c)
         e.at(0, cell)
         e.raw(f"a1#0x{mask:08x}")  # high bits were originally zero
-        e.loop_close(c)
+        e.flag_close(c)
         e.zero(c)
 
     def gen_store(self, d: dict, const_addr: int | None = None) -> None:
@@ -1290,8 +1502,19 @@ class RV32Compiler(LinuxSyscallsMixin):
         width = self._STORE_WIDTH[f3]
         self._check_static_access(const_addr, width, True)
         e = self.e
-        value, part, old = e.T7, e.T8, e.T0
-        e.copy(value, e.reg(d["rs2"]))
+        src = e.reg(d["rs2"])
+        if width == 4 and (const_addr & 3) == 0:
+            cell = self.memory_cells[const_addr]
+            if d["rs2"] == 0:
+                e.zero(cell)
+            else:
+                e.write(cell, src)
+            return
+        value, part, old = e.T0, e.T1, e.T2
+        if d["rs2"] == 0:
+            e.zero(value)
+        else:
+            e.copy(value, src)
         done = 0
         while done < width:
             addr = (const_addr + done) & MASK32
@@ -1338,40 +1561,111 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.setc(e.MEM_RETURN, resume if resume is not None else len(self.blocks) + 2)
         e.setc(e.NEXT, len(self.blocks) + int(store))
 
+    def _bank_set(self, mode: str):
+        """Build (and cache) contiguous full-word banks plus partial-mask fallback words.
+
+        Modes:
+          read         normal reads (RAM + writable image + ROM)
+          sys_read     syscall buffer reads (executable code words excluded)
+          write        writes / writable-only read-modify-write
+          write_check  syscall write-permission validation
+        """
+        cached = self._bank_cache.get(mode)
+        if cached is not None:
+            return cached
+        if mode == "read":
+            masks, cells, values = self.read_masks, self.read_cells, self.memory_values
+        elif mode == "sys_read":
+            masks, cells, values = self.syscall_read_masks, self.read_cells, self.syscall_memory_values
+        elif mode == "write":
+            masks, cells, values = self.write_masks, self.memory_cells, self.memory_values
+        elif mode == "write_check":
+            masks, cells, values = self.write_masks, self.read_cells, self.memory_values
+        else:
+            raise LowerError(f"未知的内存映射模式 {mode}")
+        banks: list[MemoryBank] = []
+        fallback: list[int] = []
+        for addr in sorted(masks):
+            cell = cells.get(addr)
+            word = addr >> 2
+            if masks[addr] == MASK32 and cell is not None:
+                if (banks and banks[-1].nwords < self.MEM_BANK_WORDS
+                        and banks[-1].start_word + banks[-1].nwords == word
+                        and banks[-1].base_cell + banks[-1].nwords == cell):
+                    banks[-1].nwords += 1
+                else:
+                    banks.append(MemoryBank(word, cell))
+            else:
+                fallback.append(addr)
+        result = (banks, fallback, masks, cells)
+        self._bank_cache[mode] = result
+        return result
+
     def _select_mapped_word(self, store: bool, writable_only: bool = False,
                             check: str | None = None,
                             syscall_data: bool = False) -> None:
-        """Select a mapping by the word address of MEM_ADDR; unmapped reads yield
-        zero and writes have no effect.
+        """Select a mapped word for MEM_ADDR; unmapped reads yield zero and writes are ignored.
 
-        The selection tree branches on the address at runtime and is generated
-        only once.  Each leaf still checks the full word address so address holes
-        do not alias other mappings.
+        Fully mapped contiguous runs are grouped into ``MemoryBank`` objects and
+        accessed with stage1's indirect ``fN@base`` / ``FN@base``: the runtime
+        offset stays below ``MEM_BANK_WORDS`` and large images are split into
+        several banks.  Only partial-mask boundary words (and unmapped holes)
+        fall back to a small per-address selection tree.
         """
         e = self.e
-        e.copy(e.INDEX, e.MEM_ADDR)
-        e.shr(e.INDEX, 2)
+        e.copy(e.MEM_WINDEX, e.MEM_ADDR)
+        e.shr(e.MEM_WINDEX, 2)
         if not store:
             e.zero(e.MEM_WORD)
         if check == "write":
-            masks = self.write_masks
+            mode = "write_check"
         elif syscall_data:
-            masks = self.syscall_read_masks
-        else:
-            masks = self.read_masks
-        if check:
-            addresses = sorted(masks)
+            mode = "sys_read"
         elif store or writable_only:
-            addresses = sorted(self.memory_cells)
-        elif syscall_data:
-            addresses = sorted(self.syscall_memory_values)
+            mode = "write"
         else:
-            addresses = sorted(self.memory_values)
+            mode = "read"
+        banks, fallback, masks, cells = self._bank_set(mode)
+        valid = self.SC_VALID
 
-        def emit_leaf(addr: int, index: int, word: int, flag: int, valid: int) -> None:
-            e.eq_const(index, addr >> 2, flag, e.T5)
-            e.loop_open(flag)
-            e.zero(flag)
+        def emit_bank_leaf(bank: MemoryBank) -> None:
+            # idx = word_address - bank.start_word; valid iff idx < bank.nwords
+            # (unsigned subtraction also rejects addresses below the bank).
+            e.copy(e.MEM_INDEX, e.MEM_WINDEX)
+            if bank.start_word:
+                e.addi(e.MEM_INDEX, -bank.start_word)
+            e.copy(e.MEM_RFLAG, e.MEM_INDEX)
+            e.at(0, e.MEM_RFLAG)
+            e.raw(f"L1#0x{bank.nwords:08x}")
+            e.flag_open(e.MEM_RFLAG)
+            e.zero(e.MEM_RFLAG)
+            if check:
+                e.setc(valid, 1)
+            if store:
+                e.copy(e.MEM_INDEX_OP, e.MEM_WORD)
+                e.at(0, e.MEM_INDEX)
+                e.raw(f"F1@{bank.base_cell}")
+            else:
+                e.at(0, e.MEM_INDEX)
+                e.raw(f"f1@{bank.base_cell}")
+                e.copy(e.MEM_WORD, e.MEM_INDEX_OP)
+            e.flag_close(e.MEM_RFLAG)
+
+        def emit_banks(lo: int, hi: int) -> None:
+            if lo == hi:
+                return
+            if hi - lo == 1:
+                emit_bank_leaf(banks[lo])
+                return
+            mid = (lo + hi) // 2
+            self._partition(e.MEM_WINDEX, banks[mid].start_word, e.MEM_BFLAG,
+                            lambda: emit_banks(lo, mid),
+                            lambda: emit_banks(mid, hi))
+
+        def emit_leaf(addr: int) -> None:
+            e.eq_const(e.MEM_WINDEX, addr >> 2, e.MEM_RFLAG, e.T5)
+            e.flag_open(e.MEM_RFLAG)
+            e.zero(e.MEM_RFLAG)
             if check:
                 mask = masks[addr]
                 if mask == MASK32:
@@ -1382,90 +1676,41 @@ class RV32Compiler(LinuxSyscallsMixin):
                             e.copy(e.T6, e.MEM_ADDR)
                             e.at(0, e.T6)
                             e.raw(f"A1#3 X1#{lane} L1#1")
-                            e.loop_open(e.T6)
+                            e.flag_open(e.T6)
                             e.zero(e.T6)
                             e.setc(valid, 1)
-                            e.loop_close(e.T6)
+                            e.flag_close(e.T6)
             if store:
                 cell = self.memory_cells[addr]
                 mask = self.write_masks[addr]
                 if mask == MASK32:
-                    e.write(cell, word)
+                    e.write(cell, e.MEM_WORD)
                 else:
-                    e.copy(e.MEM_TMP, word)
+                    e.copy(e.MEM_TMP, e.MEM_WORD)
                     e.at(0, e.MEM_TMP)
                     e.raw(f"A1#0x{mask:08x}")
                     e.at(0, cell)
                     e.raw(f"A1#0x{(~mask) & MASK32:08x}")
                     e.add_to(cell, e.MEM_TMP)
             elif addr in self.read_cells:
-                e.copy(word, self.read_cells[addr])
+                e.copy(e.MEM_WORD, self.read_cells[addr])
             else:
-                e.setc(word, self.rom[addr])
-            e.loop_close(flag)
+                e.setc(e.MEM_WORD, self.rom.get(addr, 0))
+            e.flag_close(e.MEM_RFLAG)
 
-        def emit_tree(lo: int, hi: int, index: int, word: int, flag: int, valid: int) -> None:
+        def emit_fallback(lo: int, hi: int) -> None:
             if lo == hi:
                 return
             if hi - lo == 1:
-                emit_leaf(addresses[lo], index, word, flag, valid)
+                emit_leaf(fallback[lo])
                 return
             mid = (lo + hi) // 2
-            pivot = addresses[mid] >> 2
-            self._partition(index, pivot, flag,
-                            lambda: emit_tree(lo, mid, index, word, flag, valid),
-                            lambda: emit_tree(mid, hi, index, word, flag, valid))
+            self._partition(e.MEM_WINDEX, fallback[mid] >> 2, e.MEM_BFLAG,
+                            lambda: emit_fallback(lo, mid),
+                            lambda: emit_fallback(mid, hi))
 
-        if not self.ram.indexed:
-            emit_tree(0, len(addresses), e.INDEX, e.MEM_WORD, e.T4, self.SC_VALID)
-            return
-
-        # A single indirect BF fragment handles each contiguous interval.
-        ranges = []
-        cells = self.memory_cells if store else self.read_cells
-        for i, addr in enumerate(addresses):
-            cell = cells.get(addr)
-            if check or store:
-                mask = masks[addr]
-                if mask != MASK32:
-                    cell = None
-            if ranges and cell is not None:
-                start, end, base = ranges[-1]
-                if (base is not None and i - start < 65536 and cell == base + i - start
-                        and addr == addresses[start] + (i - start) * 4):
-                    ranges[-1] = (start, i + 1, base)
-                    continue
-            ranges.append((i, i + 1, cell))
-
-        def emit_ranges(lo: int, hi: int) -> None:
-            if lo == hi:
-                return
-            if hi - lo == 1:
-                start, end, base = ranges[lo]
-                if end - start == 1:
-                    emit_leaf(addresses[start], e.INDEX, e.MEM_WORD, e.T4, self.SC_VALID)
-                    return
-                e.copy(e.MEM_INDEX, e.INDEX)
-                e.addi(e.MEM_INDEX, -(addresses[start] >> 2))
-                e.copy(e.T4, e.MEM_INDEX)
-                e.raw(f"L1#{end - start}")
-                e.loop_open(e.T4)
-                e.zero(e.T4)
-                if store:
-                    e.copy(e.MEM_INDEX + 1, e.MEM_WORD)
-                e.at(0, e.MEM_INDEX)
-                e.raw(f"{'F' if store else 'f'}1@{base}")
-                if not store:
-                    e.copy(e.MEM_WORD, e.MEM_INDEX + 1)
-                if check:
-                    e.setc(self.SC_VALID, 1)
-                e.loop_close(e.T4)
-                return
-            mid = (lo + hi) // 2
-            self._partition(e.INDEX, addresses[ranges[mid][0]] >> 2, e.T4,
-                            lambda: emit_ranges(lo, mid), lambda: emit_ranges(mid, hi))
-
-        emit_ranges(0, len(ranges))
+        emit_banks(0, len(banks))
+        emit_fallback(0, len(fallback))
 
     def _shift_mem_lanes(self, cells: tuple[int, ...], left: bool) -> None:
         """Select a fixed byte shift according to the low two address bits."""
@@ -1475,96 +1720,103 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.raw("A1#0x00000003")
         for lane in range(1, 4):
             e.eq_const(e.T8, lane, e.T4, e.T5)
-            e.loop_open(e.T4)
+            e.flag_open(e.T4)
             e.zero(e.T4)
             for cell in cells:
                 (e.shl if left else e.shr)(cell, lane * 8)
-            e.loop_close(e.T4)
+            e.flag_close(e.T4)
 
     def gen_mem_service_guard(self, store: bool) -> None:
         e = self.e
         service = len(self.blocks) + int(store)
         e.eq_const(e.NEXT, service, e.GUARD, e.T5)
-        e.loop_open(e.GUARD)
+        e.flag_open(e.GUARD)
         e.zero(e.GUARD)
         if store:
             self._gen_mem_write_service()
         else:
             self._gen_mem_read_service()
         e.copy(e.NEXT, e.MEM_RETURN)
-        e.eq_const(e.MEM_RETURN, len(self.blocks) + 2, e.T4, e.T5)
-        e.loop_open(e.T4)
-        e.zero(e.T4)
+        e.eq_const(e.MEM_RETURN, len(self.blocks) + 2, e.MEM_RFLAG, e.T5)
+        e.flag_open(e.MEM_RFLAG)
+        e.zero(e.MEM_RFLAG)
         self.halt()
-        e.loop_close(e.T4)
-        e.loop_close(e.GUARD)
+        e.flag_close(e.MEM_RFLAG)
+        e.flag_close(e.GUARD)
         e.at(0, e.RUN)
 
     def _gen_mem_read_service(self) -> None:
-        """Assemble byte by byte from high address to low address; accesses spanning words use the same path."""
+        """Read bytes from high address to low address; aligned 4-byte loads use one word access."""
         e = self.e
         e.zero(e.MEM_VALUE)
-        if self.ram.indexed:
-            e.zero(e.MEM_MASK)
-            e.eq_const(e.MEM_COUNT, 4, e.T7, e.T5)
-            e.loop_open(e.T7)
-            e.zero(e.T7)
-            e.copy(e.T4, e.MEM_ADDR)
-            e.raw("A1#3 L1#1")
-            e.loop_open(e.T4)
-            e.zero(e.T4)
-            e.setc(e.MEM_MASK, 1)
-            e.loop_close(e.T4)
-            e.loop_close(e.T7)
-            e.eq_const(e.MEM_MASK, 0, e.T7, e.T5)
-            e.loop_open(e.T7)
-            e.zero(e.T7)
+        # Fast path: count == 4 and (addr & 3) == 0 -> one word read.
+        e.zero(e.MEM_MASK)
+        e.eq_const(e.MEM_COUNT, 4, e.T7, e.T5)
+        e.flag_open(e.T7)
+        e.zero(e.T7)
+        e.copy(e.T4, e.MEM_ADDR)
+        e.at(0, e.T4)
+        e.raw("A1#3 L1#1")
+        e.flag_open(e.T4)
+        e.zero(e.T4)
+        e.setc(e.MEM_MASK, 1)
+        e.flag_close(e.T4)
+        e.flag_close(e.T7)
+        e.eq_const(e.MEM_MASK, 0, e.T7, e.T5)
+        e.flag_open(e.T7)
+        e.zero(e.T7)
         e.copy(e.T8, e.MEM_COUNT)
         e.addi(e.T8, -1)
         e.add_to(e.MEM_ADDR, e.T8)
-        if self.ram.indexed:
-            e.loop_close(e.T7)
+        e.flag_close(e.T7)
         e.loop_open(e.MEM_COUNT)
         self._select_mapped_word(False)
-        if self.ram.indexed:
-            e.loop_open(e.MEM_MASK)
-            e.zero(e.MEM_MASK)
-            e.copy(e.MEM_VALUE, e.MEM_WORD)
-            e.setc(e.MEM_COUNT, 1)
-            e.setc(e.T7, 1)
-            e.loop_close(e.MEM_MASK)
-            e.at(0, e.T7)
-            e.raw("X1#1")
-            e.loop_open(e.T7)
-            e.zero(e.T7)
+        e.flag_open(e.MEM_MASK)
+        e.zero(e.MEM_MASK)
+        e.copy(e.MEM_VALUE, e.MEM_WORD)
+        e.setc(e.MEM_COUNT, 1)
+        e.setc(e.T7, 1)
+        e.flag_close(e.MEM_MASK)
+        e.at(0, e.T7)
+        e.raw("X1#1")
+        e.flag_open(e.T7)
+        e.zero(e.T7)
         self._shift_mem_lanes((e.MEM_WORD,), False)
         e.at(0, e.MEM_WORD)
         e.raw("A1#0x000000ff")
         e.shl(e.MEM_VALUE, 8)
         e.add_to(e.MEM_VALUE, e.MEM_WORD)
         e.addi(e.MEM_ADDR, -1)
-        if self.ram.indexed:
-            e.loop_close(e.T7)
+        e.flag_close(e.T7)
         e.addi(e.MEM_COUNT, -1)
         e.loop_close(e.MEM_COUNT)
         for kind, bit, mask in ((0, 0x80, 0xffffff00), (1, 0x8000, 0xffff0000)):
             e.eq_const(e.MEM_KIND, kind, e.T4, e.T5)
-            e.loop_open(e.T4)
+            e.flag_open(e.T4)
             e.zero(e.T4)
             self._sign_extend(e.MEM_VALUE, bit, mask)
-            e.loop_close(e.T4)
-        # x0 is never written; the destination register is supplied by the call site.
-        for rd in range(1, 32):
-            e.eq_const(e.MEM_RD, rd, e.T4, e.T5)
-            e.loop_open(e.T4)
-            e.zero(e.T4)
-            e.copy(e.reg(rd), e.MEM_VALUE)
-            e.loop_close(e.T4)
+            e.flag_close(e.T4)
+        # Write the loaded value to the destination register through a binary
+        # tree over rd 1..31 (x0 is never written).
+        def emit_rd_tree(lo: int, hi: int) -> None:
+            if lo == hi:
+                return
+            if hi - lo == 1:
+                e.eq_const(e.MEM_RD, lo, e.MEM_RFLAG, e.T5)
+                e.flag_open(e.MEM_RFLAG)
+                e.zero(e.MEM_RFLAG)
+                e.copy(e.reg(lo), e.MEM_VALUE)
+                e.flag_close(e.MEM_RFLAG)
+                return
+            mid = (lo + hi) // 2
+            self._partition(e.MEM_RD, mid, e.MEM_BFLAG,
+                            lambda: emit_rd_tree(lo, mid),
+                            lambda: emit_rd_tree(mid, hi))
+        emit_rd_tree(1, 32)
 
-    def _gen_mem_write_service(self) -> None:
-        """Write low bytes from low address to high address, preserving the other bits of each word."""
+    def _gen_mem_write_byte(self) -> None:
+        """Write the low byte of MEM_VALUE at MEM_ADDR, preserving other bytes."""
         e = self.e
-        e.loop_open(e.MEM_COUNT)
         self._select_mapped_word(False, writable_only=True)
         e.copy(e.MEM_BYTE, e.MEM_VALUE)
         e.at(0, e.MEM_BYTE)
@@ -1575,10 +1827,36 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.and_to(e.MEM_WORD, e.MEM_MASK)
         e.add_to(e.MEM_WORD, e.MEM_BYTE)
         self._select_mapped_word(True)
+
+    def _gen_mem_write_service(self) -> None:
+        """Write low bytes from low address to high address, preserving other bits of each word."""
+        e = self.e
+        # Fast path: aligned 4-byte store writes the whole word in one access.
+        e.zero(e.T4)
+        e.eq_const(e.MEM_COUNT, 4, e.T7, e.T5)
+        e.flag_open(e.T7)
+        e.zero(e.T7)
+        e.copy(e.T4, e.MEM_ADDR)
+        e.at(0, e.T4)
+        e.raw("A1#3 L1#1")
+        e.flag_close(e.T7)
+        e.copy(e.T6, e.T4)
+        e.at(0, e.T6)
+        e.raw("X1#1")
+        e.flag_open(e.T4)
+        e.zero(e.T4)
+        e.copy(e.MEM_WORD, e.MEM_VALUE)
+        self._select_mapped_word(True)
+        e.flag_close(e.T4)
+        e.flag_open(e.T6)
+        e.zero(e.T6)
+        e.loop_open(e.MEM_COUNT)
+        self._gen_mem_write_byte()
         e.shr(e.MEM_VALUE, 8)
         e.addi(e.MEM_ADDR, 1)
         e.addi(e.MEM_COUNT, -1)
         e.loop_close(e.MEM_COUNT)
+        e.flag_close(e.T6)
 
     # ---------------- branches ----------------
     def gen_branch(self, d: dict, addr: int) -> None:
@@ -1593,32 +1871,53 @@ class RV32Compiler(LinuxSyscallsMixin):
         f3, rs1, rs2, imm = d["f3"], d["rs1"], d["rs2"], d["imm"]
         taken = addr + imm
         fall = addr + 4
-        self.set_next(fall)                     # default fall-through
         cond = e.T1
         if f3 in (0, 1):                        # BEQ / BNE
-            # T0 = x[rs1] - x[rs2] (copy leaves the head on T0, but confirm explicitly)
-            e.copy(e.T0, e.reg(rs1))
-            e.at(0, e.T0)                       # Warning: must position explicitly
-            e.raw(f"r1@{e.reg(rs2)}")
-            # cond = (T0 == 0)
-            e.at(0, cond)                       # Warning: position explicitly on cond again
-            e.raw(f"c1@{e.T0}")
-            e.at(0, cond)                       # Warning: position on cond again before testing
-            e.raw("L1#0x00000001")
-            if f3 == 1:                         # BNE: invert
+            if rs1 == rs2:
+                self.set_next(taken if f3 == 0 else fall)
+                return
+            if rs1 == 0 or rs2 == 0:
+                other = rs2 if rs1 == 0 else rs1
+                e.is_zero(cond, e.reg(other))
+            else:
+                e.copy(cond, e.reg(rs1))
                 e.at(0, cond)
-                e.raw("X1#0x00000001")
+                e.raw(f"r1@{e.reg(rs2)}")
+                e.at(0, cond)
+                e.raw("L1#0x00000001")
+            if f3 == 1:                         # BNE: invert
+                self.invert_flag(cond)
         elif f3 in (4, 5, 6, 7):                # BLT / BGE / BLTU / BGEU
             signed = f3 in (4, 5)
-            self.cmp_reg_into(cond, rs1, rs2, signed=signed)
+            if rs1 == rs2:
+                self.set_next(taken if f3 in (5, 7) else fall)
+                return
+            if rs1 == 0 and not signed:
+                e.is_nonzero(cond, e.reg(rs2))
+            elif rs1 == 0:
+                e.copy(cond, e.reg(rs2))
+                e.at(0, cond)
+                e.raw("J1#0x00000001")
+                self.invert_flag(cond)
+            elif rs2 == 0 and signed:
+                e.copy(cond, e.reg(rs1))
+                e.at(0, cond)
+                e.raw("J1#0")
+            elif rs2 == 0:
+                e.zero(cond)
+            else:
+                e.copy(cond, e.reg(rs1))
+                e.at(0, cond)
+                e.raw(("s" if signed else "t") + f"1@{e.reg(rs2)}")
             if f3 in (5, 7):                    # BGE / BGEU: invert
                 self.invert_flag(cond)
         else:
             raise LowerError(f"0x{addr:08x}: 条件分支 f3={f3} 尚未实现")
-        e.loop_open(cond)
-        e.raw("-1")
+        self.set_next(fall)                     # default fall-through
+        e.flag_open(cond)
+        e.zero(cond)
         self.set_next(taken)
-        e.loop_close(cond)
+        e.flag_close(cond)
 
     def cmp_reg_into(self, dst: int, rs1: int, rs2: int, signed: bool) -> None:
         """dst = (x[rs1] < x[rs2]) ? 1 : 0 (runtime, 32-bit).
@@ -1652,10 +1951,10 @@ class RV32Compiler(LinuxSyscallsMixin):
                 e.copy(e.T0, e.reg(17))
                 e.at(0, e.T0); e.raw(f"X1#0x{svc:08x}")
                 e.is_zero(e.T1, e.T0)
-                e.loop_open(e.T1)
-                e.raw("-1")
+                e.flag_open(e.T1)
+                e.zero(e.T1)
                 body()
-                e.loop_close(e.T1)
+                e.flag_close(e.T1)
         elif (word >> 20) & 0xFFF == 0x001:       # ebreak
             self.svc_exit()
         else:
@@ -1677,21 +1976,73 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.raw(",1")
 
     def gen_slt_var(self, d: dict, signed: bool) -> None:
-        self.cmp_reg_into(self.e.T0, d['rs1'], d['rs2'], signed)
-        self.set_reg(d['rd'], self.e.T0)
+        e = self.e
+        rd, rs1, rs2 = d["rd"], d["rs1"], d["rs2"]
+        if rd == 0:
+            return
+        r = e.reg(rd)
+        if rs1 == rs2:
+            e.zero(r)
+            return
+        if rs1 == 0:
+            if signed:
+                e.copy(r, e.reg(rs2))
+                e.at(0, r)
+                e.raw("J1#0x00000001")
+                self.invert_flag(r)
+            else:
+                e.is_nonzero(r, e.reg(rs2))
+            return
+        if rs2 == 0:
+            if signed:
+                if rd != rs1:
+                    e.copy(r, e.reg(rs1))
+                e.at(0, r)
+                e.raw("J1#0")
+            else:
+                e.zero(r)
+            return
+        if rd == rs1:
+            e.at(0, r)
+            e.raw(("s" if signed else "t") + f"1@{e.reg(rs2)}")
+            return
+        if rd == rs2:
+            e.copy(e.T0, e.reg(rs2))
+            e.copy(r, e.reg(rs1))
+            e.at(0, r)
+            e.raw(("s" if signed else "t") + f"1@{e.T0}")
+            e.zero(e.T0)
+            return
+        e.copy(r, e.reg(rs1))
+        e.at(0, r)
+        e.raw(("s" if signed else "t") + f"1@{e.reg(rs2)}")
 
     def gen_shift_var(self, d: dict, left: bool, arith: bool) -> None:
         # Save the count before writing rd, which may also be rs2.
         e = self.e
-        n = e.T6
-        e.copy(n, e.reg(d['rs2']))
-        e.raw('A1#0x0000001f')
-        self.set_reg(d['rd'], e.reg(d['rs1']))
-        e.loop_open(n)
-        e.raw('-1')
+        rd, rs1, rs2 = d["rd"], d["rs1"], d["rs2"]
+        if rd == 0:
+            return
+        r = e.reg(rd)
+        if rs2 == 0:
+            if rd != rs1:
+                e.copy(r, e.reg(rs1))
+            return
+        if rs1 == 0:
+            e.zero(r)
+            return
+        n = e.T0
+        e.copy(n, e.reg(rs2))
+        e.at(0, n)
+        e.raw("A1#0x0000001f")
+        if rd != rs1:
+            e.copy(r, e.reg(rs1))
         shift = e.shl if left else e.sar if arith else e.shr
-        shift(e.reg(d['rd']), 1)
-        e.loop_close(n)
+        e.flag_open(n)
+        e.at(0, n)
+        e.raw("-1")
+        shift(r, 1)
+        e.flag_close(n)
 
 
 class LowerError(Exception):

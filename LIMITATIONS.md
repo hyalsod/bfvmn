@@ -69,8 +69,7 @@ Unimplemented instructions fail compilation with an explicit error.
 The guest sees a flat 32-bit address space assembled from the image sections,
 the stack/workspace and the Linux syscall buffers (when enabled). The mapping
 is static: every address that can be resolved at compile time is compiled to a
-direct access, and only runtime-computed addresses go through the shared memory
-service.
+direct access, while runtime-computed addresses use the shared memory service.
 
 - Stack and workspace default to 256 bytes and start at `0x10000`; use
   `--ram-bytes` to change the size (minimum 64, multiple of 4). If the range
@@ -83,8 +82,19 @@ service.
   accesses to unmapped bytes read zero and ignore writes; writes to read-only
   bytes are ignored. There are no runtime out-of-bounds exceptions and no
   `malloc`.
-- The dynamic memory service and selection tree grow with the number of mapped
-  words; larger RAM increases generated BF size.
+- Every mapped memory word occupies one stage1 cell. Contiguous runs are split
+  into banks of at most 65536 words (the 16-bit `f`/`F` offset limit) and
+  selected dynamically with `f`/`F`; partial-mask boundary words use a small
+  fallback tree. Generated program size therefore grows linearly with the number
+  of mapped words, including RAM and read-only data, and initialization is
+  emitted in chunks of at most 1024 words. Each `f`/`F` line expands to about
+  700 KB of BF text, so banks use the largest legal size and dynamic accesses go
+  through shared read/write services rather than duplicating bank selection at
+  each site.
+- Dynamic loads and stores end their basic block and call a shared service; the
+  service returns to the continuation block through the outer dispatch loop.
+  This keeps uncompressed BF and heatmap output bounded, at the cost of a
+  service round trip per dynamic access.
 - ecall service 3 reads one byte on demand and returns 0 on EOF. `printf` in
   `vm_stdio.h` writes through ecall service 2 and supports literal text, `%%`,
   `%s`, `%c`; an unsupported conversion writes the prefix and returns `-1`.

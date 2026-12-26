@@ -133,8 +133,8 @@ numbers return `-ENOSYS`.
   are capped at 4095 bytes and fds range from 0 to 255.
 - Syscall buffers must lie in guest data memory: the RAM workspace, writable
   data/BSS, or read-only data sections (such as string constants). Pointers into
-  executable code sections are treated as `-EFAULT`; code sections are excluded
-  from the syscall buffer selection tree to keep generated code smaller.
+  executable code sections are treated as `-EFAULT`; code words are excluded
+  from the syscall buffer banks to keep generated code smaller.
 - Directory fds duplicated by `dup`/`dup3` work with `fchdir` and relative
   `*at` calls; relative paths resolve against the directory fd's recorded
   absolute path.
@@ -149,9 +149,9 @@ numbers return `-ENOSYS`.
 The compiler generates one shared engine for `ecall`: it selects the call
 number with a binary decision tree on `a7`, fills a few metadata cells, then
 validates/scans input buffers, validates output buffers, sends the request,
-reads the result and writes returned data into guest memory. The buffer
-selection tree is generated a fixed number of times and does not grow linearly
-with the number of supported calls.
+reads the result and writes returned data into guest memory. Buffer lookup uses
+the same banked mapped-word selection and is generated a fixed number of times;
+it does not grow linearly with the number of supported calls.
 
 Request format:
 

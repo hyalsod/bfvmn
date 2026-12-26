@@ -82,7 +82,9 @@ and turns stage1 into a register machine for the upper layer.
 - 32 general registers `x0..x31` (`x0` is constant zero);
 - byte-addressed little-endian memory; image sections are mapped by attribute;
   stack and workspace default to 256 bytes and are configurable. Initial `sp` is
-  64 bytes below the workspace top, 16-byte aligned;
+  64 bytes below the workspace top, 16-byte aligned. RAM and mapped image words
+  occupy contiguous stage1 cells, grouped into banks of at most 65536 words
+  (the 16-bit `f`/`F` offset limit) for indexed dynamic access;
 - implemented instructions: `lui auipc jal jalr`, six branches, `lb/lh/lw/lbu/lhu`
   and `sb/sh/sw`, all OP-IMM and OP instructions, `fence` (no-op), `ecall`
   (service 1=exit, 2=putc, 3=getc), `ebreak`, and all RV32M multiply/divide
@@ -119,9 +121,10 @@ stage2 therefore treats RV32I as a high-level language whose target is stage1.
 
 RV32I has an arbitrary CFG; stage1 has loops but no `goto`. The compiler:
 
-1. splits the image into basic blocks at jump targets;
+1. splits the image into basic blocks at jump targets, dynamic loads/stores and
+   ecall;
 2. compiles each block into a guarded stage1 segment:
-   `GUARD = (NEXT == k)`, with the block body inside `[1 ... ]1`;
+   `GUARD = (NEXT == k)`, with the block body inside a flag block `{1 ... }1`;
 3. wraps all blocks in an outer `RUN` loop. Each block sets `NEXT` to its
    successor; the next outer iteration enters that block. `halt` (ecall exit)
    clears `RUN`.
@@ -129,9 +132,17 @@ RV32I has an arbitrary CFG; stage1 has loops but no `goto`. The compiler:
 For a branch from block `A` to block `B`, block `A` simply writes `B` into
 `NEXT` and falls out to the end of its guard; the next iteration of `RUN` tests
 each guard and enters `B`. Each block therefore needs one O(1) guard comparison
-instead of an O(blocks) dispatch tree. `jalr` targets are runtime values; they
-are mapped back to block numbers by comparing the target address against each
-block address and setting a match flag.
+instead of an O(blocks) dispatch tree. `NEXT`, `GUARD` and `MATCHFLAG` are
+adjacent cells, so guard and partition tests stay cheap. `jalr` targets are
+runtime values; they are mapped back to block numbers by comparing the target
+address against each block address and setting a match flag.
+
+Dynamic memory accesses call shared read and write services: the bank selection
+and `f`/`F` expansions are emitted once, keeping uncompressed BF size bounded
+while the block tree routes the service back to the continuation block. The
+32-bit lowering uses direct destination writes when `rd` aliases an operand,
+folds `x0` and immediate edge cases, and uses flag blocks for conditional work
+to reduce temporary copies.
 
 ## 5. Risks and countermeasures
 

@@ -48,6 +48,7 @@ bf_explain.py                BF 编译解释 HTML（BF ↔ 汇编 ↔ stage1）
 demo.c                       小型 C 示例
 
 examples/                    md5.c、vm_stdio.h、linux_syscall.h、Linux 系统调用与 HTTP/HTTPS 示例
+examples/linux_kernel/       最小 Linux 6.12 nommu 内核、busybox bash/uname 与 RV32 参考模拟器
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
   bfr/                       Rust 实现：优化解释器、x86-64 JIT、AOT 缓存、热力图、Linux 系统调用传输
@@ -232,7 +233,8 @@ python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf �
 `compiler.py --asm-heatmap` 利用 Python 编译链的确定性补上这层映射：
 
 1. `stage2/rv32i_to_s1.py` 为每条发射的 stage1 行记录归属标签
-   （`insn:0x...`、`guard:0x...`、`init`、`dispatch`、`mem:load` 等）。
+   （`insn:0x...`、`guard:0x...`、`init`、`dispatch`、`mem:load`/`mem:store` 等）。
+   动态访存归属到共享的 `mem:load` 或 `mem:store` 服务。
 2. `stage1/s1_to_bf.py` 记录每条 stage1 指令生成的 BF 字节区间 `[start, end)`，
    相邻同归属区间合并。
 3. `compiler.py` 生成区域映射（`region_map.tsv`）。
@@ -254,8 +256,8 @@ python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf �
 `.s` 行号、热力（归因 BF 步数）、占比、生成的 BF 字符数与平均每字符执行次数；
 支持按地址或热力排序和搜索。右侧 canvas 把 BF 指令按 `ceil(sqrt(N))` 自动排成
 近似正方形的网格，显示区域平均热力，悬停或点击汇编指令时高亮其对应的 BF 区间
-`#start–#end`。编译器开销区域（基本块守卫、外层调度、动态访存服务、系统调用
-引擎）单独列出，可查看它们占总步数的比例。
+`#start–#end`。编译器开销区域（基本块守卫、外层调度、存在时的共享动态访存服务、
+系统调用引擎）单独列出，可查看它们占总步数的比例。
 
 映射是确定性的：同一份源码重复编译得到逐字节相同的 `region_map.tsv` 与
 `region_counts.tsv`，BF 区间无缝覆盖全部 BF 指令，区域计数之和等于 BF 总步数。
@@ -282,10 +284,10 @@ python compiler.py examples/md5.c --explain -o build/md5.bfc
 # 默认输出：build/md5_explain.html；可用 --explain-out FILE 指定
 ```
 
-报告包含 BF 字符统计、顶层分区（初始化、外层分派循环、各基本块、动态读写服务、
-Linux 系统调用引擎）及 BF 区间和占比条，以及逐片段详情：BF 预览、对应的 RV32I
-指令与源码行号、stage1 操作码计数、stage1 源码行范围与节选。另有搜索筛选控件和
-函数分布表。
+报告包含 BF 字符统计、顶层分区（初始化、外层分派循环、各基本块、存在时的共享
+动态读写服务、Linux 系统调用引擎）及 BF 区间和占比条，以及逐片段详情：BF 预览、
+对应的 RV32I 指令与源码行号、stage1 操作码计数、stage1 源码行范围与节选。另有
+搜索筛选控件和函数分布表。
 
 ### 逐层验证
 

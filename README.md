@@ -54,6 +54,7 @@ bf_explain.py                HTML report explaining generated BF (BF ↔ assembl
 demo.c                       small C example
 
 examples/                    md5.c, vm_stdio.h, linux_syscall.h, Linux syscall and HTTP/HTTPS examples
+examples/linux_kernel/       minimal Linux 6.12 nommu kernel, busybox bash/uname, RV32 reference simulator
 
 stage0/                      standard Brainfuck (8-bit cells, the only real execution layer)
   bfr/                       Rust implementation: optimizing interpreter, x86-64 JIT, AOT cache,
@@ -261,7 +262,9 @@ the missing link between generated BF and assembly instructions by using the
 determinism of the Python compile chain:
 
 1. `stage2/rv32i_to_s1.py` records an owner label for each emitted stage1 line
-   (`insn:0x...`, `guard:0x...`, `init`, `dispatch`, `mem:load`, ...).
+   (`insn:0x...`, `guard:0x...`, `init`, `dispatch`, `mem:load`/`mem:store`,
+   ...). Dynamic memory accesses are attributed to the shared `mem:load` or
+   `mem:store` service.
 2. `stage1/s1_to_bf.py` records the BF byte range `[start, end)` emitted for each
    stage1 instruction and merges adjacent ranges with the same owner.
 3. `compiler.py` builds the region map (`region_map.tsv`).
@@ -287,8 +290,8 @@ character; it supports sorting by address or heat and searching. The right-hand
 canvas draws the BF instructions in an automatic `ceil(sqrt(N))` grid, shows the
 average region heat, and lets you hover or click an instruction to highlight its
 BF range `#start–#end`. Compiler overhead regions (basic-block guards, outer
-dispatch, dynamic memory service, syscall engine) are listed separately so their
-share of total steps is visible.
+dispatch, shared dynamic memory services when present, syscall engine) are
+listed separately so their share of total steps is visible.
 
 The mapping is deterministic: recompiling the same source produces byte-identical
 `region_map.tsv` and `region_counts.tsv`, the BF ranges cover all BF commands
@@ -318,10 +321,10 @@ python compiler.py examples/md5.c --explain -o build/md5.bfc
 ```
 
 The report includes BF character counts, top-level sections (initialization,
-outer dispatch loop, each basic block, dynamic read/write services, Linux
-syscall engine) with BF ranges and share bars, and per-segment details: BF
-preview, corresponding RV32I instructions and source lines, stage1 opcode
-counts, stage1 source line range and excerpt. It also has search/filter
+outer dispatch loop, each basic block, shared dynamic read/write services when
+present, Linux syscall engine) with BF ranges and share bars, and per-segment
+details: BF preview, corresponding RV32I instructions and source lines,
+stage1 opcode counts, stage1 source line range and excerpt. It also has search/filter
 controls and a function distribution table.
 
 ### Layer-by-layer verification
@@ -383,9 +386,10 @@ in [SYSCALLS.md](SYSCALLS.md). The full implemented/unimplemented list is in
 - Stack and workspace default to 256 bytes and can be changed with `--ram-bytes`.
   The workspace starts at `0x10000` and moves after the image if it overlaps.
   Initial `sp` is 64 bytes below the top, 16-byte aligned.
-- Static addresses are accessed directly. Runtime addresses use the shared memory
-  service. `lb/lbu/lh/lhu/lw` and `sb/sh/sw` support little-endian, unaligned and
-  cross-word access. Dynamic reads from unmapped bytes return zero and writes are
+- Static addresses are accessed directly. Runtime addresses use the shared
+  memory service. `lb/lbu/lh/lhu/lw` and `sb/sh/sw` support little-endian,
+  unaligned and cross-word access. Dynamic reads from unmapped bytes return zero
+  and writes are
   ignored; read-only bytes are not writable. Statically provable invalid accesses
   fail at compile time. There is no `malloc`.
 - Direct `RV32Compiler` use requires `sections=asm.symbol_json['sections']` and

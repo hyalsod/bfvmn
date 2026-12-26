@@ -240,41 +240,43 @@ class LinuxSyscallsMixin:
     regardless of how many syscalls exist.
     """
 
-    SC_PTR, SC_LEFT, SC_RESULT = 61, 62, 63
-    SC_CURSOR, SC_BYTE, SC_N, SC_VALID = 64, 65, 66, 67
-    SC_OK = 114
-    SC_SIG = 119  # legacy, unused
+    # Cells 64..130 are reserved for the syscall engine; cells 0..63 belong
+    # to Emit (registers, temps, dispatch and memory-service state), and the
+    # mapped memory image starts at MEM_CELL_BASE = 256.
+    SC_PTR, SC_LEFT, SC_RESULT = 64, 65, 66
+    SC_CURSOR, SC_BYTE, SC_N, SC_VALID = 67, 68, 69, 70
+    SC_OK = 71
+    SC_SIG = 72  # legacy, unused
 
-    # Condition flags: 10 nesting levels.  Cells 33..35, 37..39 are unused
-    # gaps between the Emit temp cells (T0=32, T1=36, T2=40).
-    SC_FLAGS = (115, 116, 117, 118, 33, 34, 35, 37, 38, 39)
+    # Condition flags: 10 nesting levels, packed after the other engine cells.
+    SC_FLAGS = (121, 122, 123, 124, 125, 126, 127, 128, 129, 130)
 
     # Per-call metadata filled by the syscall-number dispatch.
-    SC_MATCH = 68      # 1 when a known syscall number matched
-    IN_KIND0, IN_PTR0, IN_LEN0 = 41, 42, 43
-    IN_KIND1, IN_PTR1, IN_LEN1 = 45, 46, 47
-    IN_CNT = 49
-    OUT_KIND, OUT_PTR, OUT_LEN, OUT_OPT = 50, 51, 53, 54
-    EXIT_FLAG = 55
+    SC_MATCH = 73      # 1 when a known syscall number matched
+    IN_KIND0, IN_PTR0, IN_LEN0 = 74, 75, 76
+    IN_KIND1, IN_PTR1, IN_LEN1 = 77, 78, 79
+    IN_CNT = 80
+    OUT_KIND, OUT_PTR, OUT_LEN, OUT_OPT = 81, 82, 83, 84
+    EXIT_FLAG = 85
 
     # Engine scratch cells (must not be clobbered by guest-memory helpers).
-    SC_IDX = 57
-    CUR_PTR, CUR_LEN = 58, 59
-    CUR_KIND = 70
-    LOOP_N = 72
-    INNER_N = 71
-    REMAIN = 73
-    SC_TMP = 69
+    SC_IDX = 86
+    CUR_PTR, CUR_LEN = 87, 88
+    CUR_KIND = 89
+    LOOP_N = 90
+    INNER_N = 91
+    REMAIN = 92
+    SC_TMP = 93
 
     # Socket output metadata and scratch, separate from the memory service.
-    SO_MODE, SO_CAP, SO_ACTUAL, SO_COUNT = 74, 75, 77, 78
-    SO_DATA_PTR, SO_DATA_LEN, SO_VALUE, SO_LIMIT = 82, 83, 86, 87
+    SO_MODE, SO_CAP, SO_ACTUAL, SO_COUNT = 94, 95, 96, 97
+    SO_DATA_PTR, SO_DATA_LEN, SO_VALUE, SO_LIMIT = 98, 99, 100, 101
 
-    MSG_PTR, MSG_NAME, MSG_NAMELEN, MSG_IOV = 120, 121, 122, 123
-    MSG_IOVCNT, MSG_CTRLLEN, MSG_WALK, MSG_LEFT = 124, 125, 126, 127
-    MSG_BASE, MSG_LEN, MSG_BUDGET, MSG_TOTAL = 128, 129, 130, 131
-    MSG_INDEX, MSG_TMP, MSG_CAP, MSG_ACT = 132, 133, 134, 135
-    MSG_FLAGS, MSG_N, MSG_CTRL = 136, 137, 138
+    MSG_PTR, MSG_NAME, MSG_NAMELEN, MSG_IOV = 102, 103, 104, 105
+    MSG_IOVCNT, MSG_CTRLLEN, MSG_WALK, MSG_LEFT = 106, 107, 108, 109
+    MSG_BASE, MSG_LEN, MSG_BUDGET, MSG_TOTAL = 110, 111, 112, 113
+    MSG_INDEX, MSG_TMP, MSG_CAP, MSG_ACT = 114, 115, 116, 117
+    MSG_FLAGS, MSG_N, MSG_CTRL = 118, 119, 120
 
     # ------------------------------------------------------------------
     # condition helpers
@@ -295,14 +297,14 @@ class LinuxSyscallsMixin:
             e.eq_const(cell, eq, flag, e.T5)
             if invert:
                 self.invert_flag(flag)
-        e.loop_open(flag)
+        e.flag_open(flag)
         e.zero(flag)
         self._sc_depth = depth + 1
         try:
             yield
         finally:
             self._sc_depth = depth
-        e.loop_close(flag)
+        e.flag_close(flag)
 
     @contextmanager
     def sc_lt(self, cell, k, *, invert=False):
@@ -314,14 +316,14 @@ class LinuxSyscallsMixin:
         e.raw(f"L1#0x{k & MASK32:08x}")
         if invert:
             self.invert_flag(flag)
-        e.loop_open(flag)
+        e.flag_open(flag)
         e.zero(flag)
         self._sc_depth = depth + 1
         try:
             yield
         finally:
             self._sc_depth = depth
-        e.loop_close(flag)
+        e.flag_close(flag)
 
     # ------------------------------------------------------------------
     # low-level character / hex helpers
@@ -403,8 +405,7 @@ class LinuxSyscallsMixin:
         e = self.e
         e.copy(e.MEM_ADDR, self.SC_CURSOR)
         e.copy(e.MEM_VALUE, self.SC_BYTE)
-        e.setc(e.MEM_COUNT, 1)
-        self._gen_mem_write_service()
+        self._gen_mem_write_byte()
 
     def _sc_cap_cell(self, cell, limit):
         e = self.e

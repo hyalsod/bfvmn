@@ -162,20 +162,32 @@ stage2 compiler keeps its state in known tape-1 cells:
 | Resource | Location (tape 1) | Access cost |
 | --- | --- | --- |
 | `x0..x31` | cells 0..31 | O(1), fixed offset |
-| temporaries `t0..t8` | cells 32..43, 76..99 | O(1) |
-| PC / NEXT / RUN / EXIT / GUARD | cells 44..60 | O(1) |
-| indirect-jump target / match flag | cells 68, 100 | O(1) |
-| dynamic memory service state | cells 104..113 | saves address, value, count, kind, rd, return block |
-| writable RAM | from cell 120 (or 144 in indexed mode) | known addresses direct; dynamic addresses use a selection tree |
-| image data | writable sections stored in RAM slots after the workspace; read-only sections kept as constants | dynamic access uses the selection tree |
+| temporaries `t0..t8` | cells 32..40 | O(1) |
+| NEXT, GUARD, MATCHFLAG, RUN, EXIT, PC, DVAL | cells 41..47 | O(1); NEXT, GUARD and MATCHFLAG are adjacent for guard tests |
+| dynamic memory state and bank selection | cells 48..62 | O(1) |
+| Linux syscall state | cells 64..130 | O(1) |
+| mapped memory words | from cell 256, one word per cell | static access O(1); dynamic access selects a bank and uses `f`/`F` |
 
-Control flow: basic blocks split at jump targets, wrapped in an outer `RUN`
-loop, each with a guard `GUARD = (NEXT == k)`. Each block pays one O(1) guard
-comparison instead of an O(blocks) dispatch. `jalr` maps the runtime target
-back to a block number by comparing block addresses. Dynamic memory access is
-lowered to a shared read/write service using a selection tree over mapped
-words. When `ram_words + writable_words >= 1024`, RAM uses indexed word access
-instead of per-word direct cells (`FlatRAM(indexed=True)`).
+Mapped words cover RAM, writable image sections, read-only data and executable
+image words. Each contiguous run is split into banks of at most 65536 words
+(`MEM_BANK_WORDS`), the range of stage1's 16-bit `f`/`F` offset; a bank access
+writes the bank-local word index into `MEM_INDEX` and reads or writes
+`f1@base_cell` / `F1@base_cell`. Dynamic address selection partitions the banks
+by word address with a binary tree; partial-mask boundary words use a small
+masked fallback tree. Initialization writes every non-zero mapped word in
+chunks of at most 1024 words (`INIT_CHUNK_WORDS`), so large RAM and read-only
+data are emitted linearly without exceeding a bank's index range. Each `f` or
+`F` line expands to about 700 KB of BF text, so the bank cap is kept at the
+16-bit limit and the bank tree is generated once in the shared services rather
+than once per access site.
+
+Control flow: basic blocks split at jump targets, dynamic loads/stores and
+ecall. All blocks are wrapped in an outer `RUN` loop and guarded by
+`GUARD = (NEXT == k)`; large block counts use a binary partition tree over
+block ids. `jalr` maps runtime targets to block ids by comparing block
+addresses. Dynamic memory accesses call the shared read/write services, which
+keep the `f`/`F` expansions and the register-writeback tree out of every access
+site and keep uncompressed BF size bounded.
 
 Because each stage1 instruction expands into tens or hundreds of BF characters,
 the generated BF file is roughly two orders of magnitude larger than the stage1
