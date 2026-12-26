@@ -102,17 +102,37 @@ not change the weight of each character.
   pointers and closed-form loop fast paths; loop result caching reduces repeated
   dispatch.
 - **JIT** (`--jit` / `--fast`): `jit.rs` compiles supported IR (`Add`, `Move`,
-  `Out`, `In`, `Clear`, `Linear`, `IfClear`, `Set`, `JZ`, `JNZ`, `CacheJZ`,
-  `CacheJNZ`, `Nop`) into position-independent x86-64 machine code. I/O and tape
-  growth go through function pointers in `JitCtx`. Programs with unsupported ops
-  (`Scan`, `Byte`, `Walk`) or excessive code size fall back to the interpreter
-  (`jit_code_bytes=0` in statistics).
-- **AOT** (`--aot`): reuses JIT code generation. On first run it compiles native
-  code and stores it with the optimized IR in `.bfr_cache`; later runs load and
-  execute it directly. Native code uses only relative jumps and indirect calls
-  through the context, so it can be reused across processes. No separate
-  compile/run-image step is needed.
-- **Cache** (`cache.rs`): magic `BFRCACHE`, version 5, 72-byte header holding
+  `Out`, `In`, `Clear`, `Linear` including even steps, `IfClear`, `Set`, `JZ`,
+  `JNZ`, `CacheJZ`, `CacheJNZ`, `Nop`) into position-independent x86-64 machine
+  code. Common fast paths are emitted inline, including closed-form `Byte` and
+  loop-cache lookups (`CacheJZ`/`CacheJNZ`); `Scan`, `Walk`, even-step `Linear`
+  and rare fallbacks call Rust helpers through `JitCtx`. Tape growth checks are
+  compact bounds tests with out-of-line cold stubs, min/max tracking uses
+  conditional moves, and short jumps are relaxed to rel8, which keeps per-op
+  code small. JIT performs runtime hot-region compilation: execution starts in
+  the interpreter with no native code. Candidate regions are derived from the
+  IR (explicit backward-branch loops up to 2048 ops, cache loops and short
+  nearby glue within a 48 MB budget); the interpreter counts entries at each
+  candidate region start pc, and once a candidate has been entered 512 times
+  it is compiled on the spot into executable memory and later entries run
+  natively.
+  Previously compiled hot-region images are loaded from `.bfr_cache` and start
+  as native regions; newly compiled regions are appended and the updated image
+  is written back to the cache. Whole-program AOT images are ignored by the
+  JIT. Statistics report the regions actually used during the run. Without
+  `--quiet`, optimization passes, cache lookup, hot-region compilation
+  triggers and native run entry are reported on stderr.
+- **AOT** (`--aot`): ahead-of-time compilation reusing JIT code generation.
+  Before execution it compiles either the whole program as one function when
+  the estimated image fits 32 MB, or static hot regions (explicit backward
+  loops, cache loops and nearby glue within a 48 MB budget) that the
+  interpreter enters at any pc inside a region. The native image is stored
+  with the optimized IR in `.bfr_cache`; later runs load and execute it
+  directly without compiling. Native code uses only relative jumps and indirect
+  calls through the context, so it can be reused across processes. The stored
+  image carries a region table (`start`, `end`, code offset) plus a
+  whole-program flag; no separate compile/run-image step is needed.
+- **Cache** (`cache.rs`): magic `BFRCACHE`, version 8, 72-byte header holding
   version, flags, a 128-bit content hash plus the 64-bit file length (192 bits
   total), and uncompressed/compressed lengths of IR and native code. Both IR and
   native code are stored with LZ4 block compression. Candidate paths are: next

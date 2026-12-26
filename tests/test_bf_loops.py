@@ -85,9 +85,10 @@ class LoopTest(unittest.TestCase):
                 steps = self.compare(b.code(), accelerated=True)[3]
                 self.compare(b.code(), '--max-steps', str(steps - 80))
 
-    def test_chunked_jit_matches_interpreter(self):
-        # More than 100,000 folded ops enter the chunked JIT. Re-enter a hot
-        # loop at the first chunk, then execute a loop spanning chunk edges.
+    def test_chunked_aot_matches_interpreter(self):
+        # More than 100,000 folded ops enter the tiered AOT region engine.
+        # Re-enter a hot loop at the first region, then execute a loop spanning
+        # region edges.
         hot = '+' * 255 + '[>[-]<-]'
         filler = '[-]' * 34000
         cross = '[' + '>[-]<' * 1200 + '-]'
@@ -97,19 +98,45 @@ class LoopTest(unittest.TestCase):
             bf = path / 'chunk.bf'
             bf.write_text(program, encoding='ascii')
             results = []
-            for fast in (False, True):
-                tape = path / ('fast.tape' if fast else 'normal.tape')
+            for aot in (False, True):
+                tape = path / ('aot.tape' if aot else 'normal.tape')
                 command = [self.runner, '--quiet', '--stats-json', '--dump-tape', tape]
-                if fast:
-                    command.append('--fast')
+                if aot:
+                    command.extend(['--aot', '--no-cache'])
                 command.append(str(bf))
-                run = subprocess.run(command, capture_output=True, timeout=30)
+                run = subprocess.run(command, input=b'', capture_output=True, timeout=30)
                 stats = json.loads(run.stderr.splitlines()[-1])
                 results.append((run.returncode, run.stdout, tape.read_bytes(),
                                 stats['steps'], stats['min_addr'], stats['max_addr'],
                                 stats['stop']))
+                if aot:
+                    self.assertGreater(stats['jit_chunks'], 0)
+            self.assertEqual(results[1], results[0])
+
+    def test_runtime_jit_compiles_hot_loop(self):
+        # The outer loop body exceeds REGION_MAX_OPS, so the inner loop is a
+        # separate candidate that runs 255 * 255 times and must be compiled by
+        # the runtime JIT after the hot threshold.
+        filler = '>>' + '>+' * 1200 + '<' * 1200 + '<<'
+        source = '+' * 255 + '[>' + '+' * 255 + '[>+<-]<' + filler + '-]>>.'
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)
+            program = path / 'hot.bf'
+            program.write_text(source, encoding='ascii')
+            results = []
+            for fast in (False, True):
+                command = [self.runner, '--quiet', '--stats-json', '--no-opt']
+                if fast:
+                    command.append('--fast')
+                run = subprocess.run([*command, str(program)], input=b'',
+                                     capture_output=True, timeout=30)
+                stats = json.loads(run.stderr.splitlines()[-1])
+                results.append((run.returncode, run.stdout, stats['steps'],
+                                stats['min_addr'], stats['max_addr'],
+                                stats['stop']))
                 if fast:
                     self.assertGreater(stats['jit_chunks'], 0)
+                    self.assertGreater(stats['jit_code_bytes'], 0)
             self.assertEqual(results[1], results[0])
 
     def test_chunked_jit_step_limit_and_fallback(self):
@@ -121,16 +148,51 @@ class LoopTest(unittest.TestCase):
             program.write_text(source, encoding='ascii')
             reference = subprocess.run(
                 [self.runner, '--quiet', '--stats-json', '--max-steps', '50000', program],
-                capture_output=True, timeout=10)
+                input=b'', capture_output=True, timeout=10)
             fast = subprocess.run(
                 [self.runner, '--fast', '--quiet', '--stats-json', '--max-steps', '50000',
-                 program], capture_output=True, timeout=10)
+                 program], input=b'', capture_output=True, timeout=10)
             a = json.loads(reference.stderr.splitlines()[-1])
             b = json.loads(fast.stderr.splitlines()[-1])
             self.assertEqual(fast.returncode, reference.returncode)
             self.assertEqual(fast.stdout, reference.stdout)
             self.assertEqual((b['steps'], b['stop']), (a['steps'], a['stop']))
             self.assertEqual(b['jit_chunks'], 0)
+
+    def test_fast_jit_extended_loop_ops(self):
+        b = BF()
+        b.at(9).at(0).setv(0, 80).loop(0).dec(0)
+        b.setv(3, 255).halve_byte(3, 4, 5, 7, 8)
+        b.endloop(0).output(7).output(8)
+        cases = [
+            '+>++<[>]<.',
+            '+++[-[->+<]>]>.',
+            '++++[-->++<]>.',
+            b.code(),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)
+            program = path / 'extended.bf'
+            for source in cases:
+                with self.subTest(source=source[:32]):
+                    program.write_text(source, encoding='ascii')
+                    results = []
+                    for flag in (None, '--fast', '--aot'):
+                        command = [self.runner, '--quiet', '--stats-json']
+                        if flag == '--aot':
+                            command.append('--no-cache')
+                        if flag:
+                            command.append(flag)
+                        run = subprocess.run([*command, str(program)], input=b'',
+                                             capture_output=True, timeout=10)
+                        stats = json.loads(run.stderr.splitlines()[-1])
+                        results.append((run.returncode, run.stdout, stats['steps'],
+                                        stats['min_addr'], stats['max_addr'],
+                                        stats['stop']))
+                        if flag == '--aot':
+                            self.assertGreater(stats['jit_code_bytes'], 0)
+                    self.assertEqual(results[1], results[0])
+                    self.assertEqual(results[2], results[0])
 
     def test_fast_jit_matches_interpreter(self):
         cases = [

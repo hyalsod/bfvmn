@@ -84,6 +84,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=7200,
                         help="runner timeout in seconds; 0 disables it")
     parser.add_argument("--aot", action="store_true", help="enable bfr AOT execution")
+    parser.add_argument("--jit", action="store_true", help="enable bfr JIT execution")
     parser.add_argument("--trace-syscalls", action=argparse.BooleanOptionalAction,
                         default=True, help="record and print the BFSC2 syscall trace")
     parser.add_argument("--rebuild", action="store_true",
@@ -137,6 +138,8 @@ def main() -> int:
         command.append("--trace-syscalls")
     if args.aot:
         command.append("--aot")
+    if args.jit:
+        command.append("--jit")
     command.append(str(program))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.log.parent.mkdir(parents=True, exist_ok=True)

@@ -197,21 +197,41 @@ fn main() {
         cache_hash = Some(hash);
         cache_paths = cache::cache_candidates(&cfg.prog_path, hash);
         let t_cache = Instant::now();
-        if let Some((cf, _hit_path)) = cache::read_cache_any(&cache_paths, hash, cfg.fold, cfg.optimize) {
+        if !cfg.quiet {
+            eprintln!("[bfr] cache: lookup");
+        }
+        if let Some((cf, hit_path)) = cache::read_cache_any(&cache_paths, hash, cfg.fold, cfg.optimize) {
             prog = cf.program;
             native_from_cache = cf.native;
             load_seconds = t_cache.elapsed().as_secs_f64();
             parse_seconds = 0.0;
             opt_seconds = 0.0;
+            if !cfg.quiet {
+                eprintln!(
+                    "[bfr] cache: hit '{}' optimized_ops={} native_bytes={}",
+                    hit_path.display(),
+                    prog.ops.len(),
+                    native_from_cache.len()
+                );
+            }
         } else {
+            if !cfg.quiet {
+                eprintln!("[bfr] cache: miss, loading and optimizing");
+            }
             let loaded = match load_program(&cfg.prog_path, cfg.fold) {
                 Ok(l) => l,
                 Err(e) => load_error_exit(e),
             };
             load_seconds = loaded.load_seconds;
             parse_seconds = loaded.parse_seconds;
+            if !cfg.quiet {
+                eprintln!(
+                    "[bfr] load: folded_ops={} program_cmds={} ({:.3}s)",
+                    loaded.info.n_ops, loaded.info.n_cmd, loaded.load_seconds
+                );
+            }
             let t_opt = Instant::now();
-            prog = build_program(loaded.ops, loaded.info, cfg.optimize, cfg.max_steps);
+            prog = build_program(loaded.ops, loaded.info, cfg.optimize, cfg.max_steps, !cfg.quiet);
             opt_seconds = t_opt.elapsed().as_secs_f64();
             write_cache_paths(&cfg, &cache_paths, hash, &prog, None);
         }
@@ -223,7 +243,7 @@ fn main() {
         load_seconds = loaded.load_seconds;
         parse_seconds = loaded.parse_seconds;
         let t_opt = Instant::now();
-        prog = build_program(loaded.ops, loaded.info, cfg.optimize, cfg.max_steps);
+        prog = build_program(loaded.ops, loaded.info, cfg.optimize, cfg.max_steps, !cfg.quiet);
         opt_seconds = t_opt.elapsed().as_secs_f64();
     }
 
@@ -250,9 +270,29 @@ fn main() {
 
     let mut stats: RunStats = match cfg.backend {
         Backend::Interp | Backend::Auto => {
-            run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys)
+            run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys, None)
         }
-        Backend::Jit | Backend::Aot => {
+        Backend::Jit => {
+            // True runtime JIT: load previously compiled hot regions from the
+            // cache, compile new hot regions on demand, then write the updated
+            // region image back. Whole-program AOT images are ignored here.
+            let cached = if native_from_cache.is_empty() {
+                None
+            } else {
+                match jit::decode_image(&native_from_cache) {
+                    Some(img) if !img.whole => Some(img),
+                    _ => None,
+                }
+            };
+            let mut s = run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys, cached);
+            if let Some(blob) = s.jit_image.take() {
+                if let Some(h) = cache_hash {
+                    write_cache_paths(&cfg, &cache_paths, h, &prog, Some(&blob));
+                }
+            }
+            s
+        }
+        Backend::Aot => {
             let native = if !native_from_cache.is_empty() {
                 native_from_cache
             } else {
@@ -264,13 +304,27 @@ fn main() {
                 }
                 code
             };
-            if !native.is_empty() {
-                match jit::run_native(&native, &prog, &cfg, &mut tape, &mut out, &mut input, &mut sys) {
-                    Some(s) => s,
-                    None => run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys),
-                }
+            let image = if native.is_empty() {
+                None
             } else {
-                run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys)
+                jit::decode_image(&native)
+            };
+            match image {
+                Some(img) if img.whole => {
+                    match jit::run_native(&img, &prog, &cfg, &mut tape, &mut out, &mut input, &mut sys) {
+                        Some(s) => s,
+                        None => run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys, None),
+                    }
+                }
+                Some(img) => {
+                    run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys, Some(img))
+                }
+                None => {
+                    if !native.is_empty() && !cfg.quiet {
+                        eprintln!("[bfr] native: invalid cached image; using interpreter");
+                    }
+                    run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys, None)
+                }
             }
         }
     };

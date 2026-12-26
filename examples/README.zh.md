@@ -485,7 +485,7 @@ python examples/run_guest_https.py --rebuild
 python examples/run_guest_https.py
 ```
 
-`run_guest_https.py` 支持 `--aot`（bfr AOT 后端）以及
+`run_guest_https.py` 支持 `--aot`（bfr AOT 后端）、`--jit`（bfr JIT 后端）以及
 `--trace-syscalls`/`--no-trace-syscalls`（默认开启）。`examples/run_https.py`
 封装本地与公网请求：
 

@@ -172,16 +172,17 @@ unsafe fn run_raw_body(
     }
 }
 
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct CacheEntry {
-    shape: u16,
-    input: u64,
-    output: u64,
-    steps: u64,
+pub(crate) struct CacheEntry {
+    pub(crate) shape: u16,
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) steps: u64,
 }
 
-const CACHE_BITS: u32 = 16;
-const CACHE_SIZE: usize = 1 << CACHE_BITS;
+pub(crate) const CACHE_BITS: u32 = 16;
+pub(crate) const CACHE_SIZE: usize = 1 << CACHE_BITS;
 
 pub fn run_interp(
     prog: &Program,
@@ -190,6 +191,7 @@ pub fn run_interp(
     out: &mut OutBuf,
     input: &mut InBuf,
     sys: &mut Option<LinuxIo>,
+    native: Option<crate::jit::NativeImage>,
 ) -> RunStats {
     let mut stats = RunStats {
         program_ops: prog.folded_ops,
@@ -232,9 +234,99 @@ pub fn run_interp(
     let mut stop = StopReason::Normal;
     let mut tape_err_at: Option<(usize, i64)> = None;
 
+    let sys_ptr = match sys.as_mut() {
+        Some(s) => s as *mut LinuxIo,
+        None => std::ptr::null_mut(),
+    };
+    let is_jit = matches!(cfg.backend, crate::cli::Backend::Jit) && cfg.max_steps == 0;
+    let mut engine: Option<crate::jit::RegionEngine> = match native {
+        Some(img) if is_jit => Some(crate::jit::RegionEngine::new_jit(
+            prog as *const Program,
+            tape as *mut Tape,
+            out as *mut OutBuf,
+            input as *mut InBuf,
+            sys_ptr,
+            Some(img),
+            !cfg.quiet,
+        )),
+        Some(img) => crate::jit::RegionEngine::new(
+            img,
+            prog as *const Program,
+            tape as *mut Tape,
+            out as *mut OutBuf,
+            input as *mut InBuf,
+            sys_ptr,
+        ),
+        None if is_jit => Some(crate::jit::RegionEngine::new_jit(
+            prog as *const Program,
+            tape as *mut Tape,
+            out as *mut OutBuf,
+            input as *mut InBuf,
+            sys_ptr,
+            None,
+            !cfg.quiet,
+        )),
+        None => None,
+    };
+
+    macro_rules! try_enter {
+        ($lbl:lifetime) => {
+            if let Some(eng) = engine.as_mut() {
+                let ent = eng.lookup(pc);
+                if ent != 0 {
+                    let a = ptr as i64 - base_off;
+                    let outcome = eng.enter(
+                        (ent - 1) as usize,
+                        pc,
+                        a,
+                        steps,
+                        dispatched,
+                        min_addr,
+                        max_addr,
+                        pending_exit,
+                        pending_shape,
+                        pending_input,
+                        pending_start,
+                        &mut cache,
+                    );
+                    mem = tape.mem.as_mut_ptr();
+                    cap = tape.cap as isize;
+                    base_off = tape.base_off as i64;
+                    ptr = (outcome.a + base_off) as isize;
+                    steps = outcome.steps;
+                    dispatched = outcome.dispatched;
+                    min_addr = outcome.min_addr;
+                    max_addr = outcome.max_addr;
+                    pending_exit = outcome.pending_exit;
+                    pending_shape = outcome.pending_shape;
+                    pending_input = outcome.pending_input;
+                    pending_start = outcome.pending_start;
+                    if outcome.stop != 0 {
+                        if outcome.stop == 1 {
+                            tape_err_at = Some((outcome.next_pc, outcome.fail_addr));
+                            stop = StopReason::Tape;
+                        } else {
+                            stop = StopReason::Io;
+                        }
+                        break $lbl;
+                    }
+                    if outcome.guest_exited {
+                        stop = StopReason::Normal;
+                        break $lbl;
+                    }
+                    pc = outcome.next_pc;
+                    continue $lbl;
+                }
+            }
+        };
+    }
+
     'outer: loop {
         if pc >= nops {
             break;
+        }
+        if engine.as_ref().is_some_and(|e| e.per_op_check()) {
+            try_enter!('outer);
         }
     macro_rules! tape_fail_at {
         ($lo:expr, $hi:expr) => {{
@@ -919,6 +1011,7 @@ pub fn run_interp(
                 }
             }
             OP_CACHE_JZ => {
+                try_enter!('outer);
                 let idx = ptr + op.a as isize;
                 if (idx as usize) >= cap as usize {
                     tape_fail!(idx);
@@ -970,6 +1063,7 @@ pub fn run_interp(
                                 }
                                 steps += cost;
                                 pc = op.b as usize;
+                                try_enter!('outer);
                                 continue;
                             }
                         } else {
@@ -991,8 +1085,10 @@ pub fn run_interp(
                 } else {
                     pc += 1;
                 }
+                try_enter!('outer);
             }
             OP_CACHE_JNZ => {
+                try_enter!('outer);
                 let idx = ptr + op.a as isize;
                 if (idx as usize) >= cap as usize {
                     tape_fail!(idx);
@@ -1045,8 +1141,10 @@ pub fn run_interp(
                     }
                     pc += 1;
                 }
+                try_enter!('outer);
             }
             OP_JZ => {
+                try_enter!('outer);
                 let idx = ptr + op.a as isize;
                 if (idx as usize) >= cap as usize {
                     tape_fail!(idx);
@@ -1070,8 +1168,10 @@ pub fn run_interp(
                 } else {
                     pc += 1;
                 }
+                try_enter!('outer);
             }
             OP_JNZ => {
+                try_enter!('outer);
                 let idx = ptr + op.a as isize;
                 if (idx as usize) >= cap as usize {
                     tape_fail!(idx);
@@ -1095,6 +1195,7 @@ pub fn run_interp(
                 } else {
                     pc += 1;
                 }
+                try_enter!('outer);
             }
             OP_SET => {
                 let idx = ptr + op.a as isize;
@@ -1144,6 +1245,14 @@ pub fn run_interp(
                 "[bfr] error: data pointer out of tape bounds (address {addr}, op #{opc}, --max-tape {})",
                 tape.cap
             );
+        }
+    }
+    if let Some(eng) = engine.as_mut() {
+        stats.jit_code_bytes = eng.code_bytes();
+        stats.jit_chunks = eng.region_count();
+        stats.jit_entries = eng.region_count();
+        if eng.is_jit() && eng.is_dirty() {
+            stats.jit_image = eng.export_image();
         }
     }
     tape.min_addr = min_addr;

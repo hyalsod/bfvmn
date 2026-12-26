@@ -1342,11 +1342,23 @@ pub fn build_program(
     mut info: ParseInfo,
     optimize: bool,
     max_steps: u64,
+    verbose: bool,
 ) -> Program {
+    let t_all = std::time::Instant::now();
     let folded_ops = raw.len();
     info.n_ops = raw.len();
+    if verbose {
+        eprintln!("[bfr] optimize: start folded_ops={folded_ops} optimize={optimize}");
+    }
     if !optimize {
         let ops = passthrough(&raw);
+        if verbose {
+            eprintln!(
+                "[bfr] optimize: passthrough ops={} in {:.3}s",
+                ops.len(),
+                t_all.elapsed().as_secs_f64()
+            );
+        }
         return Program {
             ops,
             linear: Vec::new(),
@@ -1358,14 +1370,54 @@ pub fn build_program(
         };
     }
     let mut sides = Sides::default();
+    let mut t = std::time::Instant::now();
     lexical_pass(&mut raw);
+    if verbose {
+        eprintln!("[bfr] optimize: lexical raw_ops={} ({:.3}s)", raw.len(), t.elapsed().as_secs_f64());
+    }
+    t = std::time::Instant::now();
     dead_store_pass(&mut raw);
+    if verbose {
+        eprintln!("[bfr] optimize: dead_store raw_ops={} ({:.3}s)", raw.len(), t.elapsed().as_secs_f64());
+    }
+    t = std::time::Instant::now();
     const_prop_pass(&mut raw);
+    if verbose {
+        eprintln!("[bfr] optimize: const_prop raw_ops={} ({:.3}s)", raw.len(), t.elapsed().as_secs_f64());
+    }
+    t = std::time::Instant::now();
     let mut raw = compact_raw(raw);
+    if verbose {
+        eprintln!("[bfr] optimize: compact raw_ops={} ({:.3}s)", raw.len(), t.elapsed().as_secs_f64());
+    }
     let protected = vec![false; raw.len()];
+    t = std::time::Instant::now();
     classify_loops(&mut raw, &mut sides, max_steps, &protected);
+    if verbose {
+        eprintln!(
+            "[bfr] optimize: classify linear={} byte={} walk={} cache={} ({:.3}s)",
+            sides.linear.len(),
+            sides.byte.len(),
+            sides.walk.len(),
+            sides.cache.len(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    t = std::time::Instant::now();
     let bal = compute_loop_balance(&raw);
+    if verbose {
+        eprintln!("[bfr] optimize: balance ({:.3}s)", t.elapsed().as_secs_f64());
+    }
+    t = std::time::Instant::now();
     let ops = emit_optimized(&raw, &sides, &bal);
+    if verbose {
+        eprintln!(
+            "[bfr] optimize: emit optimized_ops={} ({:.3}s), total {:.3}s",
+            ops.len(),
+            t.elapsed().as_secs_f64(),
+            t_all.elapsed().as_secs_f64()
+        );
+    }
     Program {
         ops,
         linear: sides.linear,

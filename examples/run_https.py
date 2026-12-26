@@ -232,23 +232,12 @@ def run_local(args: argparse.Namespace, extra: list[str]) -> int:
         "--cert", str(cert), "--key", str(key), "--root-ca", str(ca),
         "--runner", str(runner),
     ]
-    build_affecting = any(a.startswith(("--port", "--path", "--rsa-progress")) for a in extra)
-    marker = program.with_suffix(".default")
-    stamp = build_stamp()
     if "--program" not in extra:
         command += ["--program", str(program)]
-        cached = (program.is_file() and marker.is_file() and not build_affecting
-                  and marker.read_text(encoding="ascii").strip() == stamp)
-        if "--rebuild" not in extra and not cached:
+        if "--rebuild" in extra or not program.is_file():
             command.append("--rebuild")
     command += extra
-    code = subprocess.run(command, cwd=ROOT, env=child_env(gcc)).returncode
-    if code == 0 and "--program" not in extra:
-        if build_affecting:
-            marker.unlink(missing_ok=True)
-        else:
-            marker.write_text(stamp, encoding="ascii")
-    return code
+    return subprocess.run(command, cwd=ROOT, env=child_env(gcc)).returncode
 
 
 def load_ca_bytes(path: Path) -> bytes:
@@ -368,6 +357,8 @@ def run_public(args: argparse.Namespace) -> int:
     command = [str(runner), "--linux-syscalls", "--quiet"]
     if args.aot:
         command.append("--aot")
+    if args.jit:
+        command.append("--jit")
     if args.trace_syscalls:
         command.append("--trace-syscalls")
     command.append(str(program))
@@ -414,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
     public.add_argument("--ca", type=Path, help="DER/PEM 根证书，默认自动提取")
     public.add_argument("--rsa-progress", type=int, default=0, help="RSA 进度输出间隔（默认 0）")
     public.add_argument("--aot", action="store_true", help="启用 bfr AOT 执行")
+    public.add_argument("--jit", action="store_true", help="启用 bfr JIT 执行")
     public.add_argument("--trace-syscalls", action=argparse.BooleanOptionalAction,
                         default=True, help="记录并输出 BFSC2 syscall 日志")
     public.add_argument("--rebuild", action="store_true", help="忽略缓存强制重建")

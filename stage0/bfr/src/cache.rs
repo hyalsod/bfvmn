@@ -7,7 +7,7 @@
 //!
 //! File layout (little-endian):
 //!   0..8    magic "BFRCACHE"
-//!   8..12   version (currently 5)
+//!   8..12   version (currently 8)
 //!   12..16  flags (bit 0 fold, bit 1 optimize)
 //!   16..40  hash[0..3] (hash + length)
 //!   40..72  payload_raw, payload_len, native_raw, native_len (u64 each)
@@ -27,7 +27,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"BFRCACHE";
-const VERSION: u32 = 5;
+const VERSION: u32 = 8;
 const HEADER_LEN: usize = 72;
 const FLAG_FOLD: u32 = 1;
 const FLAG_OPT: u32 = 2;

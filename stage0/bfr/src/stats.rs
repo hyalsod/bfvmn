@@ -45,6 +45,9 @@ pub struct RunStats {
     pub jit_chunks: usize,
     pub jit_code_bytes: usize,
     pub jit_entries: usize,
+    /// JIT-mode native image (cached plus newly compiled hot regions) to be
+    /// written back to `.bfr_cache`; not printed.
+    pub jit_image: Option<Vec<u8>>,
     pub snapshots: u64,
     pub pixel_frames: u64,
     pub stop: StopReason,
@@ -76,6 +79,7 @@ impl Default for RunStats {
             jit_chunks: 0,
             jit_code_bytes: 0,
             jit_entries: 0,
+            jit_image: None,
             snapshots: 0,
             pixel_frames: 0,
             stop: StopReason::Normal,

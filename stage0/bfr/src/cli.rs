@@ -95,7 +95,7 @@ Options:\n\
       --no-cache          do not read or write .bfr_cache\n\
       --backend NAME      interp | jit | aot | auto (default auto)\n\
       --interp            use the optimizing interpreter\n\
-      --jit, --fast       use the x86-64 JIT backend\n\
+      --jit, --fast       use the runtime hot-region x86-64 JIT backend\n\
       --aot               use the AOT backend (build/load native .bfr_cache)\n\
       --dump-tape FILE    write tape [min..max] as raw bytes at exit\n\
       --heatmap           enable code + memory + pointer heatmaps\n\

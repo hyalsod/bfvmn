@@ -518,7 +518,7 @@ Run an existing artifact without rebuilding:
 python examples/run_guest_https.py
 ```
 
-`run_guest_https.py` accepts `--aot` (bfr AOT backend) and
+`run_guest_https.py` accepts `--aot` (bfr AOT backend), `--jit` (bfr JIT backend) and
 `--trace-syscalls`/`--no-trace-syscalls` (default on). `examples/run_https.py`
 wraps local and public requests:
 
