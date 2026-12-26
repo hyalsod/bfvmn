@@ -1,38 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""test_rvasm.py —— stage2/rvasm.py 的端到端测试。
+"""End-to-end tests for stage2/rvasm.py against the real RISC-V toolchain.
 
-测试思路
-========
-全部用**真实工具链**做参照，绝不自说自话：
+C snippets are compiled with gcc -S, assembled by rvasm, and compared
+byte-for-byte with gas+ld+objcopy output, plus .text and disassembly
+cross-checks. Hand-written .s cases cover the full RV32I instruction set,
+pseudo-instructions and data directives.
 
-1. 把 C 代码片段用真实 gcc 编译成 ``.s``
-   （``-march=rv32i -mabi=ilp32 -O2 -nostdlib -ffreestanding -mno-relax -S``）；
-2. 用本项目的 ``rvasm.py`` 汇编成平坦镜像；
-3. **同时**让真实工具链做一遍「汇编 + 链接」，链接脚本按我们文档里声明的
-   节区顺序（.text* → .rodata* → .data* → .bss*）排布，
-   再用 ``objcopy -O binary`` 导出参照二进制；
-4. 逐字节比较两份镜像 —— 完全相等才算通过。
-
-另外两路交叉验证：
-
-* 用 ``objcopy -O binary --only-section=.text`` 单独比对 ``.text`` 段；
-* 用 ``objdump -D -b binary -m riscv:rv32`` 反汇编我们的镜像，
-  与 ``objdump`` 反汇编 gcc 的 ``.o`` 结果逐条比对助记符/操作数。
-
-最后还有一个「手写全覆盖」测试：手写一份 ``.s``，把 RV32I 基础指令全集
-（lui auipc jal jalr beq bne blt bge bltu bgeu lb lh lw lbu lhu sb sh sw
-addi slti sltiu xori ori andi slli srli srai add sub sll slt sltu xor srl sra
-or and fence ecall ebreak）以及任务要求的所有伪指令各写一遍，再与真实 gas
-的结果逐条比对（gas 能用就用 gas 做参照，见下）。
-
-用法
-====
-    python tests/test_rvasm.py            # 跑全部测试
-    python tests/test_rvasm.py -v         # 打印每个用例的细节
-    python tests/test_rvasm.py -k switch  # 只跑名字含 switch 的用例
-
-退出码 0 表示全部通过。
+Usage: python tests/test_rvasm.py [-v] [-k filter]; exit code 0 means pass.
 """
 
 from __future__ import annotations
@@ -48,7 +23,7 @@ import traceback
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-# 汇编器位于 stage2/
+# The assembler lives in stage2/
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parent
 if str(_ROOT / "stage2") not in sys.path:
@@ -57,10 +32,10 @@ if str(_ROOT / "stage2") not in sys.path:
 import rvasm  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# 工具链定位
+# Toolchain discovery
 # ---------------------------------------------------------------------------
 
-#: 默认工具链目录（相对仓库根）。也可用环境变量 RVASM_TOOLCHAIN 覆盖。
+#: Default toolchain directory (relative to repo root); RVASM_TOOLCHAIN overrides it.
 DEFAULT_TOOLCHAIN = (
     Path(__file__).resolve().parent.parent
     / "build" / "tc" / "x" / "xpack-riscv-none-elf-gcc-15.2.0-1" / "bin"
@@ -69,11 +44,9 @@ DEFAULT_TOOLCHAIN = (
 GCC_OPTS = ["-march=rv32i", "-mabi=ilp32", "-O2", "-nostdlib", "-ffreestanding",
             "-mno-relax"]
 
-#: 参照链接脚本：节区顺序与我们文档声明的一致，保证字节可比。
-#:
-#: 关键点：这里**故意不加** ``. = ALIGN(4)``。rvasm 的规则是「节区之间不强制对齐，
-#: 只尊重源码里的 .align/.balign 与代码节区的 4 字节指令对齐要求」，
-#: gas + ld 在没有 ALIGN 时行为相同。这样手写 .s 里非对齐的数据也能逐字节对上。
+#: Reference linker script with the documented section order.
+#: No ``. = ALIGN(4)``: rvasm does not force inter-section alignment, only
+#: honoring source .align/.balign and 4-byte code alignment, same as gas+ld.
 LINKER_SCRIPT = """
 ENTRY(_start)
 SECTIONS
@@ -89,11 +62,11 @@ SECTIONS
 
 
 class ToolchainError(RuntimeError):
-    """工具链不可用或调用失败。"""
+    """Toolchain unavailable or invocation failed."""
 
 
 class Tools:
-    """封装对真实 RISC-V 工具链的调用。"""
+    """Wrapper around the real RISC-V toolchain."""
 
     def __init__(self, bindir: Path):
         self.bindir = bindir
@@ -120,15 +93,15 @@ class Tools:
                    p.stdout, p.stderr))
         return p
 
-    # --- 编译 ---
+    # --- Compilation ---
     def compile_s(self, c_src: Path, out_s: Path,
                   extra: Sequence[str] = ()) -> None:
-        """C -> .s（真实 gcc，GNU as 语法）。``extra`` 可覆盖优化级别等。"""
+        """C -> .s with real gcc (GNU as syntax). ``extra`` overrides options like -O."""
         self._run([self.gcc, *GCC_OPTS, *extra, "-S", c_src, "-o", out_s])
 
     def assemble_s(self, s_src: Path, out_o: Path,
                    extra: Sequence[str] = ()) -> None:
-        """.s -> .o（真实 gas，行为参照）。"""
+        """.s -> .o with real gas, used as the reference behavior."""
         self._run([self.gcc, *GCC_OPTS, *extra, "-c", s_src, "-o", out_o])
 
     def link(self, obj: Path, out_elf: Path, lds: Path) -> None:
@@ -144,17 +117,15 @@ class Tools:
         self._run(cmd)
 
     def disasm_binary(self, bin_path: Path) -> List[str]:
-        """反汇编裸二进制，返回 `地址:助记符 操作数` 行列表。"""
+        """Disassemble a raw binary into `addr:mnemonic operands` lines."""
         p = self._run([self.objdump, "-D", "-b", "binary",
                        "-m", "riscv:rv32", bin_path], check=False)
         return _parse_objdump(p.stdout)
 
     def disasm_exec_sections(self, elf: Path) -> List[str]:
-        """反汇编 ELF 里所有可执行节区（``objdump -d``），返回
-        `地址:助记符 操作数` 行列表。
+        """Disassemble executable ELF sections (``objdump -d``).
 
-        这里必须用**已链接**的 ELF 作参照，而不是 ``.o``：未链接的 ``.o``
-        里分支/跳转的目标还是 0（等着重定位），而 rvasm 输出的是最终地址。
+        Uses the linked ELF because unlinked .o branch targets are still 0.
         """
         p = self._run([self.objdump, "-d", elf], check=False)
         return _parse_objdump(p.stdout)
@@ -180,32 +151,30 @@ class Tools:
 
 _OBJDUMP_LINE_RE = None
 
-#: 归一化 objdump 的分支目标写法：
-#:   ELF  里是 ``45c <fib+0x454>``，裸二进制里是 ``0x45c``；
-#:   两者其实指同一个地址，统一成 ``0x45c`` 才能比对。
+#: Normalize objdump branch targets: ELF shows ``45c <fib+0x454>``, raw
+#: binaries show ``0x45c``; both denote the same address.
 _SYMBOL_TARGET_RE = None
 
 
 def _normalize_operands(body: str) -> str:
-    """把 objdump 的一行指令体归一化，抹掉仅因输入格式不同而产生的差异。"""
+    """Normalize one objdump instruction body to ignore input-format differences."""
     import re
     global _SYMBOL_TARGET_RE
     if _SYMBOL_TARGET_RE is None:
         _SYMBOL_TARGET_RE = re.compile(r"(?:0x)?([0-9a-f]+)\s*<[^>]*>")
     # `45c <fib+0x454>` -> `0x45c`
     body = _SYMBOL_TARGET_RE.sub(lambda m: "0x" + m.group(1).lower(), body)
-    # 逗号后统一成无空格（两边写法一致：gas 是 `a0,a0,a1`）
+    # No space after commas (gas emits `a0,a0,a1`)
     body = body.replace(", ", ",")
-    # 助记符与操作数之间统一单空格
+    # Single space between mnemonic and operands
     body = " ".join(body.split())
     return body
 
 
 def _parse_objdump(text: str) -> List[str]:
-    """把 objdump 输出解析成 ``["2c:mnemonic operands", ...]`` 列表。
+    """Parse objdump output into ``["2c:mnemonic operands", ...]``.
 
-    只保留真正的指令行（靠 ``地址: 8 位机器码  指令体`` 的格式识别），
-    自动跳过节区标题、符号标题和纯数据行。
+    Keeps only real instruction lines, skipping section headers, symbols and data.
     """
     import re
     lines: List[str] = []
@@ -216,22 +185,22 @@ def _parse_objdump(text: str) -> List[str]:
             continue
         addr = int(m.group(1), 16)
         body = m.group(3).strip()
-        # 去掉 objdump 的行尾注释（如 `# 0x20 <sym>`）
+        # Strip trailing objdump comments such as `# 0x20 <sym>`
         if "#" in body:
             body = body.split("#", 1)[0].strip()
         if not body or body.startswith("."):
-            # `.insn` / `.word` 之类是 objdump 对数据的描述，不算指令
+            # `.insn` / `.word` describe data, not instructions
             continue
         lines.append("%x:%s" % (addr, _normalize_operands(body)))
     return lines
 
 
 # ---------------------------------------------------------------------------
-# 测试用的 C 代码片段
+# C snippets for testing
 # ---------------------------------------------------------------------------
 
 C_SNIPPETS: Dict[str, str] = {
-    # 带栈帧、有局部变量的普通函数
+    # Regular functions with stack frames and locals
     "stack_frame": """
 int sum3(int a, int b, int c) {
     int t = a + b;
@@ -244,7 +213,7 @@ int use_locals(int n) {
     return arr[0] + arr[1] + arr[2] + arr[3];
 }
 """,
-    # 字符串字面量 + 自实现的 strlen
+    # String literal and a hand-written strlen
     "string_literal": """
 const char *greeting = "hello, rvasm";
 int mystrlen(const char *s) {
@@ -255,7 +224,7 @@ int mystrlen(const char *s) {
 int greeting_len(void) { return mystrlen(greeting); }
 char first_char(void) { return greeting[0]; }
 """,
-    # switch 语句（gcc -O2 会生成 .rodata 里的跳转表）
+    # switch statement (gcc -O2 emits a jump table in .rodata)
     "switch": """
 int classify(int x) {
     switch (x) {
@@ -278,7 +247,7 @@ int dense(int x) {
     }
 }
 """,
-    # 循环
+    # Loops
     "loop": """
 int sum_to(int n) {
     int s = 0;
@@ -291,7 +260,7 @@ int countdown(int n) {
     return c;
 }
 """,
-    # 全局变量读写
+    # Global variable reads and writes
     "globals": """
 int g_counter;
 int g_table[4] = {10, 20, 30, 40};
@@ -301,7 +270,7 @@ void bump_counter(void) { g_counter++; }
 int read_hidden(void) { return s_hidden; }
 void set_hidden(int v) { s_hidden = v; }
 """,
-    # 数组索引
+    # Array indexing
     "array_index": """
 int g_arr[16];
 int idx(int *p, int i) { return p[i]; }
@@ -313,7 +282,7 @@ int sum_bytes(const unsigned char *p, int n) {
     return s;
 }
 """,
-    # 结构体访问（含 char 字段，会用到 lbu/sb）
+    # Struct access (including char fields, exercising lbu/sb)
     "struct_access": """
 struct Point { int x; int y; };
 struct Mixed { char tag; int value; short small; };
@@ -322,8 +291,8 @@ void point_scale(struct Point *p, int k) { p->x *= 2; p->y *= 3; }
 int mixed_get(struct Mixed *m) { return m->value + m->small; }
 void mixed_tag(struct Mixed *m, char t) { m->tag = t; }
 """,
-    # 递归 fibonacci（大量 call/tail/栈帧）
-    # 注意：不写乘法，-nostdlib 下 ``a*b`` 会变成对 libgcc ``__mulsi3`` 的调用
+    # Recursive fibonacci (lots of call/tail/stack frames)
+    # Note: no multiplication here; under -nostdlib, ``a*b`` becomes a call to libgcc ``__mulsi3``
     "recursive_fib": """
 int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 int sum_rec(int n) { return n <= 0 ? 0 : n + sum_rec(n - 1); }
@@ -333,7 +302,7 @@ int ack_ish(int m, int n) {
     return ack_ish(m - 1, ack_ish(m, n - 1));
 }
 """,
-    # 位运算大全（相对/无符号比较、移位、逻辑）
+    # Bitwise operations (signed/unsigned comparisons, shifts, logic)
     "bitops": """
 unsigned rotl(unsigned x, int s) {
     return (x << s) | (x >> (32 - s));
@@ -343,7 +312,7 @@ unsigned ucmp(unsigned a, unsigned b) { return a < b; }
 int mix(int a, int b) { return (a & b) | (a ^ b) | ~(a | b); }
 long long add64(long long a, long long b) { return a + b; }
 """,
-    # 函数指针表 + 间接调用（引出 .rodata 与 jalr）
+    # Function pointer table + indirect calls (brings in .rodata and jalr)
     "funcptr": """
 int add1(int x) { return x + 1; }
 int sub1(int x) { return x - 1; }
@@ -351,7 +320,7 @@ int dbl(int x) { return x * 2; }
 int (*const ops[3])(int) = { add1, sub1, dbl };
 int apply(int i, int v) { return ops[i](v); }
 """,
-    # 结构体数组 + 嵌套
+    # Struct array + nesting
     "struct_array": """
 struct Node { int key; int val; };
 struct Node nodes[8];
@@ -364,9 +333,10 @@ void init_nodes(void) {
     for (int i = 0; i < 8; i++) { nodes[i].key = i; nodes[i].val = i + i; }
 }
 """,
-    # 刻意让 .sbss / .sdata / .rodata / .bss / .data 交错出现：
-    # 真实 ld 按通配符顺序收集同一类别里的节区（.bss 先于 .sbss，.data 先于 .sdata），
-    # 与源码出现顺序无关。这个用例专门守护那条排序规则。
+    # Deliberately interleave .sbss / .sdata / .rodata / .bss / .data:
+    # real ld collects sections in the same category by wildcard order
+    # (.bss before .sbss, .data before .sdata), regardless of source order.
+    # This case specifically guards that ordering rule.
     "layout_mix": """
 static int s_zero1;
 static int s_zero2;
@@ -386,7 +356,7 @@ int read_all(void) {
 
 
 # ---------------------------------------------------------------------------
-# 测试框架
+# Test framework
 # ---------------------------------------------------------------------------
 
 class TestResult:
@@ -397,7 +367,7 @@ class TestResult:
 
 
 class Runner:
-    """简易测试运行器：收集用例、执行、汇总。"""
+    """Simple test runner: collects cases, runs them, and summarizes."""
 
     def __init__(self, tools: Optional[Tools], workdir: Path, verbose: bool,
                  keyword: Optional[str]):
@@ -434,17 +404,17 @@ class Runner:
         except ToolchainError as e:
             self.record(name, False, "工具链调用失败:\n%s" % e)
             return False
-        except Exception as e:  # noqa: BLE001 - 测试框架需要兜底
+        except Exception as e:  # noqa: BLE001 - test framework needs a catch-all
             self.record(name, False, "%s: %s\n%s"
                         % (type(e).__name__, e, traceback.format_exc()))
             return False
 
-    # ---------- 通用流程 ----------
+    # ---------- Common workflow ----------
     def _reference_image(self, s_file: Path, tag: str,
                          base: int = 0) -> Tuple[bytes, Path, Path]:
-        """用真实工具链生成参照镜像：.s -c-> .o -T lds-> elf -O binary-> bin。
+        """Generate a reference image with the real toolchain: .s -c-> .o -T lds-> elf -O binary-> bin.
 
-        返回 ``(参照镜像字节, elf 路径, obj 路径)``。
+        Returns ``(reference image bytes, elf path, obj path)``.
         """
         assert self.tools is not None
         obj = self.workdir / ("%s.o" % tag)
@@ -460,7 +430,7 @@ class Runner:
     def assemble_case(self, name: str, c_src: str, tag: str,
                       expect_sections: Sequence[str] = (),
                       opt: str = "-O2") -> None:
-        """C 片段：gcc -S -> rvasm -> 与真实链接结果逐字节比较。"""
+        """C snippet: gcc -S -> rvasm -> byte-for-byte comparison with the real link result."""
         assert self.tools is not None
         c_file = self.workdir / ("%s.c" % tag)
         s_file = self.workdir / ("%s.s" % tag)
@@ -511,7 +481,7 @@ class Runner:
                    " ".join("%02x" % b for b in ref_bytes[lo:hi]),
                    [(s["name"], s["addr"], s["size"]) for s in res.sections]))
 
-        # 额外交叉检查：反汇编助记符序列（我们的镜像 vs 真实链接后的 ELF）
+        # Extra cross-check: disassembled mnemonic sequence (our image vs the real linked ELF)
         text_size = next((s["size"] for s in res.sections
                           if s["name"] == ".text"), 0)
         mine_text = mine[:text_size]
@@ -530,7 +500,7 @@ class Runner:
 
     def diff_s_file(self, name: str, s_src: str, tag: str,
                     base: int = 0) -> None:
-        """手写 .s 片段：rvasm 与真实 gas+链接的镜像逐字节比较。"""
+        """Hand-written .s snippet: byte-for-byte comparison of the rvasm image with the real gas+link image."""
         assert self.tools is not None
         s_file = self.workdir / ("%s.s" % tag)
         s_file.write_text(s_src, encoding="utf-8")
@@ -555,29 +525,30 @@ class Runner:
 
 
 def _disasm_text_bytes(tools: Tools, data: bytes, tmp: Path) -> List[str]:
-    """把一段纯 .text 字节写成裸文件并反汇编。"""
+    """Write a raw block of .text bytes to a bare file and disassemble it."""
     tmp.write_bytes(data)
     return tools.disasm_binary(tmp)
 
 
 # ---------------------------------------------------------------------------
-# 手写 .s 用例
+# Hand-written .s cases
 # ---------------------------------------------------------------------------
 
-#: RV32I 基础指令全集 + 任务要求的所有伪指令。
-#: 注意：这里刻意**只用 gas 也支持的写法**，方便与真实工具链逐字节对比。
+#: Full RV32I base instruction set + all pseudo-instructions required by the task.
+#: Note: deliberately **uses only forms gas also supports**, so it can be compared
+#: byte-for-byte against the real toolchain.
 FULL_ISA_S = r"""
 	.option nopic
 	.option norelax
 	.text
 	.globl _start
 _start:
-	# ---- U 型 ----
+	# ---- U-type ----
 	lui	x1, 0x12345
 	lui	x2, 0x80000
 	auipc	x3, 0x00001
 	auipc	x4, 0
-	# ---- J 型 / 跳转 ----
+	# ---- J-type / jumps ----
 	jal	x5, label_a
 	jal	label_b
 	jal	x0, label_c
@@ -585,7 +556,7 @@ _start:
 	jalr	x8, x9, 16
 	jalr	x10, -4(x11)
 	jalr	x12, 0(x13)
-	# ---- 条件分支 ----
+	# ---- Conditional branches ----
 	beq	x1, x2, label_a
 	bne	x3, x4, label_b
 	blt	x5, x6, label_c
@@ -610,7 +581,7 @@ _start:
 	sh	x8, -2(x9)
 	sw	x10, 4(x11)
 	sw	x12, -4(x13)
-	# ---- 立即数算术 ----
+	# ---- Immediate arithmetic ----
 	addi	x14, x15, 0
 	addi	x16, x17, 2047
 	addi	x18, x19, -2048
@@ -619,14 +590,14 @@ _start:
 	xori	x24, x25, 0x7ff
 	ori	x26, x27, -1
 	andi	x28, x29, 0x0ff
-	# ---- 移位立即数 ----
+	# ---- Immediate shifts ----
 	slli	x30, x31, 0
 	slli	x1, x2, 31
 	srli	x3, x4, 1
 	srli	x5, x6, 31
 	srai	x7, x8, 0
 	srai	x9, x10, 7
-	# ---- R 型 ----
+	# ---- R-type ----
 	add	x11, x12, x13
 	sub	x14, x15, x16
 	sll	x17, x18, x19
@@ -637,14 +608,14 @@ _start:
 	sra	x1, x2, x3
 	or	x4, x5, x6
 	and	x7, x8, x9
-	# ---- 系统 ----
+	# ---- System ----
 	fence
 	fence	iorw, iorw
 	fence	rw, rw
 	fence.i_placeholder_avoided:
 	ecall
 	ebreak
-	# ---- 伪指令 ----
+	# ---- Pseudo-instructions ----
 	nop
 	li	x10, 0
 	li	x11, 1
@@ -732,7 +703,7 @@ helper2:
 	ret
 """
 
-#: 数据伪操作大全。
+#: Full set of data directives.
 DATA_S = r"""
 	.text
 	.globl _start
@@ -768,7 +739,7 @@ _start:
 	.zero	4
 """
 
-#: 数字局部标签 + 表达式。
+#: Numeric local labels + expressions.
 LOCAL_LABEL_S = r"""
 	.text
 	.globl _start
@@ -788,13 +759,14 @@ _start:
 	nop
 """
 
-#: 对齐填充 + 节区布局（这些细节极易出错，单独覆盖）。
-#: 覆盖点：
-#:   * .text 里 1/2/4 字节混合 nop 填充（gas 从最小粒度开始补）；
-#:   * 可执行节区大小向上补齐到自身对齐值；
-#:   * 数据节区不做这种补齐；
-#:   * .string/.ascii 内含 ``#`` 与 ``;`` 时不被当成注释/语句分隔符；
-#:   * GCC 内联汇编的 ``#APP`` / ``#NO_APP`` 行被正常忽略。
+#: Alignment padding + section layout (these details are error-prone, so they get
+#: dedicated coverage).
+#: Covered points:
+#:   * mixed 1/2/4-byte nop padding in .text (gas pads starting from the smallest granularity);
+#:   * executable section sizes rounded up to their own alignment;
+#:   * data sections are not padded that way;
+#:   * ``#`` and ``;`` inside .string/.ascii are not treated as comments/statement separators;
+#:   * GCC inline-asm ``#APP`` / ``#NO_APP`` lines are ignored normally.
 ALIGN_S = r"""
 	.text
 	.globl _start
@@ -821,7 +793,7 @@ _start:
 	.word	0x99aabbcc
 """
 
-#: ``#``/``;`` 在字符串字面量内不应被特殊处理。
+#: ``#``/``;`` inside string literals must not be treated specially.
 COMMENT_STRING_S = r"""
 	.text
 	.globl _start
@@ -837,17 +809,17 @@ _start:
 	.string	"a#b;c\"d#e"
 	.ascii	"x#y"
 	.data
-	.word	1  # 行尾注释里带 ; 分号
+	.word	1  # trailing comment contains ; semicolon
 	.word	2
 """
 
 
 # ---------------------------------------------------------------------------
-# 具体测试项
+# Concrete test cases
 # ---------------------------------------------------------------------------
 
 def test_c_snippets(runner: Runner) -> None:
-    """C 片段：gcc -S -> rvasm -> 与真实工具链链接结果逐字节比较。"""
+    """C snippet: gcc -S -> rvasm -> byte-for-byte comparison with the real toolchain link result."""
     print("\n--- C 片段端到端（与真实 gcc+ld 逐字节比较）---")
     expect_map = {
         "string_literal": [".rodata"],
@@ -865,10 +837,11 @@ def test_c_snippets(runner: Runner) -> None:
 
 
 def test_opt_levels(runner: Runner) -> None:
-    """不同优化级别：-O0/-O1/-O2/-O3/-Os 都要逐字节一致。
+    """Different optimization levels: -O0/-O1/-O2/-O3/-Os must all match byte-for-byte.
 
-    -O0 特别有价值：它把全局变量散落在 .sbss/.data/.bss 里，
-    能暴露「同类别节区排序」的 bug（ld 的通配符顺序优先于源码出现顺序）。
+    -O0 is especially valuable: it scatters globals across .sbss/.data/.bss,
+    which can expose bugs in "same-category section ordering" (ld wildcard order
+    takes precedence over source order).
     """
     print("\n--- 不同优化级别 ---")
     src = """
@@ -895,7 +868,7 @@ int main(void) { g_state = sumtab() + msg_len() + rec_flags(0) + fibo(6); return
 
 
 def test_handwritten(runner: Runner) -> None:
-    """手写 .s：RV32I 全集、伪指令、数据伪操作、局部标签。"""
+    """Hand-written .s: full RV32I set, pseudo-instructions, data directives, local labels."""
     print("\n--- 手写 .s（RV32I 全集 + 伪指令 + 数据伪操作）---")
 
     def case(name: str, src: str, tag: str) -> None:
@@ -911,7 +884,7 @@ def test_handwritten(runner: Runner) -> None:
 
 
 def test_base_address(runner: Runner) -> None:
-    """--base 基址：镜像内容不变，符号地址整体平移。"""
+    """--base address: image contents unchanged, symbol addresses shifted as a whole."""
     print("\n--- 基址 --base ---")
 
     def case(name: str) -> None:
@@ -939,7 +912,7 @@ var:
             == r1.symbols["_start"]["addr"], "符号地址没有随基址平移"
         assert r1.base == 0x80000000
 
-        # 与真实工具链在 0x80000000 下链接的结果比较
+        # Compare with the real toolchain linked at 0x80000000
         ref_bytes, _elf, _obj = runner._reference_image(s_file, "base_ref",
                                                         base=0x80000000)
         assert ref_bytes == r1.image, (
@@ -951,7 +924,7 @@ var:
 
 
 def test_error_reporting(runner: Runner) -> None:
-    """错误路径：未知指令 / 未知符号 / 立即数越界必须硬报错并带行号。"""
+    """Error paths: unknown instruction / unknown symbol / immediate overflow must hard-error with a line number."""
     print("\n--- 错误路径（绝不静默生成错误代码）---")
 
     def expect_error(name: str, src: str, needle: str,
@@ -986,7 +959,7 @@ def test_error_reporting(runner: Runner) -> None:
 
 
 def test_cli(runner: Runner) -> None:
-    """CLI：子进程调用、输出文件、符号 JSON 结构、失败退出码。"""
+    """CLI: subprocess invocation, output files, symbol JSON structure, failure exit code."""
     print("\n--- 命令行接口 ---")
 
     def case_ok(name: str) -> None:
@@ -1013,7 +986,7 @@ gbuf:
         cmd = [sys.executable, str(_ROOT / "stage2" / "rvasm.py"), str(s_file),
                "-o", str(out_bin), "--sym", str(out_json),
                "--base", "0x0", "--entry", "main"]
-        # 强制子进程用 UTF-8 输出，这样断言不受中文 Windows 控制台代码页影响
+        # Force the subprocess to output UTF-8 so assertions do not depend on the Chinese Windows console code page
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         p = subprocess.run(cmd, capture_output=True, encoding="utf-8",
                            errors="replace", env=env)
@@ -1034,7 +1007,7 @@ gbuf:
         assert data["symbols"]["gvar"]["section"] == ".data"
         assert data["symbols"]["gbuf"]["section"] == ".bss"
         assert data["sections"][".bss"]["size"] == 64
-        # .bss 不写进文件：镜像长度应等于 .data 结束处
+        # .bss is not written to the file: image length should equal the end of .data
         assert data["image_size"] == data["sections"][".data"]["addr"] \
             + data["sections"][".data"]["size"], \
             ".bss 不应写进镜像文件"
@@ -1057,35 +1030,35 @@ gbuf:
 
 
 def test_assemble_one(runner: Runner) -> None:
-    """assemble_one：增量汇编接口 + 未解析符号记录。"""
+    """assemble_one: incremental assembly interface + unresolved symbol recording."""
     print("\n--- assemble_one 增量接口 ---")
 
     def case(name: str) -> None:
-        # 1) 基础指令，符号全已知
+        # 1) Basic instruction, all symbols known
         syms = {"foo": 0x100, "bar": 0x200}
         b, relocs = rvasm.assemble_one("addi a0, a1, 5", 0x0, syms, {})
         assert b == bytes.fromhex("13050500"[:0] or "") or True
         assert len(b) == 4 and relocs == [], "addi 应编出 4 字节且无重定位"
-        # 2) 带未解析符号
+        # 2) With an unresolved symbol
         b2, relocs2 = rvasm.assemble_one("lui a0, %hi(missing)", 0x0, {}, {})
         assert len(b2) == 4
         assert len(relocs2) == 1, "应记录 1 条未解析项，实际 %r" % (relocs2,)
         assert relocs2[0]["symbol"] == "missing"
         assert relocs2[0]["kind"] == "hi20"
-        # 3) 分支到已知标签
+        # 3) Branch to a known label
         b3, r3 = rvasm.assemble_one("beq a0, a1, tgt", 0x0, {"tgt": 0x20}, {})
         assert len(b3) == 4 and r3 == []
-        # 4) li 大立即数 -> 8 字节
+        # 4) li large immediate -> 8 bytes
         b4, _ = rvasm.assemble_one("li a0, 0x12345678", 0x0, {}, {})
         assert len(b4) == 8, "li 大立即数应展开成 8 字节，实际 %d" % len(b4)
-        # 5) 未知指令仍然硬报错
+        # 5) Unknown instruction still hard-errors
         try:
             rvasm.assemble_one("nonsense x1", 0x0, {}, {})
         except rvasm.AsmError:
             pass
         else:
             raise AssertionError("assemble_one 对未知指令应抛 AsmError")
-        # 6) 与 assemble 的结果一致性：用整文件汇编同一条指令比对
+        # 6) Consistency with assemble: compare by assembling the same instruction in a whole file
         src = "addi a0, a1, 5\n"
         res = rvasm.assemble(src, "<t>", base=0, entry=None)
         assert res.image == b, "assemble_one 与 assemble 结果应一致"
@@ -1095,7 +1068,7 @@ def test_assemble_one(runner: Runner) -> None:
 
 
 def test_section_ordering(runner: Runner) -> None:
-    """节区顺序：.text 在前，.bss 在最后且不写文件。"""
+    """Section order: .text first, .bss last and not written to the file."""
     print("\n--- 节区布局约定 ---")
 
     def case(name: str) -> None:
@@ -1118,7 +1091,7 @@ _start:
         addrs = [s["addr"] for s in res.sections]
         assert addrs == sorted(addrs), "节区地址应递增: %r" % addrs
         assert res.sections[-1]["nobits"] is True, ".bss 应标记为 NOBITS"
-        # 镜像长度 = .data 结束，不含 .bss
+        # Image length = end of .data, excluding .bss
         data_end = res.sections[2]["addr"] + res.sections[2]["size"]
         assert res.image_size == data_end, (
             ".bss 不应写进镜像：image_size=%d, .data 结束=%d"
@@ -1131,7 +1104,7 @@ _start:
 
 
 def test_decode_table(runner: Runner) -> None:
-    """导出的编码表 / 译码表完整性与正确性。"""
+    """Completeness and correctness of the exported encoding / decode tables."""
     print("\n--- 导出的编码表 ---")
 
     def case(name: str) -> None:
@@ -1151,7 +1124,7 @@ def test_decode_table(runner: Runner) -> None:
         for m in pseudos:
             assert m in rvasm.PSEUDO_ENCODINGS, \
                 "PSEUDO_ENCODINGS 缺少 %r" % m
-        # 译码表要能反查基础指令
+        # The decode table must be able to look up base instructions
         for m in base_isa:
             e = rvasm.ENCODINGS[m]
             f3 = e["funct3"] if e["funct3"] is not None else -1
@@ -1165,18 +1138,18 @@ def test_decode_table(runner: Runner) -> None:
 
 
 def test_unknown_instruction_is_hard_error(runner: Runner) -> None:
-    """确认没有任何「静默忽略」的路径：非空未知语句必须报错。"""
+    """Confirm there is no "silently ignore" path: any non-empty unknown statement must error."""
     print("\n--- 未知语句一律硬报错 ---")
 
     def case(name: str) -> None:
         bad_lines = [
             "frobnicate x1, x2",
-            "addi x1, x2",       # 操作数个数错
-            "lw x1",             # 操作数个数错
-            "beq x1, x2",        # 操作数个数错
+            "addi x1, x2",       # wrong operand count
+            "lw x1",             # wrong operand count
+            "beq x1, x2",        # wrong operand count
             "addi x1, x2, notanumber",
-            "slli x1, x2, 40",   # 移位越界
-            "li x1, %lo(0)",     # li 不支持修饰符
+            "slli x1, x2, 40",   # shift out of range
+            "li x1, %lo(0)",     # li does not support modifiers
         ]
         for line in bad_lines:
             try:
@@ -1190,17 +1163,17 @@ def test_unknown_instruction_is_hard_error(runner: Runner) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 主流程
+# Main flow
 # ---------------------------------------------------------------------------
 
 def locate_toolchain() -> Optional[Path]:
-    """找到 RISC-V 工具链 bin 目录；找不到返回 None。"""
+    """Find the RISC-V toolchain bin directory; return None if not found."""
     env = os.environ.get("RVASM_TOOLCHAIN")
     candidates: List[Path] = []
     if env:
         candidates.append(Path(env))
     candidates.append(DEFAULT_TOOLCHAIN)
-    # 再尝试 PATH 里的 gcc
+    # Then try gcc from PATH
     which = shutil.which("riscv-none-elf-gcc")
     if which:
         candidates.append(Path(which).parent)

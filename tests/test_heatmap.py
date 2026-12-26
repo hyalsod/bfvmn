@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tests/test_heatmap.py —— bfr 热力图（代码 / 内存 / 指针）测试。
+"""Tests for bfr heatmaps (code, memory, pointer).
 
-验证：
-  1. 原始计数精确符合手算（逐字符代码执行次数、内存访问次数、指针驻留步数）；
-  2. 热力图计数与折叠无关：折叠模式与 --no-fold 的 TSV 和 BMP 逐字节相同；
-  3. BMP 是合法的 24 位自底向上位图，尺寸由 --heatmap-width 决定；
-  4. 长距离移动（折叠区间加差分）与负地址都能正确扩展计数区间；
-  5. 选项错误（缺路径、宽度非法、--heatmap-data 无热力图）明确报错。
+Covers:
+  1. raw counts match hand-computed per-char code, memory and pointer counts;
+  2. counts are fold-invariant: folded and --no-fold TSV/BMP are identical;
+  3. BMP is a valid 24-bit bottom-up bitmap sized by --heatmap-width;
+  4. long moves and negative addresses expand count ranges correctly;
+  5. option errors (missing path, bad width, --heatmap-data without heatmap).
 """
 
 import struct
@@ -34,7 +34,7 @@ def run_cli(argv, timeout=120):
 
 
 def parse_heat_data(text: str) -> dict:
-    """解析 --heatmap-data 的 TSV：返回 {section: [(key, value), ...]}。"""
+    """Parse --heatmap-data TSV into {section: [(key, value), ...]}."""
     sections = {}
     cur = None
     for line in text.splitlines():
@@ -50,7 +50,7 @@ def parse_heat_data(text: str) -> dict:
 
 
 def read_bmp(path: Path):
-    """读 24 位 BMP，返回 (w, h, rows)；rows 是自上而下的 RGB 像素列表。"""
+    """Read a 24-bit BMP and return (w, h, rows) with top-down RGB rows."""
     b = path.read_bytes()
     assert b[:2] == b"BM", "bad BMP signature"
     fs = struct.unpack_from("<I", b, 2)[0]
@@ -63,7 +63,7 @@ def read_bmp(path: Path):
     row_bytes = (w * 3 + 3) & ~3
     rows = []
     for y in range(h):
-        # 自底向上：逻辑第 y 行存在倒数第 y 行（文件中的第 h-1-y 行）
+        # Bottom-up: logical row y is stored as row h-1-y in the file.
         base = off + (h - 1 - y) * row_bytes
         row = []
         for c in range(w):
@@ -74,12 +74,12 @@ def read_bmp(path: Path):
 
 
 class TestHeatmapCounts(unittest.TestCase):
-    """手算程序：+++[>++<-]>.（与文件头步数口径同义的逐步执行）。"""
+    """Hand-computed program: +++[>++<-]>. (per-step counts)."""
 
     SRC = "+++[>++<-]>."
     CODE = [1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 1, 1]
     MEM = [(0, 10), (1, 7)]
-    PTR = [(0, 13), (1, 11)]  # 总和 = 24 步
+    PTR = [(0, 13), (1, 11)]  # total = 24 steps
 
     def _run_all(self, extra=()):
         td = tempfile.mkdtemp()
@@ -111,10 +111,10 @@ class TestHeatmapCounts(unittest.TestCase):
     def test_bmp_layout_and_colors(self):
         d, _, _ = self._run_all()
         w, h, rows = read_bmp(d / "code.bmp")
-        self.assertEqual((w, h), (8, 2))  # 12 个命令，每行 8 格
-        # 最大值（执行 3 次）落在渐变最亮端（近白），0 次应为纯黑
-        self.assertEqual(rows[0][4], (255, 255, 225))  # 命令 #4，计数 3
-        # 命令 #0 计数 1，应明显暗于最大值
+        self.assertEqual((w, h), (8, 2))  # 12 commands, 8 cells per row
+        # Max count (3) maps to the brightest end (near white); 0 is pure black
+        self.assertEqual(rows[0][4], (255, 255, 225))  # command #4, count 3
+        # Command #0 has count 1 and must be clearly darker than the max
         r1, g1, b1 = rows[0][0]
         self.assertLess(r1 + g1 + b1, 255 + 255 + 225)
 
@@ -122,7 +122,7 @@ class TestHeatmapCounts(unittest.TestCase):
         self.assertEqual((wm, hm), (8, 1))
         wp, hp, rp = read_bmp(d / "ptr.bmp")
         self.assertEqual((wp, hp), (8, 1))
-        # 内存 [10,7] 里 10 最大 -> 最亮；指针 [13,11] 同理
+        # Memory [10,7]: 10 is max -> brightest; pointer [13,11] likewise
         self.assertEqual(rm[0][0], (255, 255, 225))
         self.assertEqual(rp[0][0], (255, 255, 225))
 
@@ -135,7 +135,7 @@ class TestHeatmapCounts(unittest.TestCase):
                              f"{name} 与折叠/非折叠有关")
 
     def test_padding_black(self):
-        """不足一行的尾部格子必须是纯黑；空程序的代码热力图也合法。"""
+        """Padding cells must be pure black; empty programs produce a valid heatmap."""
         td = Path(tempfile.mkdtemp())
         prog = td / "p.bf"
         prog.write_text(self.SRC, encoding="utf-8")
@@ -144,7 +144,7 @@ class TestHeatmapCounts(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         w, h, rows = read_bmp(td / "c.bmp")
         self.assertEqual((w, h), (8, 2))
-        # 第一行 8 个都有效；第二行只有 4 个有效，后 4 个为黑
+        # Row 0 has 8 valid cells; row 1 has 4 valid cells and 4 black padding cells
         for c in range(4, 8):
             self.assertEqual(rows[1][c], (0, 0, 0))
 
@@ -161,7 +161,7 @@ class TestHeatmapCounts(unittest.TestCase):
             (td / "e.tsv").read_text(encoding="utf-8")), {"code": []})
 
     def test_auto_square_width(self):
-        """不指定 --heatmap-width 时每张图自动取 ceil(sqrt(N)) 列。"""
+        """Without --heatmap-width each bitmap uses ceil(sqrt(N)) columns."""
         td = Path(tempfile.mkdtemp())
         prog = td / "p.bf"
         prog.write_text(self.SRC, encoding="utf-8")
@@ -169,16 +169,16 @@ class TestHeatmapCounts(unittest.TestCase):
                      "--heatmap-mem", str(td / "m.bmp"),
                      "--heatmap-ptr", str(td / "p.bmp"), str(prog)])
         self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
-        # 12 条命令：ceil(sqrt(12))=4 列，3 行
+        # 12 commands: ceil(sqrt(12))=4 columns, 3 rows
         self.assertEqual(read_bmp(td / "c.bmp")[:2], (4, 3))
-        # 2 个地址：ceil(sqrt(2))=2 列，1 行
+        # 2 addresses: ceil(sqrt(2))=2 columns, 1 row
         self.assertEqual(read_bmp(td / "m.bmp")[:2], (2, 1))
         self.assertEqual(read_bmp(td / "p.bmp")[:2], (2, 1))
 
 
 class TestHeatmapDefaultDir(unittest.TestCase):
     def test_heatmap_flag_defaults(self):
-        """--heatmap 直接开启三项，默认输出到 <程序名>_heatmap/。"""
+        """--heatmap enables all three and writes to <program>_heatmap/ by default."""
         td = Path(tempfile.mkdtemp())
         prog = td / "demo.prog.bf"
         prog.write_text(">" * 20, encoding="utf-8")
@@ -188,7 +188,7 @@ class TestHeatmapDefaultDir(unittest.TestCase):
         self.assertTrue(outdir.is_dir())
         self.assertEqual(sorted(p.name for p in outdir.iterdir()),
                          ["code.bmp", "memory.bmp", "pointer.bmp"])
-        # 20 条命令 / 21 个地址：ceil(sqrt(N)) 列，行数刚好凑满
+        # 20 commands / 21 addresses: ceil(sqrt(N)) columns, rows just fill
         self.assertEqual(read_bmp(outdir / "code.bmp")[:2], (5, 4))
         self.assertEqual(read_bmp(outdir / "memory.bmp")[:2], (5, 5))
         self.assertEqual(read_bmp(outdir / "pointer.bmp")[:2], (5, 5))
@@ -207,7 +207,7 @@ class TestHeatmapDefaultDir(unittest.TestCase):
                          ["memory.bmp", "pointer.bmp"])
 
     def test_default_dir_recursive_and_reused(self):
-        """程序在子目录、目录已存在时也能正常工作。"""
+        """Works for programs in subdirectories and with an existing output dir."""
         td = Path(tempfile.mkdtemp())
         sub = td / "sub"
         sub.mkdir()
@@ -250,9 +250,9 @@ class TestHeatmapMovement(unittest.TestCase):
         self.assertEqual(max(ptr), 5000)
 
     def test_transfer_loop_fast_path_counts(self):
-        """transfer_loop 折叠整个短循环时，热力图计数必须等价展开。"""
+        """When transfer_loop folds a whole short loop, heatmap counts match the expanded form."""
         data = self._data("+++++[->+<]>.")
-        # 命令：+++++ [ - > + < ] > .  —— 前 5 个 '+' 折叠成一个 op 但逐字符计 1
+        # Commands: +++++ [ - > + < ] > .  The first 5 '+' fold into one op but count 1 each
         self.assertEqual([v for _, v in data["code"]],
                          [1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 5, 1, 1])
         self.assertEqual(data["memory"], [(0, 16), (1, 6)])
@@ -260,19 +260,19 @@ class TestHeatmapMovement(unittest.TestCase):
         self.assertEqual(sum(v for _, v in data["pointer"]), 33)
 
     def test_transfer_loop_folded_multi_add(self):
-        """循环体含折叠的 +++ / ++ 时，展开计数仍要与逐字符一致。"""
+        """With folded +++ / ++ in the loop body, expanded counts still match per-char counts."""
         data = self._data("++++[->++<]>.")
         self.assertEqual([v for _, v in data["code"]],
                          [1, 1, 1, 1, 1, 4, 4, 4, 4, 4, 4, 1, 1])
         self.assertEqual(data["memory"], [(0, 13), (1, 9)])
         self.assertEqual(data["pointer"], [(0, 17), (1, 14)])
         self.assertEqual(sum(v for _, v in data["pointer"]), 31)
-        # 单靠逐操作重算也能核对：折叠/非折叠输出各项一致
+        # Folded and unfolded outputs agree on every section
         b = self._data("++++[->++<]>.", ("--no-fold",))
         self.assertEqual(data, b)
 
     def test_transfer_patterns_match_no_fold(self):
-        """多种可走 transfer_loop 的循环形态：折叠与 --no-fold 逐项一致。"""
+        """Various transfer_loop shapes: folded and --no-fold outputs agree item by item."""
         cases = [
             "++++[->+++<]>.",
             "+++++[->+>++<<]>.",
@@ -289,16 +289,16 @@ class TestHeatmapMovement(unittest.TestCase):
                 self.assertEqual(a, b)
 
     def test_growth_preserves_range_diff_sentinel(self):
-        """先覆盖 0..4095 后向右长到 4096..6000：旧区间加的「结束哨兵」
-        必须跟着扩张搬迁，否则新长出来的地址会被错误地记 +1。"""
+        """Cover 0..4095 then grow right to 4096..6000: the range-diff end
+        sentinel must move on growth, or new addresses get a spurious +1."""
         src = ">" * 4000 + "+" + ">" * 2000
         data = self._data(src)
         ptr = dict(data["pointer"])
         self.assertEqual(sum(ptr.values()), 6001)  # 4000 + 1 + 2000
         self.assertEqual(ptr[1], 1)
-        self.assertEqual(ptr[4000], 2)  # 到达 + 执行 '+'
-        self.assertEqual(ptr[4001], 1)  # 第二段移动
-        self.assertEqual(ptr[4096], 1)  # 跨过 4096 扩容边界
+        self.assertEqual(ptr[4000], 2)  # arrive at and execute '+'
+        self.assertEqual(ptr[4001], 1)  # second move segment
+        self.assertEqual(ptr[4096], 1)  # cross the 4096 growth boundary
         self.assertEqual(ptr[6000], 1)
         self.assertEqual(max(ptr), 6000)
 

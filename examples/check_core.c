@@ -1,7 +1,7 @@
-/* check_core.c —— 基础能力自检：数组 / 结构体 / switch / 函数指针 / 字符串常量。
- * 输出各个操作的结果（总和为 105）。
- * 注意：这里刻意不放 fib(10) —— 它单独有 check_recursion.c；把两者放一起会
- * 让 main 的 64 字节栈帧叠上 fib 的 144 字节栈帧，默认 256 字节工作区装不下。
+/* check_core.c - basic capability check: arrays, structs, switch, function pointers, string constants.
+ * Prints each result (total 105).
+ * fib(10) is intentionally omitted (see check_recursion.c): combining them would
+ * stack main's 64-byte frame with fib's 144-byte frame and exceed the default 256-byte workspace.
  */
 #include "vm_stdio.h"
 

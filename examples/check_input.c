@@ -1,6 +1,7 @@
-/* check_input.c —— 输入边界自检：getc 读到换行/EOF 为止，逐字节回显并转大写。
- * 例：printf 'abc' | python compiler.py examples/check_input.c --entry main_ --run
- * 输出 "ABC\n"。
+/* check_input.c -- input boundary self-test: read with getc until newline/EOF,
+ * echo each byte and convert it to uppercase.
+ * Example: printf 'abc' | python compiler.py examples/check_input.c --entry main_ --run
+ * Outputs "ABC\n".
  */
 #include "vm_stdio.h"
 

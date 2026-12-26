@@ -1,7 +1,8 @@
-/* rv32m_div.c —— 除法/取余示例：C 的 / 与 % 在 --arch rv32im 下生成 div/rem。
- * rv32i 下 gcc 会调用 __divsi3/__modsi3，本项目的 -nostdlib 链路会明确报错。
+/* rv32m_div.c -- division/remainder example: C / and % generate div/rem under
+ * --arch rv32im. Under rv32i, gcc calls __divsi3/__modsi3, which this project's
+ * -nostdlib link rejects with an explicit error.
  * Run: python compiler.py examples/rv32m_div.c --entry main_ --arch rv32im --run
- * 输出商和余数。
+ * Prints the quotient and remainder.
  */
 #include "vm_stdio.h"
 

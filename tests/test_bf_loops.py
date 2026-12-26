@@ -39,10 +39,12 @@ class LoopTest(unittest.TestCase):
             reference, reference_dispatches = execute('--no-opt')
             actual, dispatches = execute()
             if actual[-1] == 'tape':
-                # 磁带越界时优化循环可能提前中止，部分状态允许不同，但错误语义一致。
+                # Optimized loops may stop early on tape overflow; state may differ
+                # but the error semantics must match.
                 self.assertEqual((actual[0], actual[-1]), (reference[0], reference[-1]))
             elif actual[-1] != 'normal':
-                # 步数上限时状态允许不同，但步数与错误语义一致。
+                # On step-limit stop, state may differ but steps and error
+                # semantics must match.
                 self.assertEqual((actual[0], actual[3], actual[-1]),
                                  (reference[0], reference[3], reference[-1]))
             else:

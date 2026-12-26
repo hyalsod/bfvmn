@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""bf_explain.py —— 生成「Brainfuck 编译解释」自包含 HTML 报告。
+"""Generate a self-contained "Brainfuck compilation explain" HTML report.
 
-编译链是确定性的：同一份 C 源 → 同一份汇编 → 同一份 stage1 → 同一份 BF。
-本模块把 ``s1_to_bf`` 记录的 BF 区间归属（``segments``）与明细
-（``details``，含 stage1 微指令构成、源码行范围和 BF 片段预览）以及
-rvasm 导出的汇编指令清单合并，逐段说明编译出来的 BF 文件：
-
-* 顶层按 BF 偏移顺序划分「分区」（初始化、外层分派、各基本块、动态访存服务、
-  系统调用引擎）；
-* 每个分区再细分为「片段」，对应一条 RV32I 汇编指令 / 基本块守卫 / 编译器
-  生成的固定开销代码；
-* 每个片段给出：BF 区间与首部预览、汇编指令及中文语义、函数与 ``.s`` 行号、
-  stage1 微指令构成与源码节选、所在分区的上下文。
-
-用法（通常由 ``compiler.py --explain`` 调用）::
-
-    python bf_explain.py ...   # 一般不直接运行，见 write_explain()
+The pipeline is deterministic: same C source -> same assembly -> same
+stage1 -> same BF. Merges s1_to_bf segment ownership and details with the
+rvasm instruction list to explain the generated BF piece by piece:
+top-level parts (init, dispatch, basic blocks, memory services, syscall
+engine), segments per RV32I instruction/guard/synthetic code, and per-segment
+BF preview, assembly semantics, stage1 micro-ops and source lines.
+Usually invoked via compiler.py --explain; see write_explain().
 """
 
 from __future__ import annotations
@@ -33,7 +25,7 @@ _GUARD_RE = re.compile(r"^guard:0x([0-9a-fA-F]+)$")
 
 BF_CHARS = "+-<>[].,"
 
-# stage1 指令操作符的中文含义（前端的微指令构成标签悬停提示用）
+# Chinese meanings of stage1 opcodes (hover tooltips for micro-op labels)
 OP_HELP = {
     "+": "当前 32 位单元加 1",
     "-": "当前 32 位单元减 1",
@@ -130,7 +122,7 @@ def _describe_mem_access(mnem: str, ops: list[str]) -> str | None:
 
 
 def describe_rv32(text: str) -> str:
-    """把 RV32I（及 M 扩展、常见伪指令）文本翻译成中文语义说明。"""
+    """Return a Chinese semantic description for RV32I (plus M extension and common pseudo-instructions) text."""
     raw = (text or "").replace("\t", " ").strip()
     if not raw:
         return ""
@@ -278,8 +270,8 @@ def _resolve_owner(owner: str, insn_by_addr: dict, find_insn, funcs) -> dict:
         addr = int(m.group(1), 16)
         it = insn_by_addr.get(addr)
         if it is None:
-            # 伪指令（如 call 展开成 auipc+jalr 两个字）的后半机器字：
-            # 归属到包含该地址的汇编指令条目。
+            # Second machine word of a pseudo-instruction (e.g. call expands
+            # to auipc+jalr): attribute it to the entry containing this address.
             it = find_insn(addr) if find_insn is not None else None
         if it is not None:
             iaddr = int(it["addr"])
@@ -331,7 +323,7 @@ def build_explain_model(*, source, program, entry, arch, ram_bytes,
                         linux_syscalls, bf_commands, bf_counts,
                         compressed_size, segments, details, instructions,
                         symbols, sections, s1_lines) -> dict:
-    """把映射与明细整理成前端可直接渲染的模型（可 JSON 序列化）。"""
+    """Build the JSON-serializable model rendered directly by the frontend."""
     if len(segments) != len(details):
         raise ValueError(
             f"BF 片段数 {len(segments)} 与解释明细数 {len(details)} 不一致")
@@ -403,7 +395,7 @@ def build_explain_model(*, source, program, entry, arch, ram_bytes,
         seg["part_id"] = -1
         segs.append(seg)
 
-    # ---- 顶层分区：按 BF 顺序把连续片段归入 init / 分派 / 基本块 / 服务 ----
+    # ---- Top-level parts: group consecutive segments by BF order into init / dispatch / block / service ----
     parts: list[dict] = []
     current = None
     code_seen = False
@@ -474,7 +466,7 @@ def build_explain_model(*, source, program, entry, arch, ram_bytes,
             current["n_guard"] += 1
         current["n_s1"] += seg["s1"]["n_ops"]
 
-    # 基本块分区的符号：可能由后续指令补全（守卫本身在块首，通常已有函数）
+    # Block part symbol: may be filled from later instructions (guard is at block start and usually already has a function)
     for p in parts:
         p["pct"] = (p["chars"] / bf_commands * 100.0) if bf_commands else 0.0
         if p["kind"] == "block" and not p["symbol"]:
@@ -483,7 +475,7 @@ def build_explain_model(*, source, program, entry, arch, ram_bytes,
                     p["symbol"] = segs[sid]["symbol"]
                     break
 
-    # ---- 函数汇总 ----
+    # ---- Function summary ----
     func_order: list[str] = []
     func_map: dict[str, dict] = {}
     for seg in segs:
@@ -516,7 +508,7 @@ def build_explain_model(*, source, program, entry, arch, ram_bytes,
             "pct": (f["chars"] / bf_commands * 100.0) if bf_commands else 0.0,
         })
 
-    # ---- 全局 stage1 操作汇总 ----
+    # ---- Global stage1 op summary ----
     op_totals: dict[str, int] = {}
     for seg in segs:
         for k, v in seg["s1"]["ops"]:
@@ -531,7 +523,7 @@ def build_explain_model(*, source, program, entry, arch, ram_bytes,
     counts = {ch: int(bf_counts.get(ch, 0)) for ch in BF_CHARS} \
         if bf_counts else {ch: 0 for ch in BF_CHARS}
     if not bf_counts:
-        # 退化情况：未提供字符统计时至少保证总和一致
+        # Fallback: without character counts, keep totals consistent
         counts = {ch: 0 for ch in BF_CHARS}
 
     return {
@@ -562,7 +554,7 @@ def build_explain_model(*, source, program, entry, arch, ram_bytes,
     }
 
 
-# s1_to_bf.Translator.PREVIEW_CHARS 的镜像（避免模块循环导入）
+# Mirror of s1_to_bf.Translator.PREVIEW_CHARS (avoids circular import)
 TranslatorPreviewLimit = 160
 
 
@@ -902,7 +894,7 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
   }
   function partColor(p){ return (PART_KIND[p.kind] || PART_KIND.other).color; }
 
-  // ---- 顶部信息 ----
+  // ---- Header info ----
   const st = D.stats || {};
   document.getElementById('meta').innerHTML =
     '<span>源文件 <code>' + esc(D.source) + '</code></span>' +
@@ -925,7 +917,7 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
     '<div class="card"><div class="k">' + esc(c[0]) + '</div><div class="v">' + esc(c[1]) +
     '</div><div class="s" title="' + esc(c[2]) + '">' + esc(c[2]) + '</div></div>').join('');
 
-  // ---- 字符统计 ----
+  // ---- Character counts ----
   const counts = D.bf_counts || {};
   let maxCount = 1;
   BF_ORDER.forEach(ch => { if ((counts[ch] || 0) > maxCount) maxCount = counts[ch]; });
@@ -939,7 +931,7 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
       '<span class="num">' + fmtCompact(c) + '</span></div>';
   }).join('');
 
-  // ---- 图例与 Top 微指令 ----
+  // ---- Legend and top micro-ops ----
   const seenKinds = [];
   parts.forEach(p => { if (!seenKinds.includes(p.kind)) seenKinds.push(p.kind); });
   document.getElementById('kindLegend').innerHTML = seenKinds.map(k => {
@@ -963,7 +955,7 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
   document.getElementById('topOps').innerHTML = (D.stage1_top || []).map(it =>
     opChip(it[0], it[1], true)).join('') || '<span class="note">无</span>';
 
-  // ---- 结构条与分区表 ----
+  // ---- Structure bar and part table ----
   const structInfo = document.getElementById('structInfo');
   structInfo.textContent = parts.length + ' 个分区 · ' + fmt(N) + ' 个 BF 字符';
   const barEl = document.getElementById('structBar');
@@ -1029,7 +1021,7 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
     }
   }
 
-  // ---- 函数表 ----
+  // ---- Function table ----
   const funcs = D.functions || [];
   document.getElementById('funcCount').textContent = funcs.length + ' 个函数';
   document.getElementById('funcBody').innerHTML = funcs.length ? funcs.map((f, i) =>
@@ -1043,7 +1035,7 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
     if (f) gotoPart(f.first_part);
   });
 
-  // ---- 左侧分区与片段 ----
+  // ---- Left-side parts and segments ----
   const state = {query:'', kind:'', selected:null};
   const partsEl = document.getElementById('parts');
   const filterInfo = document.getElementById('filterInfo');
@@ -1113,7 +1105,7 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
     highlightSelection();
   }
 
-  // ---- 详情 ----
+  // ---- Details ----
   function colorBf(s){
     let out = '';
     for (const ch of s){
@@ -1225,7 +1217,7 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
     selectSegment(Number(row.getAttribute('data-sid')));
   });
 
-  // ---- 搜索与筛选 ----
+  // ---- Search and filter ----
   const searchEl = document.getElementById('search');
   searchEl.addEventListener('input', () => {
     state.query = searchEl.value;
@@ -1236,7 +1228,7 @@ h1{font-size:26px;margin:6px 0 8px;font-weight:700;letter-spacing:.2px}
     renderParts();
   });
 
-  // ---- 初始化 ----
+  // ---- Initialization ----
   renderParts();
   renderDetail(null);
 })();

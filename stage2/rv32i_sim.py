@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stage2/rv32i_sim.py —— RV32I 参考模拟器（编译链的对拍基准）。
+"""stage2/rv32i_sim.py -- RV32I reference simulator (cross-check oracle for the toolchain).
 
-## 用途
-`stage2/rv32i_to_s1.py` 把 RV32I 镜像编译成 stage1 程序。要判断这个编译器
-是否正确，需要一个**独立实现的 RV32I 语义参考**：
+## Purpose
+`stage2/rv32i_to_s1.py` compiles a RV32I image into a stage1 program.  To
+decide whether that compiler is correct we need an **independently implemented
+RV32I semantic reference**:
 
-    RV32I 镜像 --rv32i_sim.py--> 寄存器/内存最终状态   （真值）
-    RV32I 镜像 --stage2--> stage1 --> 执行             （被测）
+    RV32I image --rv32i_sim.py--> final register/memory state   (ground truth)
+    RV32I image --stage2--> stage1 --> execution                (under test)
 
-两者必须一致。这个模拟器只依赖 `stage2/rvasm.py` 的译码表，与 stage2 的
-代码生成**没有任何共享逻辑**，所以能真正起到对拍作用。
+The two must agree.  This simulator depends only on the decode tables in
+`stage2/rvasm.py` and shares **no code-generation logic** with stage2, so it
+really serves as an independent oracle.  See DESIGN.md for the stage split,
+SYSCALLS.md for the ecall convention, and stage2/README_rvasm.md for the
+assembler whose decode table is reused here.
 
-## 支持的指令
-RV32I 基本整数指令全集（不含 load/store 以外的 CSR/异常），加上 M 扩展的
-RV32M。`ecall` 按本项目约定：a7=1 退出（a0 为退出码）、a7=2 输出 a0 低字节、
-a7=3 读入一字节到 a0。
+## Supported instructions
+The full RV32I base integer instruction set (no CSR/exception support beyond
+load/store) plus the M-extension RV32M.  `ecall` follows the project
+convention: a7=1 exits (a0 is the exit code), a7=2 writes the low byte of a0,
+a7=3 reads one byte into a0.
 
-## 约定
-- 内存按字节寻址，小端；默认 64 KiB。
-- `x0` 恒为 0。
-- 遇到非法指令或 PC 越界抛 `SimError`（不静默）。
+## Conventions
+- Memory is byte-addressed and little-endian; 64 KiB by default.
+- `x0` is always zero.
+- Illegal instructions or an out-of-range PC raise `SimError` (never silent).
 """
 
 from __future__ import annotations
@@ -46,7 +51,12 @@ def _sext(v: int, bits: int) -> int:
 
 
 class RV32Sim:
-    """RV32I 参考模拟器。"""
+    """RV32I reference simulator.
+
+    State lives in `self.x` (32 registers), `self.mem` (bytearray) and
+    `self.pc`.  `step()` executes one instruction and updates `pc`; `run()`
+    repeats until halt, the sentinel return address, or the step limit.
+    """
 
     def __init__(self, image: bytes, base: int = 0, mem_size: int = 0x10000):
         self.mem = bytearray(mem_size)
@@ -61,7 +71,7 @@ class RV32Sim:
         self.halted = False
         self.exit_code = 0
 
-    # ---------------- 内存 ----------------
+    # ---------------- memory ----------------
     def ld8(self, a: int) -> int:
         if not 0 <= a < len(self.mem):
             raise SimError(f"读越界: 0x{a:x}")
@@ -89,7 +99,7 @@ class RV32Sim:
         self.st8(a + 2, v >> 16)
         self.st8(a + 3, v >> 24)
 
-    # ---------------- 寄存器 ----------------
+    # ---------------- registers ----------------
     def wr(self, i: int, v: int) -> None:
         if i:
             self.x[i] = v & MASK32
@@ -97,7 +107,7 @@ class RV32Sim:
     def rd(self, i: int) -> int:
         return 0 if i == 0 else self.x[i]
 
-    # ---------------- 单步 ----------------
+    # ---------------- single step ----------------
     def step(self) -> None:
         w = self.ld32(self.pc)
         op = w & 0x7F
@@ -124,7 +134,7 @@ class RV32Sim:
             t = (a + imm_i) & MASK32
             self.wr(rd, npc)
             npc = t & ~1
-        elif op == 0x63:                                 # 分支
+        elif op == 0x63:                                 # branch
             imm = (((w >> 31) & 1) << 12) | (((w >> 7) & 1) << 11) \
                 | (((w >> 25) & 0x3F) << 5) | (((w >> 8) & 0xF) << 1)
             tgt = (self.pc + _sext(imm, 13)) & MASK32
@@ -188,7 +198,7 @@ class RV32Sim:
         elif op == 0x33:                                 # OP
             sa = a - (1 << 32) if a & 0x80000000 else a
             sb = b - (1 << 32) if b & 0x80000000 else b
-            if f7 == 0x01:                               # M 扩展
+            if f7 == 0x01:                               # M extension
                 if f3 == 0:
                     value = a * b
                 elif f3 == 1:
@@ -261,25 +271,36 @@ class RV32Sim:
 
     def run(self, entry: int = 0, max_steps: int = 10_000_000,
             inp: bytes | None = b"", sp: int | None = None) -> "RV32Sim":
-        """从 entry 跑起，直到 halt 或步数上限。
+        """Run from `entry` until halt or the step limit.
 
-        `sp` 可显式指定初始栈指针。与 `stage2/rv32i_to_s1.py` 对拍时应传
-        同一个值（stage2 用 `RAM_BASE + 4*RAM_WORDS - 64`），否则两边栈地址
-        不同、无法逐条比对。
+        Parameters:
+          entry     starting PC (default 0).
+          max_steps raise `SimError` once this many instructions have run.
+          inp       input bytes for ecall a7=3; `None` reads stdin lazily.
+          sp        initial stack pointer.  For cross-checks against
+                    `stage2/rv32i_to_s1.py` pass the same value stage2 uses
+                    (`RAM_BASE + 4*RAM_WORDS - 64`), otherwise the two stacks
+                    diverge and instruction-by-instruction comparison fails.
+
+        Side effects: resets `x`, sets `pc`, fills `inbuf`, and returns self
+        after `halted` is set.
         """
         self.pc = entry
         self.inbuf = inp
         self.x = [0] * 32
-        # 栈指针：默认指向内存顶部（留出余量）；对拍时由调用方指定
+        # Stack pointer: defaults to the top of memory (with headroom); the
+        # caller specifies it explicitly for cross-checks.
         self.x[2] = sp if sp is not None else len(self.mem) - 0x100
-        # ra 哨兵：main_ 的 `ret` 会跳到 0xFFFFFFFC（非对齐、不可取指），
-        # 此时视为程序正常结束。否则 ra=0 会让 `ret` 跳回镜像开头重跑。
+        # ra sentinel: main_'s `ret` jumps to 0xFFFFFFFC (unaligned, not
+        # fetchable), which is treated as normal program termination.
+        # Otherwise ra=0 would make `ret` jump back to the image start and re-run.
         self.x[1] = 0xFFFFFFFC
         while not self.halted:
             if self.steps >= max_steps:
                 raise SimError(f"超过步数上限 {max_steps}（PC=0x{self.pc:x}）")
-            # ra 哨兵：`ret` 跳到 0xFFFFFFFC 表示"返回到代码段外"= 程序结束。
-            # ⚠ 不能把 PC==0 也当结束：本项目的镜像常常把 main_ 放在地址 0。
+            # ra sentinel: a `ret` jumping to 0xFFFFFFFC means "returned outside
+            # the code section" = program finished.  Warning: PC==0 must NOT be
+            # treated as termination, since images here often place main_ at 0.
             if self.pc == 0xFFFFFFFC:
                 self.halted = True
                 self.exit_code = self.rd(10)

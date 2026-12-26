@@ -1,10 +1,13 @@
-/* float_fold.c —— 编译期常量折叠的 IEEE 754 浮点：算术、特殊值、转换与比较。
+/* float_fold.c -- compile-time constant-folded IEEE 754 floating point:
+ * arithmetic, special values, conversions, and comparisons.
  *
- * rv32i/ilp32 是软浮点目标，运行期运算需要 libgcc 辅助函数；但常量表达式由
- * gcc -O2 在编译期按 IEEE 754 求值，不产生任何运行时调用。运行时只把结果的
- * 位模式按十六进制输出（double 按小端序先低字后高字）。
+ * rv32i/ilp32 is a soft-float target, so runtime operations need libgcc
+ * helpers; however, constant expressions are evaluated at compile time by
+ * gcc -O2 according to IEEE 754 and produce no runtime calls. At runtime only
+ * the resulting bit patterns are printed in hex (double low word first,
+ * little-endian).
  *
- * 期望输出：
+ * Expected output:
  *   40700000          1.5f + 2.25f = 3.75f
  *   40580000          1.5f * 2.25f = 3.375f
  *   3eaaaaab          1.0f / 3.0f

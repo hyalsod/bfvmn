@@ -1,6 +1,6 @@
-/* boundary_bigarray.c —— 工作区容量边界：100 个 int 的局部数组 = 400 字节。
- * 默认 256 字节工作区：编译器在 stage2 静态报错（预期行为，不会生成错码）。
- * 放宽到 --ram-bytes 1024 可编译运行，输出数组元素和。
+/* boundary_bigarray.c - workspace capacity boundary: 100-int local array = 400 bytes.
+ * Default 256-byte workspace: stage2 reports a static error (expected, no bad code).
+ * With --ram-bytes 1024 it compiles, runs, and prints the array sum.
  */
 #include "vm_stdio.h"
 

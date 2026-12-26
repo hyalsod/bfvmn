@@ -1,5 +1,6 @@
-/* 使用固定节点池构造链表，演示从内存读取和更新指针。
- * 输入最多四个字符。先输出入栈顺序，再反转链表并输出。
+/* Build a linked list from a fixed node pool, demonstrating pointer reads and
+ * updates in memory. Reads up to four input characters. Prints the push order,
+ * then reverses the list and prints it again.
  */
 #include "vm_stdio.h"
 

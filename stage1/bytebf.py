@@ -1,40 +1,38 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stage1/bytebf.py —— 「4 × 8bit 字节通道」表示的 BF 宏库（**最终方案**）。
+"""BF macro library for the 4 x 8-bit byte-channel representation.
 
-详见 `REPRESENTATION.md`。核心结论：BF 的 cell 本身就是 8 位，把它当字节用，
-而不是拆成 32 个 0/1 位。
+A BF cell is already an 8-bit modulo-256 container, so a 32-bit stage1 word is
+stored as 4 BF cells (little-endian), one byte per cell, instead of 32
+bit-sliced cells. Byte arithmetic then uses the interpreter's built-in `+` and
+`-` directly. The full rationale and cost comparison are in
+../REPRESENTATION.md.
 
-## 实测对比（同一台机器、同一个 bfr）
+Every tape index `i` occupies one 64-cell slot:
 
-| 操作 | 位切片 | 字节通道 |
-| --- | --- | --- |
-| 32 位加常量 | 257 KB / 207 061 步 | 约 1 KB / 约 1 000 步 |
-| 32 位与 | 150 KB / 106 984 步 | 待测 |
+    offset 0..3    tape 1 word at index i
+    offset 4..7    tape 2 word at index i
+    offset 8..11   tape 3 word at index i
+    offset 12..47  arithmetic / logic scratch (36 cells)
+    offset 48..63  bounded indirect word access (WALK, 16 cells)
 
-这也正是用户最初提出的「把整数分成 4 个 8bit 来操作」。
+    addr(i, tape t, byte j) = i*64 + t*4 + j
+    scratch(i, s)           = i*64 + 12 + s      (0 <= s < 36)
 
-## 布局
+Keeping the three tape words and scratch in the same slot means one slot base
+addresses every operand, so the polyfill never moves between distant regions.
 
-stage1 磁带下标 i 对应 BF 槽 i：
+Scratch allocation constraints (see ../LOWERING.md):
+- a byte-level bit operation splits two bytes into 16 one-bit cells, keeps 8
+  result cells and a few temporaries: about 26 cells;
+- a 32-bit runtime comparison needs several independent result cells in
+  addition to its inner temporary;
+- `w_*` macros clear every cell passed to them, so simultaneously used ranges
+  must not overlap. Callers pass explicit scratch slices; constants at the top
+  of s1_to_bf.py fix the layout used by the polyfill.
 
-    槽内偏移        内容
-    0..3           tape1 第 i 格的 4 个字节（小端）
-    4..7           tape2 第 i 格
-    8..11          tape3 第 i 格
-    12..47         算术和逻辑运算暂存区
-    48..63         间接访存暂存区
-
-    绝对地址(i, tape t, byte j) = i*64 + t*4 + j
-    暂存地址(i, s)             = i*64 + 12 + s      (s < 36)
-
-## 暂存格分配
-- 字节级位运算：两个字节各分解成 8 个 0/1 位（16 格）+ 结果 8 格 + 临时 ≈ 26 格
-- 32 位运行时比较：内层 `lt_var` 要 4 格 + 外层 eq/lt/g/ltf/sp 5 格，且
-  结果需要 4 个独立格（不能落在临时表里）≈ 13 格
-早期只留 20 格，实现位运算时越界；后来加到 32 仍不够比较用。
-
-槽宽 64 = 12（三条磁带的 4 字节）+ 36（算术和逻辑）+ 16（间接访存）。
+`w` parameters are always [b0, b1, b2, b3] (little-endian). Methods return
+`self` so calls can be chained.
 """
 
 from __future__ import annotations
@@ -64,13 +62,13 @@ def scratch(i: int, s: int) -> int:
 
 
 class ByteBF(BF):
-    """字节通道 32 位运算宏库。w 参数一律是 [b0,b1,b2,b3]（小端）。"""
+    """Byte-channel 32-bit word macros; `w` is always [b0,b1,b2,b3] (little-endian)."""
 
-    # ==================== 基础 ====================
+    # ==================== Basics ====================
     def iszero(self, x: int, f: int, t: int) -> "BF":
-        """f = (x == 0) ? 1 : 0；x 保持；t 归零。O(x)。"""
+        """f = (x == 0) ? 1 : 0; x preserved, t cleared. O(x)."""
         assert len({x, f, t}) == 3
-        # 先复制再判断，让搬运循环只做加减和移动，便于 BF 解释器折叠。
+        # Copy first, then test, so the move loop only adds/moves (easier to fold).
         self.clear(t).clear(f)
         self.ncopy(x, t, f)
         self.setv(f, 1)
@@ -78,7 +76,7 @@ class ByteBF(BF):
         return self
 
     def iszero_word(self, w: list[int], f: int, t: int, u: int) -> "BF":
-        """f = 1 当且仅当 w 的 4 个字节全为 0。w 保持。"""
+        """f = 1 iff all 4 bytes of w are 0; w preserved."""
         self.setv(f, 1)
         for j in range(NBYTES):
             self.iszero(w[j], u, t)      # u = (w[j]==0)
@@ -93,10 +91,10 @@ class ByteBF(BF):
         return self
 
     def nonzero_flag(self, w: list[int], f: int, t: int, u: int) -> "BF":
-        """f = 1 当且仅当 w 非 0。w 保持。"""
+        """f = 1 iff w is nonzero; w preserved."""
         self.iszero_word(w, f, t, u)
         self.clear(t)
-        self.move_val(f, t)              # t = 原 f
+        self.move_val(f, t)              # t = original f
         self.setv(f, 1)
         self.at(t).raw("[")
         self.dec(t)
@@ -104,9 +102,9 @@ class ByteBF(BF):
         self.at(t).raw("]")
         return self
 
-    # ==================== 字节级 ====================
+    # ==================== Byte-level ====================
     def b_add(self, a: int, b: int) -> "BF":
-        """a = (a + b) mod 256；b 被消耗。"""
+        """a = (a + b) mod 256; b is consumed."""
         self.at(b).raw("[")
         self.dec(b)
         self.at(a).raw("+")
@@ -114,14 +112,14 @@ class ByteBF(BF):
         return self
 
     def b_sub(self, a: int, b: int) -> "BF":
-        """a = (a - b) mod 256；b 被消耗。"""
+        """a = (a - b) mod 256; b is consumed."""
         self.at(b).raw("[")
         self.dec(b)
         self.at(a).raw("-")
         self.at(b).raw("]")
         return self
 
-    # ==================== 常量 ====================
+    # ==================== Constants ====================
     def w_set_const(self, w: list[int], val: int) -> "BF":
         val &= 0xFFFFFFFF
         for j in range(NBYTES):
@@ -129,12 +127,9 @@ class ByteBF(BF):
         return self
 
     def w_copy(self, dst: list[int], src: list[int], t: int) -> "BF":
-        """dst = src（src 保持）。
+        """dst = src (src preserved).
 
-        ## 临时格约束
-        `t` 会被 `ncopy` 清零，且**不能等于 dst 或 src 的任何一个字节单元**。
-        早期版本在 `@k` 形态里把 `SP` 传成了某个源/目标字节，导致
-        `ncopy 需要三个不同地址` 断言失败。
+        `t` is cleared by `ncopy` and must not be any byte cell of dst or src.
         """
         allc = set(dst) | set(src)
         if t in allc:
@@ -145,14 +140,12 @@ class ByteBF(BF):
             self.ncopy(src[j], dst[j], t)
         return self
 
-    # ==================== 自增 / 自减 ====================
+    # ==================== Increment / decrement ====================
     def w_inc(self, w: list[int], T: list[int]) -> "BF":
-        """w += 1（模 2^32）。字节进位链。
+        """w += 1 (mod 2^32) via a byte carry chain.
 
-        ## 关键陷阱（实测踩过）
-        不能把同一个格既作进位标志又作循环条件 —— 内层赋值会覆盖外层判据，
-        导致进位在 1~2 字节后丢失。必须**串行展开**（字节数固定为 4）：
-
+        The carry flag cannot also be the loop condition: the inner assignment
+        would overwrite the outer test and lose the carry. Unroll serially:
             b0 += 1 ; c = iszero(b0)
             if c { b1 += 1 ; c = iszero(b1) } else c = 0
             if c { b2 += 1 ; c = iszero(b2) } else c = 0
@@ -164,7 +157,7 @@ class ByteBF(BF):
         self.iszero(w[0], c, t)
         for j in range(1, NBYTES):
             self.clear(u)
-            self.ncopy(c, u, t)          # u = c（c 保持）
+            self.ncopy(c, u, t)          # u = c (c preserved)
             self.at(u).raw("[")
             self.dec(u)
             self.inc(w[j])
@@ -176,7 +169,7 @@ class ByteBF(BF):
         return self
 
     def w_dec(self, w: list[int], T: list[int]) -> "BF":
-        """w -= 1（模 2^32）。字节借位链（与 w_inc 同构）。"""
+        """w -= 1 (mod 2^32), byte borrow chain (mirror of w_inc)."""
 
         def borrow_of(byte_addr: int) -> None:
             self.clear(t)
@@ -203,11 +196,9 @@ class ByteBF(BF):
         return self
 
     def lt_const(self, a: int, d: int, out: int, T: list[int]) -> "BF":
-        """out = (a < d) ? 1 : 0，d 为编译期常量（0..255）。a 保持。O(256)。
+        """out = (a < d) ? 1 : 0 for compile-time constant d (0..255); a preserved. O(256).
 
-        ## 临时格约束
-        本宏会清空 T[0]、T[1]、T[2]，并且清空 out。
-        因此 `out` 绝不能出现在 `T` 里，`a` 也不能。
+        Clears T[0..3] and out, so neither out nor a may appear in T.
         """
         assert out not in T, "lt_const 的 out 不能出现在临时格表里（会被清空）"
         assert a not in T, "lt_const 的 a 不能出现在临时格表里"
@@ -233,11 +224,11 @@ class ByteBF(BF):
         self.clear(h)
         return self
 
-    # ==================== 与常量比较 ====================
+    # ==================== Compare with constant ====================
     def ge_const(self, a: int, k: int, out: int, T: list[int]) -> "BF":
-        """out = (a >= k) ? 1 : 0，k 为编译期常量（0..255）。a 保持。O(256)。
+        """out = (a >= k) ? 1 : 0 for compile-time constant k (0..255); a preserved. O(256).
 
-        等价于 `NOT (a < k)`。本宏清空 out 与 T[0..3]。
+        Equivalent to NOT (a < k). Clears out and T[0..3].
         """
         assert out not in T and a not in T and len(T) >= 4
         if T[1:3] == [T[0] + 1, T[0] + 2]:
@@ -258,11 +249,11 @@ class ByteBF(BF):
         self.iszero(u, wf, h)             # wf = (u == 0)
         self.at(wf).raw("[")
         self.dec(wf)
-        self.setv(out, 1)                 # u 先到 0 ⇒ a < k
+        self.setv(out, 1)                 # u reached 0 first => a < k
         self.at(wf).raw("]")
         self.dec(u)
         self.at(v).raw("]")
-        # 取反：out = 1 - out
+        # Negate: out = 1 - out
         self.clear(h)
         self.move_val(out, h)
         self.setv(out, 1)
@@ -276,26 +267,15 @@ class ByteBF(BF):
         self.clear(h)
         return self
 
-    # ==================== 32 位常量加 ====================
+    # ==================== 32-bit constant add ====================
     def w_add_const(self, w: list[int], val: int, T: list[int]) -> "BF":
-        """w = (w + val) mod 2^32（编译期常量）。
+        """w = (w + val) mod 2^32 for compile-time constant val.
 
-        ## 实现：按「字节常量 + 进位」逐字节处理，进位用已验证的 ge_const
+        Per byte, overflow of `old + cb + cin` is detected with ge_const on the
+        old byte (`new < old` is wrong: old=0xFF, cb=0xFF, cin=1 wraps to 0xFF).
 
-        单字节：`new = (old + cb + cin) mod 256`，溢出 ⟺ `old + cb + cin >= 256`。
-        令 `k = 256 - cb`：
-            cin == 0  ⇒  溢出 ⟺ old >= k        （cb != 0）
-            cin == 1  ⇒  溢出 ⟺ old >= k - 1
-        cb == 0 时：溢出 ⟺ (old == 255 且 cin == 1)。
-
-        ## 为什么不用「新值 < 旧值」判溢出
-        实测踩过：`old=0xFF, cb=0xFF, cin=1` 时 `new = 0xFF = old`，
-        `new < old` 为假但**确实溢出**，于是进位丢失：
-        `0xFFFFFFFF + 0xFFFFFFFF` 得到 `0xFFFEFFFE` 而非 `0xFFFFFFFE`。
-
-        ## 临时格（T 需 10 个）
-        T[0..3]=ge_const 用；T[4]=cin 副本；T[5]=进位；T[6]=g0；T[7]=g1；
-        T[8]=ovf；T[9]=mux 临时
+        T needs 10 cells: T[0..3] for ge_const, T[4]=cin copy, T[5]=carry,
+        T[6]=g0, T[7]=g1, T[8]=ovf, T[9]=mux temp.
         """
         val &= 0xFFFFFFFF
         cin, ctmp, g0, g1, ovf, mx = T[5], T[4], T[6], T[7], T[8], T[9]
@@ -303,7 +283,7 @@ class ByteBF(BF):
         for j in range(NBYTES):
             cb = (val >> (8 * j)) & 0xFF
             self.clear(ctmp)
-            self.ncopy(cin, ctmp, T[0])          # ctmp = cin（保持 cin）
+            self.ncopy(cin, ctmp, T[0])          # ctmp = cin (cin preserved)
             if cb == 0:
                 self.ge_const(w[j], 255, g1, [T[0], T[1], T[2], T[3]])
                 self.clear(g0)
@@ -311,7 +291,7 @@ class ByteBF(BF):
                 k = 256 - cb
                 self.ge_const(w[j], k, g0, [T[0], T[1], T[2], T[3]])
                 self.ge_const(w[j], k - 1, g1, [T[0], T[1], T[2], T[3]])
-            # 执行加法：w[j] += cb + cin
+            # Perform the addition: w[j] += cb + cin
             self.add(w[j], cb)
             self.b_add(w[j], cin)
             # ovf = ctmp ? g1 : g0
@@ -337,7 +317,7 @@ class ByteBF(BF):
             self.at(mx).raw("]")
             self.clear(cin)
             self.move_val(ovf, cin)
-        self.clear(cin)                          # 最高字节进位丢弃
+        self.clear(cin)                          # drop carry out of the top byte
         for t in T:
             self.clear(t)
         return self

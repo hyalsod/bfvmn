@@ -1,126 +1,135 @@
-# 已实现 / 未实现（如实清单）
+# Implemented and unimplemented features
 
-本文件列出当前代码**真正支持**什么、**不支持**什么，以及原因。
-所有「已实现」项都有对应测试（见 `tests/`）。
+[简体中文](LIMITATIONS.zh.md)
 
-## 一、端到端：C → Brainfuck
+This file lists what the current code supports, what it does not, and why.
+Every implemented item has corresponding tests in `tests/`.
+
+## 1. End-to-end: C → Brainfuck
 
 ```
-C 源码 --gcc(riscv-none-elf-gcc 15.2.0, rv32i 或 rv32im)--> .s
-       --stage2/rvasm.py--> 平坦镜像 + 符号表
-       --stage2/rv32i_to_s1.py--> stage1 程序
-       --stage1/s1_to_bf.py--> 标准 Brainfuck
-       --stage0/bfr--> 真实执行
+C source --gcc (riscv-none-elf-gcc 15.2.0, rv32i or rv32im)--> .s
+         --stage2/rvasm.py--> flat image + symbol table
+         --stage2/rv32i_to_s1.py--> stage1 program
+         --stage1/s1_to_bf.py--> standard Brainfuck
+         --stage0/bfr--> execution
 ```
 
-### 已验证的 C 程序
+### Verified C programs
 
-`tests/test_e2e.py` 每项都跑两条路（stage1 参考解释器 + BF 真实执行），
-两者必须一致且等于人工计算的期望值。
+`tests/test_e2e.py` runs each case through both the stage1 reference
+interpreter and real BF execution; both must agree with the expected value.
 
-| 用例 | 内容 | 期望 |
+| Case | Content | Expected |
 | --- | --- | --- |
-| 算术 / 位运算 | `+ - & \| ^ << >>` 与取负 | 60 |
-| for 循环 | `Σi, i<10` | 45 |
-| 比较 / 条件 | `< > == != <= >=` 与三目 | 13 |
-| 嵌套循环 | 双层 for 计数 | 12 |
-| 函数调用 | `add3(1,2,3)*2` | 12 |
-| M 扩展乘法 | `mul_(6,7)`（rv32im） | 42 |
-| **递归** | `fib(10)` | 55 |
-| ecall 输出 | `vm_putbyte('H','i','!','\n')` | `Hi!\n` |
+| Arithmetic / bitwise | `+ - & \| ^ << >>` and negation | 60 |
+| for loop | `Σi, i<10` | 45 |
+| Comparison / conditionals | `< > == != <= >=` and ternary | 13 |
+| Nested loops | double for loop | 12 |
+| Function call | `add3(1,2,3)*2` | 12 |
+| M-extension multiply | `mul_(6,7)` (`--arch rv32im`) | 42 |
+| Recursion | `fib(10)` | 55 |
+| ecall output | `vm_putbyte('H','i','!','\n')` | `Hi!\n` |
 
-另见 `tests/test_array.py`（数组 + 栈帧 + 子字访存）与
-`tests/test_md5.py`（MD5 流式哈希，与 `hashlib` 逐字节比对）。
+Additional tests: `tests/test_array.py` (arrays, stack frames, sub-word access)
+and `tests/test_md5.py` (MD5 streaming hash compared with `hashlib`).
 
-## 二、stage2：RV32I 指令覆盖
+## 2. stage2: RV32I instruction coverage
 
-### 已实现
+The supported C subset is determined by the instructions `rv32i_to_s1.py`
+implements, because GCC translates C into this instruction set. Instructions
+outside the table fail at compile time with an error naming the instruction;
+they are never silently lowered to something else.
 
-| 类别 | 指令 |
+### Implemented
+
+| Category | Instructions |
 | --- | --- |
-| 上立即数 | `lui` `auipc` |
-| 跳转 | `jal` `jalr` |
-| 分支 | `beq` `bne` `blt` `bge` `bltu` `bgeu` |
+| Upper immediate | `lui` `auipc` |
+| Jump | `jal` `jalr` |
+| Branch | `beq` `bne` `blt` `bge` `bltu` `bgeu` |
 | OP-IMM | `addi` `slti` `sltiu` `xori` `ori` `andi` `slli` `srli` `srai` |
 | OP | `add` `sub` `sll` `slt` `sltu` `xor` `srl` `sra` `or` `and` |
-| 访存 | `lb` `lh` `lw` `lbu` `lhu` `sb` `sh` `sw` |
-| 系统 | `ecall`（1=exit / 2=putc / 3=getc）、`ebreak` |
-| M 扩展 | `mul` `mulh` `mulhsu` `mulhu` `div` `divu` `rem` `remu` |
-| 其它 | `fence`（空操作） |
+| Load / store | `lb` `lh` `lw` `lbu` `lhu` `sb` `sh` `sw` |
+| System | `ecall` (1=exit / 2=putc / 3=getc), `ebreak` |
+| M extension | `mul` `mulh` `mulhsu` `mulhu` `div` `divu` `rem` `remu` |
+| Other | `fence` (no-op) |
 
-### 未实现
+### Not implemented
 
-| 项 | 原因 |
+| Item | Reason |
 | --- | --- |
-| `fence.i`、CSR、异常、中断 | 不在 RV32I 基本整数子集内 |
-| F / D / A / C / Zbb 扩展 | 超出本项目范围 |
+| `fence.i`, CSR, exceptions, interrupts | outside the base RV32I integer subset |
+| F / D / A / C / Zbb extensions | outside project scope |
 
-## 三、内存与输入输出
+Unimplemented instructions fail compilation with an explicit error.
 
-- 栈和工作区默认 256 字节，从 `0x10000` 开始；可通过 `--ram-bytes` 设置容量。
-  若与镜像重叠，工作区移到镜像之后。初始 `sp` 位于顶部下方 64 字节并按 16 字节对齐。
-- 根据节属性映射可写数据和 BSS，BSS 初始化为零；代码和只读数据可读取。
-  动态访问支持字节、半字、整字及跨字非对齐访问。
-- 静态可确定的非法访问会报错。动态访问中，未映射字节读零、写入忽略，
-  对只读字节的写入也会忽略。没有运行时越界异常或 `malloc` 实现。
-- 访存服务的生成代码随映射字数增长；扩大 RAM 会增加生成产物的体积。
-- ecall 3 按需读入一个字节，EOF 返回 0。`printf` 在 C 层用 ecall 2 输出，
-  支持文本、`%%`、`%s`、`%c`，不含完整 libc 的数值和宽度格式化。
-- 浮点：RV32I / ILP32 为软浮点，只有编译期常量折叠（IEEE 754 位布局、常量
-  算术/比较/转换与 `Inf`/`NaN`）可运行；运行期 `float`/`double` 运算会生成
-  `__addsf3` / `__nesf2` / `__floatsisf` 等 libgcc 辅助函数调用，`-nostdlib`
-  链路在汇编阶段以「未定义的符号」明确报错。`printf` 不支持 `%f`。
+## 3. Memory and I/O
 
-- Linux RV32 系统调用（`--linux-syscalls`）已覆盖文件/目录/描述符、时间、随机数、
-  `uname` 与进程身份等常用调用，详见 `SYSCALLS.md`。未实现进程创建/执行、
-  `mmap`/`brk`、信号、socket、`readv`/`writev`、`poll` 等（返回 `-ENOSYS`）。
-  单次 I/O 缓冲区上限 4096 字节；系统调用缓冲区不能指向可执行代码节（按
-  `-EFAULT` 处理），只能位于 RAM 工作区或数据/只读数据节。
+The guest sees a flat 32-bit address space assembled from the image sections,
+the stack/workspace and the Linux syscall buffers (when enabled). The mapping
+is static: every address that can be resolved at compile time is compiled to a
+direct access, and only runtime-computed addresses go through the shared memory
+service.
 
-## 四、stage1 指令覆盖（`stage1/s1_to_bf.py`）
+- Stack and workspace default to 256 bytes and start at `0x10000`; use
+  `--ram-bytes` to change the size (minimum 64, multiple of 4). If the range
+  overlaps image sections, the workspace moves after the image. Initial `sp` is
+  64 bytes below the top, 16-byte aligned.
+- Writable data and BSS sections are mapped at their link addresses; BSS starts
+  as zero. Code and read-only data are readable. Dynamic accesses support byte,
+  half-word and word widths, little-endian, unaligned and cross-word.
+- Statically determinable invalid accesses fail at compile time. Dynamic
+  accesses to unmapped bytes read zero and ignore writes; writes to read-only
+  bytes are ignored. There are no runtime out-of-bounds exceptions and no
+  `malloc`.
+- The dynamic memory service and selection tree grow with the number of mapped
+  words; larger RAM increases generated BF size.
+- ecall service 3 reads one byte on demand and returns 0 on EOF. `printf` in
+  `vm_stdio.h` writes through ecall service 2 and supports literal text, `%%`,
+  `%s`, `%c`; an unsupported conversion writes the prefix and returns `-1`.
+  Numeric and width formatting are not implemented.
+- Floating point: RV32I / ILP32 is soft-float. Compile-time constant expressions
+  (IEEE 754 bit patterns, constant arithmetic/comparison/conversion, `Inf`,
+  `NaN`) are folded by GCC and run end-to-end. Runtime `float`/`double`
+  operations call libgcc helpers such as `__addsf3`, `__nesf2`, `__floatsisf`;
+  the `-nostdlib` link fails at assembly time with an undefined-symbol error.
+  `printf` has no `%f`.
+- Linux RV32 syscalls (`--linux-syscalls`) cover file/directory/descriptor,
+  time, random, `uname` and process identity calls; see
+  [SYSCALLS.md](SYSCALLS.md). Process creation/exec, `mmap`/`brk`, signals,
+  `readv`/`writev`, `poll`, and other unsupported calls return `-ENOSYS`.
+  Single I/O buffers are capped at 4096 bytes. Syscall buffers cannot point into
+  executable code sections (treated as `-EFAULT`); they must be in RAM, data/BSS
+  or read-only data.
 
-| 类别 | 已实现 |
+## 4. stage1 instruction coverage (`stage1/s1_to_bf.py`)
+
+The full stage1 specification is in [stage1/SPEC.md](stage1/SPEC.md). The
+polyfill implements the subset below; unimplemented instructions raise
+`LowerError` and include the offending instruction in the message. The
+reference interpreter implements the full specification.
+
+| Category | Implemented |
 | --- | --- |
-| 基础 | `+ - > < [ ] . , z ~` |
-| 立即数 | `k a b A O X q r & \| ^ L J G H I u d e D E` + `#imm` |
-| 绝对下标 | `q r & \| ^ * u d e s t c w` + `@k` |
-| 双操作数 | `q r & \| ^ * u d e s t c w x`（操作数在 P+1） |
-| **未实现** | `g h i n`（一元移位 / 判零）、`M`（立即数乘法）、`p P`（字节通道） |
+| Base | `+ - > < [ ] { } . , z ~` plus `>N#k` / `<N#k` |
+| Immediate | `k a b A O X q r & \| ^ L J G H I u d e D E` with `#imm` |
+| Absolute index | `f F c w q r & \| ^ * u d e s t` with `@k` |
+| Adjacent operand | `c w x q r & \| ^ * u d e s t` |
+| Data | `YN@k:hex` |
+| Not implemented | `g h i n` (unary shift / zero test), `M` (immediate multiply), `p P` (byte lanes) |
 
-未实现的指令**显式报错**（`LowerError`），不会静默生成错码。
-`stage2/rv32i_to_s1.py` **不生成**这些指令，因此端到端链路不受影响；
-参考解释器 `stage1/ref_s1.py` 实现了 SPEC 全部指令，可用于对拍。
+Unimplemented instructions raise `LowerError`; they are not silently
+miscompiled. `stage2/rv32i_to_s1.py` does not emit them, so the end-to-end chain
+is unaffected. `stage1/ref_s1.py` implements the full specification and is used
+for differential testing.
 
-其中 `s`/`t`（32 位运行时比较）是分支的关键，代价 O(256²) 常数。
+## 5. Boundaries
 
-## 五、性能实测
-
-当前构建（`build/bfr.exe`，折叠模式，本机）：
-
-| 项 | 数值 |
-| --- | --- |
-| `fib(10)`：stage1 源码 | 462 176 字符（≈462 KB） |
-| `fib(10)`：stage1 执行 | 1 356 128 步 |
-| `fib(10)`：BF 产物 | **87 MB** |
-| `fib(10)`：BF 执行 | 512.9 亿步，2.2 秒 |
-| Hello（4 字节输出） | BF 1.0 MB，3490 万步，0.006 秒 |
-| MD5（`examples/md5.c`） | BF 93 MB，`abc` 输入 557.8 亿步，2.2 秒 |
-
-BF 产物约为 stage1 源码的 **190 倍** —— 每条 stage1 指令要展开成数十到数百条
-BF 字符，这也是 `bfr` 折叠优化不可省略的原因。
-
-BF 解释器速度：折叠模式约 300–400 亿步/秒（`dispatched_ops` 口径）。
-
-## 六、与原始目标对照
-
-| 目标 | 状态 |
-| --- | --- |
-| stage0 = 标准 BF | ✅ |
-| stage1 = 三磁带 32 位 BF + 4×8bit 字节通道 | ✅ 字节通道是内部表示；`p/P` 语义保留在规范里 |
-| 中间 stage | ✅ stage2（RV32I 汇编 + 编译到 stage1） |
-| 倒数第二层接近完整 RV32I | ✅ 含可配置 RAM 和镜像数据映射 |
-| 前端用真 gcc | ✅ riscv-none-elf-gcc 15.2.0，rv32i |
-| 每层可在下一层运行 | ✅ 有翻译器 + 差分测试 |
-| 性能作为一等约束 | ✅ 实测数据驱动（见 `REPRESENTATION.md`） |
-| 端到端 CLI 产出可运行 .bf | ✅ `compiler.py` |
-| 测试套件 | ✅ 232 项 |
+- stage1 polyfill does not implement `g/h/i/n`, `M`, `p/P`; it raises an error
+  for each.
+- Runtime float/double arithmetic is unsupported (requires libgcc soft-float).
+- Linux syscall mode has no process creation, signals, mmap/brk or vectored
+  I/O; see [SYSCALLS.md](SYSCALLS.md).
+- `compiler.py` uses GCC 15.2.0 output conventions and requires `-mno-relax`.
+  Other GCC versions may emit unsupported directives or pseudo-instructions.

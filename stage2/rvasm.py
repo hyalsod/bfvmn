@@ -1,63 +1,43 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""rvasm.py —— RV32I 汇编器 + 链接器（纯 Python 3 标准库实现，无第三方依赖）。
+"""RV32I assembler and linker (pure Python standard library, no third-party deps).
 
-为什么需要它
-============
-本项目把 C 编译成 Brainfuck，前端直接复用真实 GCC：
+This project compiles C to Brainfuck and reuses real GCC as the front end:
 
-    C 源码 --(riscv-none-elf-gcc -march=rv32i -mabi=ilp32 -S)--> GNU as 语法 .s
-    .s     --(本文件 stage2/rvasm.py)--> 平坦二进制镜像 + 符号表 JSON
-    镜像   --(另一组件 stage2/rv32i_to_s1.py)--> 用 Brainfuck 写的 RV32I 执行体
+    C source --(riscv-none-elf-gcc -march=rv32i -mabi=ilp32 -S)--> GNU as .s
+    .s       --(stage2/rvasm.py)--> flat binary image + symbol table JSON
+    image    --(stage2/rv32i_to_s1.py)--> RV32I execution body written in BF
 
-所以本文件只做两件事：
+This file assembles GCC-emitted ``.s`` into a flat memory image that can be
+executed directly by address, and records the section layout and symbol
+addresses in JSON for the code generator and debugger.
 
-1. 把「真实 GCC 15 产生的 .s」汇编成「一个可按地址直接执行的平坦内存镜像」；
-2. 把节区布局与符号地址写进 JSON，供后续代码生成器／调试器使用。
+CLI::
 
-命令行
-======
     python stage2/rvasm.py input.s -o out.bin --sym out.json [--base 0x0] [--entry main]
 
-输出
-====
-1. **平坦二进制**：基址默认 ``0x00000000``（可用 ``--base`` 改），节区顺序固定为
-   ``.text*`` → ``.rodata*/.srodata*`` → ``.data*/.sdata*`` → ``.bss*/.sbss*``。
-   ``.bss`` **不写进文件**（只占地址空间），镜像长度截断到最后一个有内容节区的末尾。
-2. **符号表 JSON**::
+The flat image has a default base of ``0x00000000`` (override with ``--base``)
+and lays out sections in the fixed order ``.text*``, ``.rodata*``/``.srodata*``,
+``.data*``/``.sdata*``, ``.bss*``/``.sbss*``.  ``.bss`` is not written to the
+file (it only occupies address space), and the image is truncated at the end
+of the last section with contents.  The symbol table JSON holds ``symbols``,
+``sections``, ``entry``, ``image_size``, ``base``, ``mem_size`` and
+``instructions`` (used by the code heatmap).
 
-       {"symbols": {"name": {"addr": int, "size": int,
-                             "type": "func|object|notype", "section": ".text"}},
-        "sections": {".text": {"addr": int, "size": int}, ...},
-        "entry": "main", "image_size": int, "base": int, "mem_size": int}
+Input must be compiled with ``-mno-relax``: linker relaxation is out of scope.
+Even with ``-mno-relax``, GCC emits explicit relocations (``lui rd,%hi(sym)`` /
+``addi rd,rd,%lo(sym)``); ``%hi`` / ``%lo`` / ``%pcrel_hi`` / ``%pcrel_lo`` are
+fully supported and unknown modifiers raise an error.
 
-重要前提：**必须用 `-mno-relax` 编译**
-=====================================
-链接期松弛（linker relaxation）不在本工具范围内。请这样编译：
+Design: parse once, iterate the layout to a fixed point because ``li`` and
+expanded out-of-range branches change size, then emit.  There is no relocation
+table because assembly and linking happen together.  Unknown instructions,
+unknown symbols and out-of-range immediates raise :class:`AsmError` with a
+line number rather than silently emitting wrong code.
 
-    riscv-none-elf-gcc -march=rv32i -mabi=ilp32 -O2 -nostdlib -ffreestanding \
-        -mno-relax -S foo.c -o foo.s
-
-GCC 15 即使加了 ``-mno-relax`` 仍然会输出 **显式重定位** 写法
-（``lui rd,%hi(sym)`` / ``addi rd,rd,%lo(sym)``），本工具完整支持
-``%hi`` / ``%lo`` / ``%pcrel_hi`` / ``%pcrel_lo``；遇到未知修饰符会明确报错。
-
-设计要点
-========
-* **单遍解析 + 迭代布局 + 最终发射**：``li``（4 或 8 字节）和「超范围条件分支自动
-  展开」（4 或 8 字节）会改变指令长度，所以布局要做不动点迭代，直到符号地址与各
-  条目长度都稳定。
-* **不做重定位表**：汇编即链接，所有符号在最终发射阶段都已确定。
-* **绝不静默生成错误代码**：未知指令、未知符号、立即数越界一律抛
-  :class:`AsmError`（带行号），CLI 打印后以非 0 退出。
-
-对外导出的数据与函数（供其它组件复用）
-======================================
-* ``ENCODINGS``       : 每条**基础指令**的编码描述（opcode/funct3/funct7/格式）。
-* ``PSEUDO_ENCODINGS``: 每条**伪指令**的展开描述。
-* ``DECODE_TABLE``    : ``(opcode, funct3, funct7) -> 助记符``，供反汇编／仿真器用。
-* ``assemble_one``    : 增量汇编单条语句，返回 ``(bytes, relocs)``。
-* ``assemble``        : 汇编整个 .s 文件，返回 :class:`AssembleResult`。
+Exports: ``ENCODINGS``, ``PSEUDO_ENCODINGS``, ``DECODE_TABLE``, ``assemble``,
+``assemble_one``.  See stage2/README_rvasm.md for CLI, output format and design,
+and DESIGN.md for the overall stage split.
 """
 
 from __future__ import annotations
@@ -86,10 +66,10 @@ __all__ = [
 ]
 
 # ---------------------------------------------------------------------------
-# 0. 基础常量与寄存器表
+# 0. basic constants and register table
 # ---------------------------------------------------------------------------
 
-#: 寄存器名 -> 编号（RV32I 整数寄存器别名，含 ABI 名与 xN 名）。
+#: Register name -> number (ABI names and xN names).
 REGISTERS: Dict[str, int] = {
     "zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4,
     "t0": 5, "t1": 6, "t2": 7,
@@ -109,7 +89,7 @@ MASK20 = 0xFFFFF
 
 
 class AsmError(Exception):
-    """汇编错误。``line`` 为源文件行号（从 1 开始），``None`` 表示没有行号信息。"""
+    """Assembler error. ``line`` is the 1-based source line, or ``None``."""
 
     def __init__(self, line: Optional[int], msg: str):
         self.line = line
@@ -123,7 +103,7 @@ class AsmError(Exception):
 
 
 def reg_number(tok: str) -> int:
-    """把寄存器名（``a0`` / ``x10``）转成编号；非法名字抛 :class:`AsmError`。"""
+    """Convert a register name (``a0`` / ``x10``) to its number."""
     t = tok.strip().lower()
     if t in REGISTERS:
         return REGISTERS[t]
@@ -131,16 +111,16 @@ def reg_number(tok: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 1. 指令编码表（本文件编码用，也供外部仿真器/反汇编器查询）
+# 1. instruction encoding tables (also queried by simulators/disassemblers)
 # ---------------------------------------------------------------------------
 
-#: 基础指令编码描述。每个条目含：
+#: Base instruction encoding description. Fields:
 #:
-#:   ``fmt``    指令格式：``R`` / ``I`` / ``IS``（移位立即数）/ ``S`` / ``B`` /
-#:              ``U`` / ``J`` / ``FENCE`` / ``SYS``
-#:   ``opcode`` 7 位主 opcode
-#:   ``funct3`` funct3 字段（无则为 None）
-#:   ``funct7`` funct7 字段（R 型与移位类才有）
+#:   ``fmt``    instruction format: ``R`` / ``I`` / ``IS`` (shift immediate) /
+#:              ``S`` / ``B`` / ``U`` / ``J`` / ``FENCE`` / ``SYS``
+#:   ``opcode`` 7-bit primary opcode
+#:   ``funct3`` funct3 field (None when absent)
+#:   ``funct7`` funct7 field (R type and shifts only)
 ENCODINGS: Dict[str, Dict[str, Any]] = {}
 
 
@@ -150,12 +130,12 @@ def _enc(name: str, fmt: str, opcode: int, funct3: Optional[int] = None,
                        "funct3": funct3, "funct7": funct7}
 
 
-# --- U 型 ---
+# --- U type ---
 _enc("lui", "U", 0x37)
 _enc("auipc", "U", 0x17)
-# --- J 型 ---
+# --- J type ---
 _enc("jal", "J", 0x6F)
-# --- I 型 ---
+# --- I type ---
 _enc("jalr", "I", 0x67, 0)
 _enc("lb", "I", 0x03, 0)
 _enc("lh", "I", 0x03, 1)
@@ -168,22 +148,22 @@ _enc("sltiu", "I", 0x13, 3)
 _enc("xori", "I", 0x13, 4)
 _enc("ori", "I", 0x13, 6)
 _enc("andi", "I", 0x13, 7)
-# --- 移位立即数（I 型变体，funct7 区分 srli/srai）---
+# --- shift immediates (I type variant, funct7 selects srli/srai) ---
 _enc("slli", "IS", 0x13, 1, 0x00)
 _enc("srli", "IS", 0x13, 5, 0x00)
 _enc("srai", "IS", 0x13, 5, 0x20)
-# --- S 型 ---
+# --- S type ---
 _enc("sb", "S", 0x23, 0)
 _enc("sh", "S", 0x23, 1)
 _enc("sw", "S", 0x23, 2)
-# --- B 型 ---
+# --- B type ---
 _enc("beq", "B", 0x63, 0)
 _enc("bne", "B", 0x63, 1)
 _enc("blt", "B", 0x63, 4)
 _enc("bge", "B", 0x63, 5)
 _enc("bltu", "B", 0x63, 6)
 _enc("bgeu", "B", 0x63, 7)
-# --- R 型 ---
+# --- R type ---
 _enc("add", "R", 0x33, 0, 0x00)
 _enc("sub", "R", 0x33, 0, 0x20)
 _enc("sll", "R", 0x33, 1, 0x00)
@@ -194,8 +174,8 @@ _enc("srl", "R", 0x33, 5, 0x00)
 _enc("sra", "R", 0x33, 5, 0x20)
 _enc("or", "R", 0x33, 6, 0x00)
 _enc("and", "R", 0x33, 7, 0x00)
-# --- M 扩展（funct7 = 0x01）---
-# `-march=rv32im` 可生成以下指令，stage2 支持全部 RV32M 运算。
+# --- M extension (funct7 = 0x01) ---
+# Emitted by `-march=rv32im`; stage2 supports all RV32M operations.
 _enc("mul", "R", 0x33, 0, 0x01)
 _enc("mulh", "R", 0x33, 1, 0x01)
 _enc("mulhsu", "R", 0x33, 2, 0x01)
@@ -204,19 +184,19 @@ _enc("div", "R", 0x33, 4, 0x01)
 _enc("divu", "R", 0x33, 5, 0x01)
 _enc("rem", "R", 0x33, 6, 0x01)
 _enc("remu", "R", 0x33, 7, 0x01)
-# --- 系统类 ---
+# --- system ---
 _enc("fence", "FENCE", 0x0F, 0)
 _enc("ecall", "SYS", 0x73, 0)
 _enc("ebreak", "SYS", 0x73, 0)
 
-#: ``(opcode, funct3, funct7) -> 助记符`` 译码表。funct3 为 None 的条目用 -1 占位。
+#: ``(opcode, funct3, funct7) -> mnemonic`` decode table; no funct3 uses -1.
 DECODE_TABLE: Dict[Tuple[int, int, Optional[int]], str] = {}
 for _name, _e in ENCODINGS.items():
     _f3 = _e["funct3"] if _e["funct3"] is not None else -1
     DECODE_TABLE.setdefault((_e["opcode"], _f3, _e["funct7"]), _name)
 
-#: 伪指令展开描述（供文档与外部工具查询；实际展开逻辑在编码器里）。
-#: ``size`` 为 (最小字节, 最大字节) 时表示长度可能变化。
+#: Pseudo-instruction expansion descriptions (for docs and external tools; the
+#: encoder does the actual expansion).  A tuple ``size`` means variable length.
 PSEUDO_ENCODINGS: Dict[str, Dict[str, Any]] = {
     "nop":   {"expand": ["addi x0, x0, 0"], "size": 4},
     "li":    {"expand": ["addi rd, x0, imm"],
@@ -271,7 +251,7 @@ PSEUDO_ENCODINGS: Dict[str, Dict[str, Any]] = {
               "size": (4, 8), "note": "`sh rs, symbol` 形式借用 t1(x6) 作暂存寄存器"},
 }
 
-#: libgcc 运行时辅助函数前缀。出现未定义符号且名字像它们时给出针对性提示。
+#: libgcc runtime helper prefixes; used to hint at undefined symbols.
 _LIBGCC_HELPERS = (
     "__mul", "__div", "__mod", "__udiv", "__umod", "__ashl", "__ashr", "__lshr",
     "__neg", "__cmp", "__ucmp", "__float", "__fix", "__add", "__sub",
@@ -282,7 +262,7 @@ _LIBGCC_HELPERS = (
 
 
 def _undefined_symbol_hint(name: str) -> str:
-    """为「未定义符号」补充排查建议。"""
+    """Add a hint when an undefined symbol looks like a compiler runtime helper."""
     base = name.lstrip("_")
     for helper in _LIBGCC_HELPERS:
         if base.startswith(helper.lstrip("_")):
@@ -294,7 +274,7 @@ def _undefined_symbol_hint(name: str) -> str:
     return ""
 _UNSUPPORTED_MNEMONICS: Dict[str, str] = {
     "fence.i": "fence.i 属于 Zifencei 扩展，RV32I 基础指令集不含它",
-    # M 扩展已支持编码（见 ENCODINGS）。
+    # M extension is supported (see ENCODINGS).
     "csrr": "不支持 CSR 指令（镜像里没有 CSR 状态寄存器的模型）",
     "csrw": "不支持 CSR 指令（镜像里没有 CSR 状态寄存器的模型）",
     "csrs": "不支持 CSR 指令（镜像里没有 CSR 状态寄存器的模型）",
@@ -316,15 +296,15 @@ _UNSUPPORTED_MNEMONICS: Dict[str, str] = {
 
 
 # ---------------------------------------------------------------------------
-# 2. 值与表达式求值
+# 2. values and expression evaluation
 # ---------------------------------------------------------------------------
 
 class Value:
-    """表达式求值结果。
+    """Expression evaluation result.
 
-    ``v``      : 数值（32 位）。符号未定义时按 0 计，仅用于布局估算。
-    ``sym``    : 若表达式等价于 ``符号 + addend``，这里保存符号名，否则 None。
-    ``addend`` : 符号的附加常数。
+    ``v``      : 32-bit value; undefined symbols count as 0 (layout only).
+    ``sym``    : symbol name when the expression is ``symbol + addend``, else None.
+    ``addend`` : constant offset added to the symbol.
     """
 
     __slots__ = ("v", "sym", "addend")
@@ -334,7 +314,7 @@ class Value:
         self.sym = sym
         self.addend = addend
 
-    def __repr__(self) -> str:  # pragma: no cover - 仅调试用
+    def __repr__(self) -> str:  # pragma: no cover - debug only
         if self.sym is None:
             return "Value(0x%x)" % self.v
         return "Value(%s%+d)" % (self.sym, self.addend)
@@ -353,7 +333,7 @@ _TOK_RE = re.compile(
 
 
 def _tokenize_expr(text: str, line: Optional[int]) -> List[Tuple[str, str]]:
-    """把表达式切成记号列表（num / chr / sym / op）。"""
+    """Split an expression into tokens (num / chr / sym / op)."""
     toks: List[Tuple[str, str]] = []
     pos = 0
     n = len(text)
@@ -372,7 +352,7 @@ def _tokenize_expr(text: str, line: Optional[int]) -> List[Tuple[str, str]]:
 
 
 def _parse_char_literal(tok: str, line: Optional[int]) -> int:
-    """解析 gas 字符常量，如 ``'a'`` ``'\\n'`` ``'\\0'``。"""
+    """Parse a gas character constant such as ``'a'``, ``'\\n'`` or ``'\\0'``."""
     body = tok[1:-1]
     if len(body) == 1:
         return ord(body)
@@ -383,7 +363,7 @@ def _parse_char_literal(tok: str, line: Optional[int]) -> int:
 
 
 class _ExprParser:
-    """递归下降表达式求值器（C 语言运算符优先级的整数子集）。"""
+    """Recursive-descent integer expression evaluator (C operator precedence)."""
 
     def __init__(self, toks: List[Tuple[str, str]], env: "Env", pc: int,
                  line: Optional[int]):
@@ -523,7 +503,7 @@ class _ExprParser:
 
 
 def _binop(op: str, a: Value, b: Value, line: Optional[int]) -> Value:
-    """二元运算；在可能时保留符号信息（``符号 ± 常数``）。"""
+    """Binary operation; keeps symbol info when possible (``symbol ± const``)."""
     if a.sym is not None or b.sym is not None:
         if op in ("+", "-"):
             if a.sym and b.sym:
@@ -569,7 +549,7 @@ def _binop(op: str, a: Value, b: Value, line: Optional[int]) -> Value:
 
 
 def _sdiv(a: int, b: int) -> int:
-    """32 位有符号除法（商向零截断）。"""
+    """32-bit signed division truncated toward zero."""
     sa, sb = _to_s32(a), _to_s32(b)
     q = abs(sa) // abs(sb)
     if (sa < 0) != (sb < 0):
@@ -578,7 +558,7 @@ def _sdiv(a: int, b: int) -> int:
 
 
 def _smod(a: int, b: int) -> int:
-    """32 位有符号取模（余数符号随被除数）。"""
+    """32-bit signed remainder; the sign follows the dividend."""
     sa, sb = _to_s32(a), _to_s32(b)
     r = abs(sa) % abs(sb)
     if sa < 0:
@@ -587,23 +567,23 @@ def _smod(a: int, b: int) -> int:
 
 
 def _to_s32(v: int) -> int:
-    """把 32 位无符号值解释成有符号整数。"""
+    """Interpret a 32-bit unsigned value as signed."""
     v &= MASK32
     return v - 0x100000000 if v & 0x80000000 else v
 
 
 def _hi20(value: int) -> int:
-    """``%hi``：高 20 位，含 +0x800 的进位补偿（与 GNU as 一致）。"""
+    """``%hi``: high 20 bits with the +0x800 carry compensation (as GNU as)."""
     return ((value + 0x800) >> 12) & MASK20
 
 
 def _lo12(value: int) -> int:
-    """``%lo``：低 12 位（有符号），保证 ``%hi<<12 + %lo == value``。"""
+    """``%lo``: signed low 12 bits so that ``(%hi << 12) + %lo == value``."""
     return _to_s32(value) - _to_s32(_hi20(value) << 12)
 
 
 # ---------------------------------------------------------------------------
-# 3. 字符串 / 注释 / 语句切分
+# 3. string / comment / statement splitting
 # ---------------------------------------------------------------------------
 
 _ESCAPE_MAP = {
@@ -613,7 +593,7 @@ _ESCAPE_MAP = {
 
 
 def _unescape_string(body: str, line: Optional[int]) -> bytes:
-    """把 gas 字符串（不含两侧引号）转成字节串。"""
+    """Convert a gas string (quotes excluded) to bytes."""
     out = bytearray()
     i = 0
     n = len(body)
@@ -650,7 +630,7 @@ def _unescape_string(body: str, line: Optional[int]) -> bytes:
 
 
 def _strip_comment(line: str) -> str:
-    """去掉 ``#`` 行注释，但保留字符串字面量内部的 ``#``。"""
+    """Strip a ``#`` line comment, keeping ``#`` inside string literals."""
     out: List[str] = []
     i = 0
     n = len(line)
@@ -680,7 +660,7 @@ def _strip_comment(line: str) -> str:
 
 
 def _split_statements(text: str) -> List[str]:
-    """按 ``;`` 切分语句（字符串内部的 ``;`` 不算）。"""
+    """Split statements on ``;`` (semicolons inside strings do not count)."""
     parts: List[str] = []
     cur: List[str] = []
     in_str = False
@@ -715,21 +695,21 @@ def _split_statements(text: str) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
-# 4. 环境（符号解析 / 数字局部标签 / 未解析记录）
+# 4. environment (symbol lookup, numeric local labels, unresolved records)
 # ---------------------------------------------------------------------------
 
 class Env:
-    """编码指令时的上下文环境。
+    """Context used while encoding instructions.
 
-    ``symtab``      : 符号名 -> 地址
-    ``local_defs``  : 数字局部标签号 -> [(序号, 地址)]
-    ``allow_undef`` : 布局阶段允许未定义符号（按 0 处理）
-    ``relocs``      : :func:`assemble_one` 返回的未解析项
-    ``pcrel_map``   : auipc 的地址 -> 目标符号名（供 ``%pcrel_lo`` 配对）
-    ``warnings``    : 警告收集列表
-    ``seq``         : 当前条目序号（数字局部标签前后方向判定用）
-    ``collect_relocs``: 是否把未解析符号记进 ``relocs`` 并警告
-                       （整文件汇编的布局阶段应关掉，避免噪音）
+    ``symtab``        : symbol name -> address
+    ``local_defs``    : numeric local label -> [(seq, address)]
+    ``allow_undef``   : allow undefined symbols during layout (treated as 0)
+    ``relocs``        : unresolved records returned by :func:`assemble_one`
+    ``pcrel_map``     : auipc address -> target symbol (for ``%pcrel_lo`` pairing)
+    ``warnings``      : collected warnings
+    ``seq``           : current item sequence number (numeric label direction)
+    ``collect_relocs``: record unresolved symbols in ``relocs`` and warn
+                        (off during whole-file layout to avoid noise)
     """
 
     def __init__(self, symtab: Optional[Dict[str, int]] = None,
@@ -752,7 +732,7 @@ class Env:
 
     def local_ref(self, num: int, direction: str, pc: int,
                   line: Optional[int]) -> int:
-        """解析 ``1f``（向后找） / ``1b``（向前找）形式的数字局部标签。"""
+        """Resolve a numeric local label ``1f`` (forward) / ``1b`` (backward)."""
         defs = self.local_defs.get(num)
         if not defs:
             if self.allow_undef:
@@ -777,11 +757,11 @@ class Env:
 
     def record_reloc(self, kind: str, offset: int, size: int, value: Value,
                      line: Optional[int]) -> None:
-        """记录一个未解析的符号引用。
+        """Record an unresolved symbol reference.
 
-        仅在 :func:`assemble_one` 这类「增量、允许未定义符号」的场景下才会真正
-        落到 ``relocs`` 里并给出警告；整文件汇编的布局阶段 ``allow_undef=True``
-        但不应产生噪音，所以用 ``collect_relocs`` 开关区分。
+        Only incremental use such as :func:`assemble_one` records into
+        ``relocs`` and warns; whole-file layout runs with ``allow_undef=True``
+        but keeps ``collect_relocs`` off to avoid noise.
         """
         if value.sym is None:
             return
@@ -803,11 +783,11 @@ class Env:
 
 
 # ---------------------------------------------------------------------------
-# 5. 底层编码辅助
+# 5. low-level encoding helpers
 # ---------------------------------------------------------------------------
 
 def _chk_signed(v: int, bits: int, line: Optional[int], what: str) -> int:
-    """检查 ``v`` 能放进 ``bits`` 位有符号立即数字段。"""
+    """Check that ``v`` fits in a ``bits``-wide signed immediate field."""
     lo = -(1 << (bits - 1))
     hi = (1 << (bits - 1)) - 1
     sv = _to_s32(v)
@@ -858,12 +838,12 @@ def _enc_j(opcode: int, rd: int, imm: int) -> int:
 
 
 def _w(word: int) -> bytes:
-    """32 位字 -> 小端 4 字节。"""
+    """32-bit word -> 4 little-endian bytes."""
     return (word & MASK32).to_bytes(4, "little")
 
 
 def _split_operands(text: str, line: Optional[int]) -> List[str]:
-    """按顶层逗号切分操作数（圆括号/方括号内部不切）。"""
+    """Split operands on top-level commas (not inside parentheses/brackets)."""
     ops: List[str] = []
     depth = 0
     cur: List[str] = []
@@ -887,8 +867,9 @@ _RELOC_MODIFIERS = ("%pcrel_hi", "%pcrel_lo", "%hi", "%lo")
 
 
 def _split_reloc(text: str, line: Optional[int] = None) -> Tuple[str, str]:
-    """把 ``%hi(expr)`` / ``%lo(expr)`` / ``%pcrel_hi(expr)`` / ``%pcrel_lo(expr)``
-    拆成 ``(修饰符, 内部表达式)``；没有修饰符时返回 ``("", 原文)``。"""
+    """Split ``%hi(expr)`` / ``%lo(expr)`` / ``%pcrel_hi(expr)`` /
+    ``%pcrel_lo(expr)`` into ``(modifier, inner expression)``; without a
+    modifier returns ``("", text)``."""
     t = text.strip()
     if not t.startswith("%"):
         return "", t
@@ -918,7 +899,12 @@ def _split_reloc(text: str, line: Optional[int] = None) -> Tuple[str, str]:
 
 
 def _eval(env: Env, pc: int, text: str, line: Optional[int] = None) -> Value:
-    """求值一个表达式文本。"""
+    """Evaluate an expression text at `pc`.
+
+    Tokenizes `text` (an empty expression raises :class:`AsmError`), then runs
+    the recursive-descent parser with `env` for symbol lookup.  Returns a
+    :class:`Value` carrying the numeric result and any symbol/addend info.
+    """
     toks = _tokenize_expr(text, line)
     if not toks:
         raise AsmError(line, "空的表达式")
@@ -927,11 +913,11 @@ def _eval(env: Env, pc: int, text: str, line: Optional[int] = None) -> Value:
 
 def _imm_operand(env: Env, pc: int, text: str, line: Optional[int]
                  ) -> Tuple[str, Value, int]:
-    """解析立即数操作数。
+    """Parse an immediate operand.
 
-    返回 ``(修饰符, Value, 数值)``。修饰符是
-    ``""`` / ``%hi`` / ``%lo`` / ``%pcrel_hi`` / ``%pcrel_lo``；
-    数值是按修饰符换算好、可直接填进指令字段的整数。
+    Returns ``(modifier, Value, number)`` where modifier is one of ``""`` /
+    ``%hi`` / ``%lo`` / ``%pcrel_hi`` / ``%pcrel_lo`` and number is the
+    instruction field value already adjusted for the modifier.
     """
     mod, inner = _split_reloc(text, line)
     try:
@@ -948,7 +934,7 @@ def _imm_operand(env: Env, pc: int, text: str, line: Optional[int]
         return mod, val, _lo12(val.v)
     if mod == "%pcrel_hi":
         return mod, val, _hi20(val.v - pc)
-    # %pcrel_lo(label)：label 指向一条 auipc，其目标才是真正要的符号
+    # %pcrel_lo(label): label points at an auipc whose target is the real symbol
     auipc_pc = val.v
     if env.allow_undef and val.sym is not None:
         return mod, val, 0
@@ -972,7 +958,7 @@ _MEM_OPERAND_RE = re.compile(r"^(.*)\(([^()]*)\)$", re.S)
 
 def _mem_operand(env: Env, pc: int, text: str, line: Optional[int]
                  ) -> Tuple[int, str, Value, int]:
-    """解析 ``imm(rs1)`` 形式的地址操作数，返回 ``(rs1, 修饰符, Value, 数值)``。"""
+    """Parse an ``imm(rs1)`` address operand; returns ``(rs1, modifier, Value, number)``."""
     m = _MEM_OPERAND_RE.match(text.strip())
     if not m:
         raise AsmError(line, "期望 `偏移(基址寄存器)` 形式，实际是 %r" % text)
@@ -989,7 +975,7 @@ def _mem_operand(env: Env, pc: int, text: str, line: Optional[int]
 
 def _pcrel_pair(env: Env, pc: int, target_text: str, line: Optional[int]
                 ) -> Tuple[int, int, Value]:
-    """计算 ``auipc rd, hi`` + 第二条指令的 12 位字段 ``lo``（PC 相对）。"""
+    """Compute ``auipc rd, hi`` plus the PC-relative 12-bit ``lo`` field of the next instruction."""
     mod, val, _num = _imm_operand(env, pc, target_text, line)
     if mod not in ("", "%pcrel_hi"):
         raise AsmError(line, "这里只支持普通符号或 %%pcrel_hi(...)，实际是 %s" % mod)
@@ -998,9 +984,9 @@ def _pcrel_pair(env: Env, pc: int, target_text: str, line: Optional[int]
 
 
 # ---------------------------------------------------------------------------
-# 6. 指令编码器
+# 6. instruction encoders
 # ---------------------------------------------------------------------------
-# 每个编码器签名：(instr, env, pc) -> bytes
+# Encoder signature: (instr, env, pc) -> bytes
 
 def _r_ops(instr: "InstrItem") -> Tuple[int, int, int]:
     if len(instr.ops) != 3:
@@ -1011,12 +997,12 @@ def _r_ops(instr: "InstrItem") -> Tuple[int, int, int]:
 
 def _enc_branch(instr: "InstrItem", env: Env, pc: int, funct3: int,
                 rs1: int, rs2: int, target_text: str) -> bytes:
-    """编码条件分支；目标超范围时自动展开成「反向分支 + jal」。"""
+    """Encode a conditional branch; out-of-range targets expand to reversed branch + jal."""
     mod, val, _num = _imm_operand(env, pc, target_text, instr.line)
     if mod:
         raise AsmError(instr.line, "分支目标不支持重定位修饰符 %s" % mod)
     if val.sym is not None:
-        # 布局阶段符号未知：先按 4 字节估算
+        # layout pass: symbol unknown yet, estimate 4 bytes
         if env.allow_undef:
             return _w(_enc_b(0x63, funct3, rs1, rs2, 0))
         raise AsmError(instr.line, "未定义的符号: %s%s"
@@ -1057,10 +1043,10 @@ def _enc_jal(instr: "InstrItem", env: Env, pc: int, rd: int,
 
 
 def _e_u(instr: "InstrItem", env: Env, pc: int) -> bytes:
-    """``lui`` / ``auipc``。
+    """``lui`` / ``auipc``.
 
-    立即数语义（与 GNU as 一致）：**直接**是 20 位字段的值，范围 0..0xFFFFF，
-    不做任何移位。实际写 ``lui a0, 0x12345`` 得到的就是 ``0x12345000``。
+    Immediate semantics match GNU as: the raw 20-bit field value (0..0xFFFFF),
+    no shifting; ``lui a0, 0x12345`` yields ``0x12345000``.
     """
     e = ENCODINGS[instr.mnem]
     if len(instr.ops) != 2:
@@ -1158,7 +1144,7 @@ def _e_shift_imm(instr: "InstrItem", env: Env, pc: int) -> bytes:
 
 
 def _looks_like_symbol(text: str) -> bool:
-    """粗略判断一个操作数是不是「符号形式」而不是 ``imm(rs)`` 形式。"""
+    """Roughly decide whether an operand is a symbol form rather than ``imm(rs)``."""
     return any(c.isalpha() or c in "_.$%" for c in text)
 
 
@@ -1175,7 +1161,7 @@ def _e_load(instr: "InstrItem", env: Env, pc: int) -> bytes:
         env.record_reloc("lo12_i", pc, 4, val, instr.line)
         imm = _chk_signed(num, 12, instr.line, "%s 偏移" % instr.mnem)
         return _w(_enc_i(e["opcode"], e["funct3"], rd, rs1, imm))
-    # `lw rd, symbol` 伪指令形式：auipc rd + load rd, lo(rd)
+    # pseudo form `lw rd, symbol`: auipc rd + load rd, lo(rd)
     if not _looks_like_symbol(op2):
         raise AsmError(instr.line,
                        "%s 的第二个操作数既不是 `imm(rs1)` 也不是符号: %r"
@@ -1198,7 +1184,7 @@ def _e_store(instr: "InstrItem", env: Env, pc: int) -> bytes:
         env.record_reloc("lo12_s", pc, 4, val, instr.line)
         imm = _chk_signed(num, 12, instr.line, "%s 偏移" % instr.mnem)
         return _w(_enc_s(e["opcode"], e["funct3"], rs1, rs2, imm))
-    # `sw rs, symbol` 伪指令形式：需要暂存寄存器，用 t1(x6)
+    # pseudo form `sw rs, symbol`: needs a scratch register, uses t1(x6)
     if not _looks_like_symbol(op2):
         raise AsmError(instr.line,
                        "%s 的第二个操作数既不是 `imm(rs1)` 也不是符号: %r"
@@ -1239,7 +1225,7 @@ def _fence_mask(text: str, line: Optional[int]) -> int:
 
 
 def _e_fence(instr: "InstrItem", env: Env, pc: int) -> bytes:
-    """``fence [pred], [succ]``，字母为 i/o/r/w。"""
+    """``fence [pred], [succ]`` where the letters are i/o/r/w."""
     if not instr.ops:
         return _w(_enc_i(0x0F, 0, 0, 0, 0x0FF))
     if len(instr.ops) == 1:
@@ -1253,7 +1239,7 @@ def _e_fence(instr: "InstrItem", env: Env, pc: int) -> bytes:
     return _w(_enc_i(0x0F, 0, 0, 0, imm))
 
 
-# --- 伪指令 ---
+# --- pseudo instructions ---
 
 def _p_nop(instr: "InstrItem", env: Env, pc: int) -> bytes:
     return _w(_enc_i(0x13, 0, 0, 0, 0))
@@ -1326,10 +1312,10 @@ def _p_sgtz(instr: "InstrItem", env: Env, pc: int) -> bytes:
 
 
 def _p_sgt_common(instr: "InstrItem", funct3: int) -> bytes:
-    """``sgt/sgtu rd, rs, rt``：交换操作数后编码为 ``slt/sltu``。
+    """``sgt/sgtu rd, rs, rt``: swap operands and encode as ``slt/sltu``.
 
-    gcc -O2 对 ``a > b`` / 无符号 ``a > b`` 会直接输出 ``sgt`` / ``sgtu``
-    伪指令（gas 接受并展开），因此汇编器必须支持。
+    gcc -O2 emits ``sgt`` / ``sgtu`` directly for ``a > b``, so the assembler
+    must accept them as gas does.
     """
     if len(instr.ops) != 3:
         raise AsmError(instr.line, "%s 需要 3 个操作数" % instr.mnem)
@@ -1347,7 +1333,7 @@ def _p_sgtu(instr: "InstrItem", env: Env, pc: int) -> bytes:
 
 def _p_branch_zero(instr: "InstrItem", env: Env, pc: int, funct3: int,
                    zero_on_left: bool) -> bytes:
-    """``xxz rs, label`` 形式：把 ``x0`` 放到左或右操作数位置。"""
+    """``xxz rs, label`` form: place ``x0`` on the left or right operand."""
     if len(instr.ops) != 2:
         raise AsmError(instr.line, "指令 %s 需要 2 个操作数" % instr.mnem)
     rs = reg_number(instr.ops[0])
@@ -1380,7 +1366,7 @@ def _p_bgtz(instr: "InstrItem", env: Env, pc: int) -> bytes:
 
 
 def _p_branch_swap(instr: "InstrItem", env: Env, pc: int, funct3: int) -> bytes:
-    """``bgt/ble/bgtu/bleu``：交换两个寄存器操作数换成基础分支。"""
+    """``bgt/ble/bgtu/bleu``: swap both register operands to a base branch."""
     if len(instr.ops) != 3:
         raise AsmError(instr.line, "指令 %s 需要 3 个操作数" % instr.mnem)
     rs1 = reg_number(instr.ops[0])
@@ -1445,7 +1431,7 @@ def _p_la(instr: "InstrItem", env: Env, pc: int) -> bytes:
     return _w(_enc_u(0x17, rd, hi)) + _w(_enc_i(0x13, 0, rd, rd, lo))
 
 
-#: 助记符 -> 编码器
+#: mnemonic -> encoder
 _ENCODERS: Dict[str, Callable[["InstrItem", Env, int], bytes]] = {
     "lui": _e_u, "auipc": _e_u,
     "jal": _e_jal, "jalr": _e_jalr,
@@ -1458,13 +1444,13 @@ _ENCODERS: Dict[str, Callable[["InstrItem", Env, int], bytes]] = {
     "slli": _e_shift_imm, "srli": _e_shift_imm, "srai": _e_shift_imm,
     "add": _e_r, "sub": _e_r, "sll": _e_r, "slt": _e_r, "sltu": _e_r,
     "xor": _e_r, "srl": _e_r, "sra": _e_r, "or": _e_r, "and": _e_r,
-    # M 扩展（funct7=0x01）。
+    # M extension (funct7=0x01).
     "mul": _e_r, "mulh": _e_r, "mulhsu": _e_r, "mulhu": _e_r,
     "div": _e_r, "divu": _e_r, "rem": _e_r, "remu": _e_r,
     "fence": _e_fence,
     "ecall": lambda i, e, p: _w(0x00000073),
     "ebreak": lambda i, e, p: _w(0x00100073),
-    # 伪指令
+    # pseudo instructions
     "nop": _p_nop, "li": _p_li, "mv": _p_mv, "not": _p_not, "neg": _p_neg,
     "seqz": _p_seqz, "snez": _p_snez, "sltz": _p_sltz, "sgtz": _p_sgtz,
     "sgt": _p_sgt, "sgtu": _p_sgtu,
@@ -1477,11 +1463,11 @@ _ENCODERS: Dict[str, Callable[["InstrItem", Env, int], bytes]] = {
 
 
 # ---------------------------------------------------------------------------
-# 7. 条目（Item）模型
+# 7. item model
 # ---------------------------------------------------------------------------
 
 class Item:
-    """节区里的一个条目；``size`` 在布局阶段填写。"""
+    """An item inside a section; ``size`` is filled during layout."""
 
     __slots__ = ("line", "size")
 
@@ -1490,19 +1476,19 @@ class Item:
         self.size = 0
 
     def layout(self, env: Env, pc: int) -> int:
-        """返回条目长度（布局阶段调用，符号可能未定义）。"""
+        """Return item length (called during layout; symbols may be undefined)."""
         raise NotImplementedError
 
     def encode(self, env: Env, pc: int) -> bytes:
-        """返回条目字节（发射阶段调用，所有符号必须已定义）。"""
+        """Return item bytes (called during emission; all symbols are defined)."""
         raise NotImplementedError
 
-    def __repr__(self) -> str:  # pragma: no cover - 仅调试用
+    def __repr__(self) -> str:  # pragma: no cover - debug only
         return "<%s line=%d size=%d>" % (type(self).__name__, self.line, self.size)
 
 
 class LabelItem(Item):
-    """``name:`` 或数字局部标签 ``1:``。"""
+    """``name:`` or numeric local label ``1:``."""
 
     __slots__ = ("name", "numeric")
 
@@ -1520,7 +1506,7 @@ class LabelItem(Item):
 
 
 class SetItem(Item):
-    """``.set`` / ``.equ`` / ``.equiv name, expr``。"""
+    """``.set`` / ``.equ`` / ``.equiv name, expr``."""
 
     __slots__ = ("name", "expr")
 
@@ -1540,7 +1526,7 @@ class SetItem(Item):
 
 
 class SizeItem(Item):
-    """``.size name, expr``：只记录该指令出现的位置，供计算 ``.-name``。"""
+    """``.size name, expr``: records the position for computing ``.-name``."""
 
     __slots__ = ("name", "expr")
 
@@ -1557,7 +1543,7 @@ class SizeItem(Item):
 
 
 class MetaItem(Item):
-    """``.type/.globl/.local/...`` 等元数据条目（不占空间）。"""
+    """Metadata items such as ``.type``/``.globl``/``.local`` (no space)."""
 
     __slots__ = ("kind", "name", "arg")
 
@@ -1575,7 +1561,7 @@ class MetaItem(Item):
 
 
 class InstrItem(Item):
-    """一条指令或指令伪操作。"""
+    """One instruction or instruction pseudo-op."""
 
     __slots__ = ("mnem", "ops", "text")
 
@@ -1586,7 +1572,7 @@ class InstrItem(Item):
         self.text = text
 
     def layout(self, env: Env, pc: int) -> int:
-        # 布局与发射走同一套编码器，只是 allow_undef=True
+        # layout and emission share the encoders; layout just sets allow_undef=True
         return len(self._do(env, pc))
 
     def encode(self, env: Env, pc: int) -> bytes:
@@ -1597,7 +1583,7 @@ class InstrItem(Item):
             raise AsmError(self.line, "指令 `%s` 的地址 0x%x 未按 4 字节对齐"
                            % (self.text, pc))
         fn = _ENCODERS.get(self.mnem)
-        if fn is None:  # 解析阶段已拦截，这里只是双保险
+        if fn is None:  # already rejected during parsing; safety net
             hint = _UNSUPPORTED_MNEMONICS.get(self.mnem)
             if hint:
                 raise AsmError(self.line, "不支持的指令 %r：%s" % (self.mnem, hint))
@@ -1610,7 +1596,7 @@ class InstrItem(Item):
 
 
 class DataItem(Item):
-    """``.byte/.half/.word/.quad`` 等（一条伪操作可给多个值）。"""
+    """``.byte/.half/.word/.quad`` etc. (one directive may take several values)."""
 
     __slots__ = ("unit", "exprs", "directive")
 
@@ -1638,7 +1624,7 @@ class DataItem(Item):
 
 
 class FloatItem(Item):
-    """``.float`` / ``.double``：IEEE 754 常量（软浮点目标也可能出现）。"""
+    """``.float`` / ``.double``: IEEE 754 constants (soft-float targets may emit them)."""
 
     __slots__ = ("fmt", "exprs", "directive")
 
@@ -1674,7 +1660,7 @@ def _parse_float_literal(text: str) -> float:
 
 
 class StrItem(Item):
-    """``.string`` / ``.asciz`` / ``.ascii``。"""
+    """``.string`` / ``.asciz`` / ``.ascii``."""
 
     __slots__ = ("data",)
 
@@ -1690,7 +1676,7 @@ class StrItem(Item):
 
 
 class SpaceItem(Item):
-    """``.zero`` / ``.space`` / ``.skip``。"""
+    """``.zero`` / ``.space`` / ``.skip``."""
 
     __slots__ = ("count_expr", "fill_expr", "directive")
 
@@ -1722,7 +1708,7 @@ class SpaceItem(Item):
 
 
 class FillItem(Item):
-    """``.fill repeat, size, value``。"""
+    """``.fill repeat, size, value``."""
 
     __slots__ = ("repeat_expr", "unit", "value_expr")
 
@@ -1749,11 +1735,10 @@ class FillItem(Item):
 
 
 class AlignItem(Item):
-    """``.align N`` / ``.p2align N`` / ``.balign N``。
+    """``.align N`` / ``.p2align N`` / ``.balign N``.
 
-    RISC-V 的 gas 里 ``.align N`` 表示「对齐到 2^N 字节」。
-    可执行节区里填充 4 字节 nop（``13 00 00 00``，与 gas 一致），
-    其它节区填充 0。
+    In RISC-V gas ``.align N`` aligns to 2^N bytes.  Executable sections are
+    padded with 4-byte nops (``13 00 00 00``, as gas does), others with zeros.
     """
 
     __slots__ = ("align", "directive")
@@ -1775,11 +1760,11 @@ class AlignItem(Item):
 
 
 # ---------------------------------------------------------------------------
-# 8. 节区模型
+# 8. section model
 # ---------------------------------------------------------------------------
 
 class Section:
-    """一个节区：属性 + 条目列表 + 布局结果。"""
+    """A section: attributes, item list and layout result."""
 
     __slots__ = ("name", "flags", "nobits", "items", "align", "addr", "size",
                  "order", "data", "has_code")
@@ -1809,7 +1794,7 @@ class Section:
         return "w" in self.flags
 
     def category(self) -> int:
-        """0=代码 1=只读数据 2=可写数据 3=bss 4=不进镜像。"""
+        """0=code 1=rodata 2=data 3=bss 4=not in image."""
         if not self.is_alloc:
             return 4
         if self.nobits:
@@ -1825,8 +1810,8 @@ class Section:
             self.align = a
 
 
-#: 常见节区名 -> (flags, nobits)。用于 `.text` / `.data` / `.bss` / `.rodata`
-#: 这种不带 flags 的简写伪操作。
+#: Common section name -> (flags, nobits), for shorthand directives such as
+#: ``.text`` / ``.data`` / ``.bss`` / ``.rodata`` given without flags.
 _KNOWN_SECTIONS: Dict[str, Tuple[str, bool]] = {
     ".text": ("ax", False),
     ".data": ("aw", False),
@@ -1839,25 +1824,22 @@ _KNOWN_SECTIONS: Dict[str, Tuple[str, bool]] = {
     ".fini": ("ax", False),
 }
 
-#: 同一类别内部的**节区名排序优先级**（与等价链接脚本里的通配符顺序一致）。
-#:
-#: 这是必要的：真实 ``ld`` 在
-#: ``.bss : { *(.bss .bss.* .sbss .sbss.*) }`` 里会先收集所有 ``.bss``，
-#: 再收集 ``.sbss`` —— **与它们在源码里出现的先后无关**。
-#: 若按「首次出现顺序」排，``.sbss`` 先出现时地址就会和真实工具链不一致，
-#: 进而让 ``%lo(sym)`` 算出来的立即数不同。
+#: Section name ordering priority within a category (matches the wildcard
+#: order of the equivalent linker script).  Real ``ld`` collects all ``.bss``
+#: before ``.sbss`` regardless of source order; sorting by first appearance
+#: would shift addresses and change the ``%lo(sym)`` immediates.
 _SECTION_NAME_ORDER: Dict[int, Tuple[str, ...]] = {
-    0: (".text", ".init", ".fini"),          # 代码
-    1: (".rodata", ".srodata"),              # 只读数据
-    2: (".data", ".sdata"),                  # 可写数据
-    3: (".bss", ".sbss"),                    # 零初始化
+    0: (".text", ".init", ".fini"),          # code
+    1: (".rodata", ".srodata"),              # read-only data
+    2: (".data", ".sdata"),                  # writable data
+    3: (".bss", ".sbss"),                    # zero-initialized
 }
 
 
 def _section_name_rank(name: str, category: int) -> int:
-    """返回节区在同类中的排序优先级（越小越靠前）。
+    """Return the sort priority of a section within its category (lower first).
 
-    ``.bss`` → 0，``.sbss`` → 1，``.bss.foo`` → 0，未知名字 → 0。
+    ``.bss`` -> 0, ``.sbss`` -> 1, ``.bss.foo`` -> 0, unknown name -> 0.
     """
     order = _SECTION_NAME_ORDER.get(category, ())
     for i, pref in enumerate(order):
@@ -1868,7 +1850,7 @@ def _section_name_rank(name: str, category: int) -> int:
 
 def _section_props(name: str, flags: Optional[str],
                    stype: Optional[str]) -> Tuple[str, bool]:
-    """规范化节区属性，返回 ``(flags, nobits)``。"""
+    """Normalize section attributes, returning ``(flags, nobits)``."""
     if flags is None and stype is None:
         if name in _KNOWN_SECTIONS:
             return _KNOWN_SECTIONS[name]
@@ -1876,7 +1858,7 @@ def _section_props(name: str, flags: Optional[str],
             if name.startswith(pref + "."):
                 return props
         return ("", False)
-    # 只保留 a/w/x 三个真正影响布局的标志位（MS 等是链接合并语义）
+    # keep only a/w/x, the flags that affect layout (MS etc. are merge semantics)
     keep = "".join(c for c in (flags or "").lower() if c in "awx")
     nobits = (stype or "").lower() in ("@nobits", "nobits", "%nobits")
     if "x" in keep:
@@ -1887,17 +1869,24 @@ def _section_props(name: str, flags: Optional[str],
 
 
 # ---------------------------------------------------------------------------
-# 9. 解析器
+# 9. parser
 # ---------------------------------------------------------------------------
 
 _LABEL_COLON_RE = re.compile(r"^([A-Za-z_.$][A-Za-z0-9_.$]*|\d+)\s*:\s*(.*)$", re.S)
-#: 伪操作正则。注意 ``.2byte`` / ``.4byte`` / ``.8byte`` 是数字开头的，
-#: 所以首个字符类必须允许数字。
+#: Directive regex.  ``.2byte`` / ``.4byte`` / ``.8byte`` start with a digit,
+#: so the first character class must allow digits.
 _DIRECTIVE_RE = re.compile(r"^\.([A-Za-z0-9][A-Za-z0-9_.]*)\s*(.*)$", re.S)
 
 
 class Parser:
-    """把 .s 文本解析成「节区 -> 条目列表」。"""
+    """Parse .s text into a ``section -> item list`` model.
+
+    Tracks the current section (``cur``), the previous section (``prev``) and
+    a section stack for ``.pushsection`` / ``.popsection``, plus symbol
+    metadata (type, size, global/local, section) while turning each statement
+    into :class:`Item` objects.  Sections keep their first-appearance order in
+    ``section_order``.
+    """
 
     def __init__(self, text: str, filename: str = "<string>"):
         self.text = text
@@ -1907,7 +1896,7 @@ class Parser:
         self.cur: Optional[Section] = None
         self.prev: Optional[str] = None
         self.section_stack: List[str] = []
-        # 符号元数据
+        # symbol metadata
         self.sym_type: Dict[str, str] = {}
         self.sym_size: Dict[str, str] = {}
         self.sym_global: set = set()
@@ -1915,7 +1904,7 @@ class Parser:
         self.sym_section: Dict[str, str] = {}
         self.warnings: List[str] = []
 
-    # --- 节区管理 ---
+    # --- section management ---
     def get_section(self, name: str, flags: Optional[str] = None,
                     stype: Optional[str] = None) -> Section:
         sec = self.sections.get(name)
@@ -1937,7 +1926,7 @@ class Parser:
             self.prev = self.cur.name
         self.cur = self.get_section(name, flags, stype)
 
-    # --- 主流程 ---
+    # --- main flow ---
     def parse(self) -> None:
         for lineno, raw in enumerate(self.text.splitlines(), start=1):
             code = _strip_comment(raw)
@@ -1949,7 +1938,7 @@ class Parser:
                     self.parse_statement(stmt, lineno)
 
     def parse_statement(self, stmt: str, lineno: int) -> None:
-        # 1) 先剥掉可能连续出现的标签
+        # 1) strip any number of leading labels
         while True:
             m = _LABEL_COLON_RE.match(stmt)
             if not m:
@@ -1966,7 +1955,7 @@ class Parser:
                 return
         if not stmt:
             return
-        # 2) 伪操作 or 指令
+        # 2) directive or instruction
         m = _DIRECTIVE_RE.match(stmt)
         if m:
             self.parse_directive(m.group(1).lower(), m.group(2).strip(), lineno)
@@ -1979,7 +1968,7 @@ class Parser:
         assert self.cur is not None
         return self.cur
 
-    # --- 指令 ---
+    # --- instructions ---
     def parse_instruction(self, stmt: str, lineno: int) -> None:
         sec = self._need_section(lineno)
         parts = stmt.split(None, 1)
@@ -1999,7 +1988,7 @@ class Parser:
         sec.note_align(4)
         sec.items.append(InstrItem(lineno, mnem, ops, stmt))
 
-    # --- 伪操作 ---
+    # --- directives ---
     def parse_directive(self, name: str, args: str, lineno: int) -> None:
         sec = self._need_section(lineno)
         handler = _DIRECTIVE_HANDLERS.get(name)
@@ -2010,12 +1999,12 @@ class Parser:
         handler(self, sec, args, lineno)
 
 
-#: 可以安全忽略的伪操作（不影响镜像内容）。
+#: Directives that can be safely ignored (they do not affect the image).
 _IGNORED_DIRECTIVES = {
     "file", "ident", "option", "attribute", "loc", "gnu_attribute",
     "subsection", "end", "expand", "eject", "list", "title", "sbttl",
     "code_model", "arch", "scl", "stab", "stabn", "stabs", "line",
-    # CFI 调试信息（我们不做栈回溯，忽略即可）
+    # CFI debug info (no stack unwinding here, safe to ignore)
     "cfi_startproc", "cfi_endproc", "cfi_def_cfa_offset", "cfi_offset",
     "cfi_restore", "cfi_def_cfa", "cfi_remember_state",
     "cfi_restore_state", "cfi_personality", "cfi_lsda", "cfi_sections",
@@ -2026,7 +2015,7 @@ _IGNORED_DIRECTIVES = {
 }
 
 
-# ---- 各伪操作实现 ----
+# ---- directive implementations ----
 
 def _d_section(p: Parser, sec: Section, args: str, lineno: int) -> None:
     if not args:
@@ -2125,7 +2114,7 @@ def _d_align_common(p: Parser, sec: Section, args: str, lineno: int,
 
 
 def _d_align(p: Parser, sec: Section, args: str, lineno: int) -> None:
-    # RISC-V 的 gas：.align N 等价于 .p2align N（即 2^N 字节）
+    # RISC-V gas: .align N is equivalent to .p2align N (2^N bytes)
     _d_align_common(p, sec, args, lineno, True, "align")
 
 
@@ -2258,7 +2247,7 @@ def _d_set(p: Parser, sec: Section, args: str, lineno: int) -> None:
 
 
 def _d_comm(p: Parser, sec: Section, args: str, lineno: int) -> None:
-    """.comm name, length[, alignment]：分配进 .bss。"""
+    """.comm name, length[, alignment]: allocate in .bss."""
     ops = _split_operands(args, lineno)
     if len(ops) < 2:
         raise AsmError(lineno, ".comm 需要 `名字, 长度[, 对齐]` 参数")
@@ -2278,9 +2267,9 @@ def _d_comm(p: Parser, sec: Section, args: str, lineno: int) -> None:
 
 
 def _mk_section_switch(base: str, flags: str, stype: str) -> Callable:
-    """生成 ``.text`` / ``.data`` / ``.bss`` 这类简写伪操作的处理器。
+    """Build the handler for shorthand directives like ``.text`` / ``.data`` / ``.bss``.
 
-    带参数时（如 ``.text 1``）会生成 ``.text.1`` 这种子节区名。
+    With an argument (e.g. ``.text 1``) the subsection name becomes ``.text.1``.
     """
     def handler(p: Parser, sec: Section, args: str, lineno: int) -> None:
         name = base
@@ -2345,11 +2334,18 @@ _DIRECTIVE_HANDLERS["bss"] = _mk_section_switch(".bss", "aw", "@nobits")
 
 
 # ---------------------------------------------------------------------------
-# 10. 汇编器：布局 -> 发射 -> 输出
+# 10. assembler: layout -> emit -> output
 # ---------------------------------------------------------------------------
 
 class AssembleResult:
-    """汇编 + 链接结果。"""
+    """Assembly and link result.
+
+    Fields: ``image`` (flat binary), ``base``, ``sections`` (address/size/
+    flags/nobits per section), ``symbols``, ``instructions`` (address ->
+    source line/text/size for the heatmap), ``entry`` / ``entry_addr``,
+    ``image_size`` (file bytes), ``mem_size`` (address space including .bss),
+    ``warnings`` and ``symbol_json`` (the JSON-serializable symbol table).
+    """
 
     def __init__(self) -> None:
         self.image: bytes = b""
@@ -2379,7 +2375,13 @@ class AssembleResult:
 
 
 class Assembler:
-    """三阶段 RV32I 汇编器：解析 -> 迭代布局 -> 发射。"""
+    """Three-phase RV32I assembler: parse -> iterative layout -> emit.
+
+    ``run()`` parses the source with :class:`Parser`, iterates layout until
+    symbol addresses and item sizes stabilize (at most ``MAX_LAYOUT_PASSES``
+    passes), emits the flat image, then builds the symbol table and instruction
+    list.  Section layout follows ``_sorted_sections()``.
+    """
 
     MAX_LAYOUT_PASSES = 24
 
@@ -2396,14 +2398,14 @@ class Assembler:
         self.mem_size = 0
         self.image = b""
 
-    # ---------- 节区排序 ----------
+    # ---------- section ordering ----------
     def _sorted_sections(self) -> List[Section]:
-        """排列节区：先按「代码/只读数据/可写数据/bss」类别，再按名称优先级，
-        最后按首次出现顺序。
+        """Order sections by category (code, rodata, data, bss), then by name
+        priority, then by first-appearance order.
 
-        名称优先级很关键：真实 ld 用
-        ``.bss : { *(.bss .bss.* .sbss .sbss.*) }`` 这类通配符收集节区，
-        结果是**同一输入文件里 `.bss` 永远排在 `.sbss` 前面**，与源码出现顺序无关。
+        Name priority matters: real ld collects sections with wildcards such as
+        ``.bss : { *(.bss .bss.* .sbss .sbss.*) }``, so ``.bss`` always precedes
+        ``.sbss`` in the same input file regardless of source order.
         """
         alloc = [s for s in self.sections if s.category() != 4]
 
@@ -2414,7 +2416,7 @@ class Assembler:
         alloc.sort(key=key)
         return alloc
 
-    # ---------- 布局 ----------
+    # ---------- layout ----------
     def _layout_once(self, symtab: Dict[str, int],
                      local_defs: Dict[int, List[Tuple[int, int]]]
                      ) -> Tuple[Dict[str, int], Dict[int, List[Tuple[int, int]]],
@@ -2461,12 +2463,11 @@ class Assembler:
                     item.size = n
                     off += n
                 seq += 1
-            # 可执行节区：gas 会把节区大小向上补齐到该节区自身的对齐值
-            # （例如 .text 目录对齐 16、内容 28 字节时，节区大小取 32）。
-            # 这会影响后续节区的起始地址，必须照做才能与真实工具链一致。
-            # 数据节区不做这个补齐（gas 也不做）。
-            # 注：真实 GCC 输出的 .text 内容长度必然是 4 的倍数、对齐也 <= 4，
-            # 所以这里算出的填充量恒为 0，不影响主流程。
+            # Executable sections: gas rounds the section size up to the
+            # section's own alignment, which shifts following sections.
+            # Data sections are not rounded (gas does not either).
+            # GCC output is a multiple of 4 bytes with alignment <= 4, so this
+            # tail is always 0 for compiler-generated input.
             tail = 0
             if sec.is_exec and sec.align > 1:
                 rem = off % sec.align
@@ -2501,9 +2502,9 @@ class Assembler:
         self.sym_addrs = symtab
         self.local_defs = local_defs
 
-    # ---------- %pcrel_lo 配对表 ----------
+    # ---------- %pcrel_lo pairing table ----------
     def _build_pcrel_map(self) -> Dict[int, str]:
-        """扫描 ``auipc rd, %pcrel_hi(sym)``，记录「auipc 地址 -> 目标符号」。"""
+        """Scan ``auipc rd, %pcrel_hi(sym)`` and map auipc address -> target symbol."""
         out: Dict[int, str] = {}
         for sec in self._sorted_sections():
             off = 0
@@ -2522,27 +2523,23 @@ class Assembler:
                 off += item.size
         return out
 
-    # ---------- 发射 ----------
-    #: 4 字节 nop：``addi x0, x0, 0``
+    # ---------- emission ----------
+    #: 4-byte nop: ``addi x0, x0, 0``
     NOP4 = _w(_enc_i(0x13, 0, 0, 0, 0))
-    #: 2 字节 nop：``c.nop``（gas 在对齐填充里会用，即使 -march=rv32i 也一样）
+    #: 2-byte nop: ``c.nop`` (gas uses it for padding even with -march=rv32i)
     NOP2 = b"\x01\x00"
-    #: 1 字节填充
+    #: 1-byte padding
     NOP1 = b"\x00"
 
     def _fill_gap(self, pad: int, off: int, sec: Section) -> bytes:
-        """生成一段对齐填充字节（供 ``.align`` 与节区末尾补齐共用）。
+        """Generate alignment padding bytes (shared by ``.align`` and section tails).
 
-        规则与 GNU as 完全一致（已用 gas 实测反推）：
-
-        * 非可执行节区：全部填 ``0x00``；
-        * 可执行节区：**从最小粒度开始**依次填 1 字节 nop（``00``）、
-          2 字节 ``c.nop``（``01 00``），然后才是 4 字节 ``addi x0,x0,0``
-          （``13 00 00 00``）。例如 7 字节空隙 = ``00`` + ``01 00`` +
-          ``13 00 00 00``。
-
-        注意：真实 GCC 的 ``.text`` 里函数长度都是 4 的倍数，因此实际只会
-        出现 4 字节 nop；2/1 字节填充只在手写汇编里才可能出现。
+        Matches GNU as: non-executable sections are zero-filled; executable
+        sections are filled from the smallest unit up: one-byte nop (``00``),
+        two-byte ``c.nop`` (``01 00``), then four-byte ``addi x0, x0, 0``
+        (``13 00 00 00``), so a 7-byte gap is ``00`` + ``01 00`` + 4-byte nop.
+        GCC functions are 4-byte multiples, so only 4-byte nops appear in
+        practice; 1/2-byte padding only occurs in hand-written assembly.
         """
         if pad <= 0:
             return b""
@@ -2550,22 +2547,22 @@ class Assembler:
             return b"\x00" * pad
         out = bytearray()
         remain = pad
-        # 1) 先补 1 字节，使偏移变偶数
+        # 1) one byte first to make the offset even
         if remain % 2 == 1:
             out += self.NOP1
             remain -= 1
-        # 2) 再补 2 字节，使偏移变 4 的倍数
+        # 2) then 2-byte nops to reach a multiple of 4
         while remain % 4 != 0:
             out += self.NOP2
             remain -= 2
-        # 3) 剩下全部用 4 字节 nop
+        # 3) the rest uses 4-byte nops
         while remain > 0:
             out += self.NOP4
             remain -= 4
         return bytes(out)
 
     def _pad_bytes(self, off: int, item: AlignItem, sec: Section) -> bytes:
-        """``.align`` 条目产生的填充。"""
+        """Padding produced by an ``.align`` item."""
         return self._fill_gap(item.pad(off), off, sec)
 
     def emit(self) -> None:
@@ -2594,7 +2591,7 @@ class Assembler:
                     chunks.append(data)
                 off += item.size
                 seq += 1
-            # 可执行节区末尾：补齐到该节区自身的对齐值（与 gas 一致）
+            # executable section tail: pad up to the section's own alignment (as gas)
             if sec.size > off:
                 chunks.append(self._fill_gap(sec.size - off, off, sec))
             sec.data = b"".join(chunks)
@@ -2606,10 +2603,10 @@ class Assembler:
                 body[start:start + len(sec.data)] = sec.data
                 last_progbits_end = max(last_progbits_end,
                                         start + len(sec.data))
-        # .bss 只占地址空间，不写进文件：镜像截断到最后一个有内容节区的末尾
+        # .bss occupies address space only: the image ends at the last PROGBITS section
         self.image = bytes(body[:last_progbits_end])
 
-    # ---------- 符号表 ----------
+    # ---------- symbol table ----------
     def build_symbol_table(self) -> None:
         p = self.parser
         base_env = Env(self.sym_addrs, self.local_defs)
@@ -2640,7 +2637,7 @@ class Assembler:
         self.symbols_out = dict(
             sorted(out.items(), key=lambda kv: (kv[1]["addr"], kv[0])))
 
-    # ---------- 总入口 ----------
+    # ---------- entry point ----------
     def run(self, entry: Optional[str]) -> AssembleResult:
         self.parser.parse()
         self.sections = [self.parser.sections[n]
@@ -2662,8 +2659,10 @@ class Assembler:
              "nobits": s.nobits, "flags": s.flags, "category": s.category()}
             for s in self._sorted_sections()
         ]
-        # 可执行节区里的汇编指令清单（地址 -> 源行号/文本/大小）。
-        # 代码热力图用它把生成的 BF 区间反查到具体汇编指令。
+        # List of assembly instructions in executable sections
+        # (address -> source line / text / size).
+        # The code heatmap uses this to map generated BF ranges back to
+        # individual assembly instructions.
         insns: List[Dict[str, Any]] = []
         for sec in self._sorted_sections():
             if not sec.is_exec:
@@ -2691,12 +2690,22 @@ class Assembler:
 
 def assemble(text: str, filename: str = "<string>", base: int = 0,
              entry: Optional[str] = "main") -> AssembleResult:
-    """汇编一份 .s 文本，返回 :class:`AssembleResult`。"""
+    """Assemble one ``.s`` source text and return an :class:`AssembleResult`.
+
+    Parameters:
+      text     assembly source (GNU as syntax, as emitted by GCC).
+      filename name used in error messages and diagnostics.
+      base     base address of the flat image (default 0).
+      entry    entry symbol name to resolve; ``None`` skips entry resolution.
+
+    Side effects: none; all warnings and the symbol JSON are returned in the
+    result object.  Raises :class:`AsmError` on syntax or layout errors.
+    """
     return Assembler(text, filename, base).run(entry)
 
 
 # ---------------------------------------------------------------------------
-# 11. 增量汇编接口（供其它组件复用）
+# 11. incremental assembly interface (reused by other components)
 # ---------------------------------------------------------------------------
 
 def assemble_one(text: str, pc: int,
@@ -2704,34 +2713,41 @@ def assemble_one(text: str, pc: int,
                  labels: Optional[Dict[str, Any]] = None,
                  line: Optional[int] = None
                  ) -> Tuple[bytes, List[Dict[str, Any]]]:
-    """增量汇编**一条**指令 / 伪指令 / 数据伪操作。
+    """Incrementally assemble **one** instruction / pseudo-instruction / data directive.
 
-    参数
-    ----
-    text    : 一条汇编语句（不含注释；允许带 ``name:`` 前缀标签）。
-    pc      : 该语句将被放置的绝对地址（PC 相对伪指令与分支要用）。
-    symbols : 已知符号表，``{名字: 地址}`` 或 ``{名字: {"addr": 地址}}``。
-    labels  : 额外标签表（与 symbols 合并，同名以 labels 为准）。
-    line    : 出错时报告的行号。
+    Parameters
+    ----------
+    text    : one assembly statement (comments already stripped; a ``name:``
+              prefix label is allowed).
+    pc      : absolute address where this statement will be placed (needed by
+              PC-relative pseudo-instructions and branches).
+    symbols : known symbol table, ``{name: address}`` or
+              ``{name: {"addr": address}}``.
+    labels  : extra label table merged with symbols; labels win on conflicts.
+    line    : source line number reported on errors.
 
-    返回
-    ----
-    ``(bytes, relocs)``：
+    Returns
+    -------
+    ``(bytes, relocs)``:
 
-    * ``bytes``  : 编码结果（0/2/4/8/... 字节）。
-    * ``relocs`` : 未解析符号的记录列表，元素形如::
+    * ``bytes``  : encoded result (0/2/4/8/... bytes).
+    * ``relocs`` : list of unresolved-symbol records, each shaped like::
 
           {"offset": 0, "size": 4, "kind": "pcrel_hi",
            "symbol": "foo", "addend": 0}
 
-      ``offset`` 是相对本次返回字节起点的偏移。全部解析成功时为空列表。
+      ``offset`` is relative to the start of the bytes returned here.  The
+      list is empty when everything resolved successfully.
 
-    说明
-    ----
-    * 未知**符号**不会报错，按 0 编码并在 ``relocs`` 里记录，方便调用方稍后回填。
-    * 未知**指令**仍然抛 :class:`AsmError`（绝不静默忽略）。
-    * ``1f`` / ``1b`` 这类数字局部标签在单语句模式下无法跨语句解析，
-      只支持语句内部自带的标签。跨语句请用命名标签。
+    Notes
+    -----
+    * Unknown **symbols** do not raise: they are encoded as 0 and recorded in
+      ``relocs`` so the caller can patch them later.
+    * Unknown **instructions** still raise :class:`AsmError` (never silently
+      ignored).
+    * Numeric local labels such as ``1f`` / ``1b`` cannot be resolved across
+      statements in single-statement mode; only labels inside the same
+      statement are supported.  Use named labels across statements.
     """
     symtab: Dict[str, int] = {}
 
@@ -2803,7 +2819,7 @@ def assemble_one(text: str, pc: int,
 
 
 # ---------------------------------------------------------------------------
-# 12. 命令行
+# 12. command line
 # ---------------------------------------------------------------------------
 
 def _parse_int(text: str) -> int:
@@ -2897,8 +2913,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    # 只放宽编码错误，不改编码本身：中文 Windows 控制台用 GBK 也能正常显示中文，
-    # 被重定向到文件时同样沿用系统默认编码。
+    # Relax only encoding errors, not the encoding itself: a Chinese Windows
+    # console can display Chinese via GBK, and redirected output keeps using
+    # the system default encoding as well.
     for _stream in (sys.stdout, sys.stderr):
         try:
             _stream.reconfigure(errors="replace")

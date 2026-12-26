@@ -1,15 +1,21 @@
-# Linux 系统调用
+# Linux system calls
 
-使用 `--linux-syscalls` 编译后，`ecall` 使用 Linux RISC-V（asm-generic RV32）
-约定：调用号放在 `a7`，参数放在 `a0` 起的寄存器中，结果写回 `a0`。错误返回负的
-Linux errno。编译结果仍是标准 Brainfuck；`bfr --linux-syscalls` 解释它的
-输入输出协议。不指定此选项时，原有的项目字节 I/O 约定保持不变。
+[简体中文](SYSCALLS.zh.md)
 
-编译器在生成代码时知道每个调用号哪些参数是缓冲区，并把缓冲区内容随请求发给
-宿主运行器；运行器执行真正的文件/时间/随机数等操作后把返回数据写回 BF 输入流，
-编译器再通过普通的映射内存写服务写回客体内存。宿主永远不能直接访问客体内存。
+With `--linux-syscalls`, `ecall` follows the Linux RISC-V (asm-generic RV32)
+convention: the call number is in `a7`, arguments start at `a0`, and the result
+is written back to `a0`. Errors are negative Linux errno values. The compiled
+output is still standard Brainfuck; `bfr --linux-syscalls` interprets its
+input/output protocol. Without this option, the project's byte I/O convention
+is unchanged.
 
-## 使用
+The compiler knows, per syscall, which arguments point at guest buffers. It
+sends buffer contents with the request; the host runner performs the real file,
+time, random and network operations and returns data in the BF input stream,
+which the compiler writes back into guest memory through the ordinary mapped
+memory write service. The host never accesses guest memory directly.
+
+## Usage
 
 ```powershell
 python compiler.py examples/linux_files.c --entry main_ --linux-syscalls --run
@@ -20,187 +26,212 @@ python compiler.py examples/linux_pipe.c --entry main_ --linux-syscalls --run
 python compiler.py examples/linux_sysinfo.c --entry main_ --linux-syscalls --run
 ```
 
-`--run` 自动启用运行器选项。单独运行编译产物时：
+`--run` enables the runner option automatically. To run a compiled artifact
+directly:
 
 ```powershell
 python compiler.py examples/linux_echo.c --entry main_ --linux-syscalls -o build/echo.bfc
 build/bfr.exe --linux-syscalls build/echo.bfc
 ```
 
-调试协议时添加 `--trace-syscalls`：
+Add `--trace-syscalls` to trace the protocol on stderr:
 
 ```powershell
 build/bfr.exe --linux-syscalls --trace-syscalls build/echo.bfc
 ```
 
-跟踪信息写到标准错误，即使启用 `--quiet` 也会输出。每次调用显示原始请求
-（控制字节以 `\xNN` 转义）、调用名及参数、返回值和回复的十六进制内容。
-退出调用不会返回；请求在可能阻塞的读操作前就会显示。可用 `2>trace.log` 保存。
+Trace lines are written to stderr even with `--quiet`. Each call shows the raw
+request (control bytes escaped as `\xNN`), call name and arguments, result and
+reply bytes. Exit calls do not return; the request is printed before a read
+that may block. `--trace-syscalls` requires `--linux-syscalls`.
 
-若只想查看协议，运行时省略 `--linux-syscalls`：运行器会先显示请求，再等待
-输入，可以手工模拟返回。
+All wrappers, structures and constants are in
+[examples/linux_syscall.h](examples/linux_syscall.h). Compilation is freestanding;
+the program provides its own startup and library code. With `--linux-syscalls`,
+[vm_stdio.h](examples/vm_stdio.h) implements byte I/O through Linux `read` /
+`write`; without it, it uses the VM byte ecalls. When invoking GCC directly, pass
+`-DBFVMN_LINUX_SYSCALLS=1` to select the Linux implementation.
 
-所有包装函数、结构体和常量都在
-[examples/linux_syscall.h](examples/linux_syscall.h) 中。本项目使用 freestanding
-编译，标准库和启动代码需由程序自行提供。使用 `--linux-syscalls` 时，
-[vm_stdio.h](examples/vm_stdio.h) 会自动通过 Linux `read` / `write` 实现字节
-输入输出；不加该选项时使用原来的 VM 字节调用。如绕过 `compiler.py` 单独调用
-GCC，可用 `-DBFVMN_LINUX_SYSCALLS=1` 选择 Linux 版本。
+## Supported calls
 
-## 支持范围
+Call numbers, structure layouts and flags follow the Linux `asm-generic` RV32
+ABI. A single read/write/copy buffer is capped at 4096 bytes; longer requests
+are handled as short reads/writes. Paths are capped at 4095 bytes; virtual file
+descriptors range from 0 to 255. Each call carries at most two input buffers
+and one output buffer.
 
-调用号、结构体布局与标志遵循 Linux `asm-generic` RV32 ABI（`fd_set`/iovec 等
-未实现的接口除外）。单个读写/复制缓冲区上限为 4096 字节，超长请求按短读/短写
-处理；路径最长 4095 字节；虚拟文件描述符范围 0 到 255。每次调用可携带最多两个
-输入缓冲区和一个输出缓冲区。
+### Files and descriptors
 
-### 文件与描述符
-
-| 调用 | 行为 |
+| Call | Behavior |
 | --- | --- |
-| `openat` (56) | `AT_FDCWD` 或有效的目录 fd；读写/创建/独占/截断/追加/目录等标志 |
-| `close` (57) | 关闭虚拟 fd；包括 0/1/2，关闭后最小可用 fd 可复用 |
-| `read` (63) / `write` (64) | 文件、管道及描述符 0/1/2；保留二进制数据；错误/非法缓冲区返回 `-EFAULT` 等 |
-| `pread64` (67) / `pwrite64` (68) | 带 64 位偏移的定位读写，不改变文件位置 |
-| `llseek` (62) | RV32 的 `_llseek(fd, off_hi, off_lo, &result, whence)`，结果写回客体内存 |
-| `fstat` (80) / `newfstatat` (79) | 填充 104 字节 `linux_stat64`（asm-generic 32 位布局） |
-| `faccessat` (48) / `faccessat2` (439) | 存在性/读写执行权限检查 |
-| `getcwd` (17) / `chdir` (49) / `fchdir` (50) | 查询/切换当前目录；`fchdir` 使用打开的目录 fd |
-| `mkdirat` (34) / `unlinkat` (35) | 目录/文件创建与删除；`AT_REMOVEDIR` 删除空目录 |
-| `renameat` (38) / `renameat2` (276) | 重命名；`RENAME_NOREPLACE` 检查目标已存在 |
-| `linkat` (37) / `symlinkat` (36) / `readlinkat` (78) | 硬链接/符号链接创建与读取（Windows 链接能力取决于宿主与权限） |
-| `dup` (23) / `dup3` (24) / `fcntl` (25) | 复制/重定向描述符；`F_DUPFD`、`F_DUPFD_CLOEXEC`、`F_GETFD`、`F_SETFD`、`F_GETFL`、`F_SETFL` |
-| `pipe2` (59) | 创建管道，返回两个 fd 写入 8 字节缓冲区；接受 `O_CLOEXEC`/`O_NONBLOCK` |
-| `getdents64` (61) | 按 `linux_dirent64` 格式返回目录项（含 `.` 与 `..`） |
-| `fsync` (82) / `fdatasync` (83) / `sync` (81) | 刷写宿主文件 |
-| `ftruncate` (46) / `truncate` (45) | 按 64 位长度截断打开文件/路径对应文件 |
-| `fchmod` (52) / `fchmodat` (53) / `fchmodat2` (452) | 修改权限位（Windows 仅映射只读/读写属性） |
-| `fchown` (55) / `fchownat` (54) | POSIX 调用宿主 `chown`；`-1` 表示不修改；Windows 仅支持“不修改” |
-| `umask` (166) | 每次运行独立的 umask 状态（影响创建文件时的写权限位） |
-| `ioctl` (29) | 校验 fd 后返回 `-ENOTTY`（不支持具体 ioctl） |
+| `openat` (56) | `AT_FDCWD` or a valid directory fd; read/write/create/exclusive/truncate/append/directory flags |
+| `close` (57) | closes a virtual fd, including 0/1/2; the lowest free fd is reused |
+| `read` (63) / `write` (64) | files, pipes and fds 0/1/2; binary-safe; invalid buffers return `-EFAULT` |
+| `pread64` (67) / `pwrite64` (68) | positioned read/write with a 64-bit offset; file position unchanged |
+| `llseek` (62) | RV32 `_llseek(fd, off_hi, off_lo, &result, whence)`; result written to guest memory |
+| `fstat` (80) / `newfstatat` (79) | fill a 104-byte `linux_stat64` (asm-generic 32-bit layout) |
+| `faccessat` (48) / `faccessat2` (439) | existence and read/write/execute permission checks |
+| `getcwd` (17) / `chdir` (49) / `fchdir` (50) | query/change current directory; `fchdir` uses an open directory fd |
+| `mkdirat` (34) / `unlinkat` (35) | create/remove files and directories; `AT_REMOVEDIR` removes an empty directory |
+| `renameat` (38) / `renameat2` (276) | rename; `RENAME_NOREPLACE` fails if the target exists |
+| `linkat` (37) / `symlinkat` (36) / `readlinkat` (78) | hard/symbolic link creation and reading (host support varies on Windows) |
+| `dup` (23) / `dup3` (24) / `fcntl` (25) | duplicate/redirect descriptors; `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL` |
+| `pipe2` (59) | create a pipe, write two fds to an 8-byte buffer; accepts `O_CLOEXEC`/`O_NONBLOCK` |
+| `getdents64` (61) | directory entries in `linux_dirent64` format (including `.` and `..`) |
+| `fsync` (82) / `fdatasync` (83) / `sync` (81) | flush host files |
+| `ftruncate` (46) / `truncate` (45) | truncate an open file or path to a 64-bit length |
+| `fchmod` (52) / `fchmodat` (53) / `fchmodat2` (452) | change mode bits (Windows maps only read-only/read-write attributes) |
+| `fchown` (55) / `fchownat` (54) | call host `chown`; `-1` means unchanged; Windows supports only "unchanged" |
+| `umask` (166) | per-run umask state, affecting write permission bits on created files |
+| `ioctl` (29) | validates the fd and returns `-ENOTTY` |
 
-### 时间、随机数与系统信息
+### Time, random and system information
 
-| 调用 | 行为 |
+| Call | Behavior |
 | --- | --- |
-| `nanosleep` (101) | 睡眠 `linux_timespec`（RV32 旧式 8 字节：`tv_sec`, `tv_nsec`） |
-| `clock_gettime` (113) / `clock_getres` (114) | 实时/单调等时钟；`clock_getres` 允许 `NULL` 缓冲区 |
-| `gettimeofday` (169) | 返回 8 字节 `linux_timeval` |
-| `getrandom` (278) | 从宿主操作系统随机源填充最多 4096 字节，可接受标志 `0..7`，系统随机源失败时返回 `-EIO` |
-| `uname` (160) | 填充 390 字节 `linux_utsname`（`Linux` / `riscv32` 等） |
-| `getpid` (172) / `getppid` (173) / `getuid` (174) / `geteuid` (175) / `getgid` (176) / `getegid` (177) / `gettid` (178) | 宿主进程身份（Windows 上 uid/gid 为 0） |
-| `set_tid_address` (96) / `sched_yield` (124) | 单线程语义的轻量实现 |
-| `exit` (93) / `exit_group` (94) | 结束运行，低 8 位作为运行器退出码 |
+| `nanosleep` (101) | sleep for `linux_timespec` (RV32 8-byte form: `tv_sec`, `tv_nsec`) |
+| `clock_gettime` (113) / `clock_getres` (114) | realtime/monotonic clocks; `clock_getres` accepts a NULL buffer |
+| `gettimeofday` (169) | fills an 8-byte `linux_timeval` |
+| `getrandom` (278) | fills up to 4096 bytes from the host random source; flags `0..7`; returns `-EIO` if the host source fails |
+| `uname` (160) | fills a 390-byte `linux_utsname` (`Linux`, `riscv32`, ...) |
+| `getpid` (172) / `getppid` (173) / `getuid` (174) / `geteuid` (175) / `getgid` (176) / `getegid` (177) / `gettid` (178) | host process identity (uid/gid are 0 on Windows) |
+| `set_tid_address` (96) / `sched_yield` (124) | single-threaded lightweight implementations |
+| `exit` (93) / `exit_group` (94) | end the run; the low 8 bits become the runner exit code |
 
-### Socket
+### Sockets
 
-| 调用 | 行为 |
+| Call | Behavior |
 | --- | --- |
-| `socket` (198) / `socketpair` (199) | 创建流、数据报 socket 或本地 socket 对；支持 `SOCK_NONBLOCK`、`SOCK_CLOEXEC` |
-| `bind` (200) / `listen` (201) / `accept` (202) / `accept4` (242) / `connect` (203) | 绑定、监听、接受和连接；`accept4` 支持上述两个标志 |
-| `getsockname` (204) / `getpeername` (205) | 返回地址，并按传入的 `socklen_t` 截断复制；长度写回实际地址长度 |
-| `sendto` (206) / `recvfrom` (207) | 传输数据报或流；地址参数可为空。socket fd 也支持 `read`、`write`、`close`、`dup`、`dup3` 和 `fcntl` |
-| `setsockopt` (208) / `getsockopt` (209) | 支持常用 `SOL_SOCKET` 选项、`TCP_NODELAY` 和 `IPV6_V6ONLY`；不支持的选项返回 `-ENOPROTOOPT` |
-| `shutdown` (210) | 关闭接收、发送或双向传输 |
-| `sendmsg` (211) / `recvmsg` (212) | 支持带地址的消息和多个 `iovec`，最多 16 个，每次最多 4096 字节 |
+| `socket` (198) / `socketpair` (199) | create stream/datagram sockets or a local socket pair; supports `SOCK_NONBLOCK`, `SOCK_CLOEXEC` |
+| `bind` (200) / `listen` (201) / `accept` (202) / `accept4` (242) / `connect` (203) | bind, listen, accept and connect; `accept4` supports the two flags above |
+| `getsockname` (204) / `getpeername` (205) | return the address truncated to the supplied `socklen_t`; writes the actual length back |
+| `sendto` (206) / `recvfrom` (207) | datagram or stream transfer; address may be null; socket fds also support `read`, `write`, `close`, `dup`, `dup3` and `fcntl` |
+| `setsockopt` (208) / `getsockopt` (209) | common `SOL_SOCKET` options, `TCP_NODELAY` and `IPV6_V6ONLY`; unsupported options return `-ENOPROTOOPT` |
+| `shutdown` (210) | shut down receive, send or both |
+| `sendmsg` (211) / `recvmsg` (212) | messages with an address and up to 16 `iovec` entries, at most 4096 bytes per call |
 
-支持 IPv4、IPv6 和 POSIX 宿主上的 Unix 地址。Windows 上 `socketpair(AF_UNIX, …)`
-使用仅绑定回环地址的连接模拟；Windows 不支持有名称的 Unix socket。消息的辅助数据
-（如 `SCM_RIGHTS`）不传输：发送非空控制区返回 `-EOPNOTSUPP`，接收时丢弃控制区并
-根据宿主结果设置 `MSG_CTRUNC`。宿主不支持的标志或选项会返回错误。socket 操作可阻塞，
-与宿主网络栈及其权限有关。原始 socket 不在支持范围内。
-`sendmmsg` 和 `recvmmsg` 尚未实现，调用时返回 `-ENOSYS`。
+IPv4, IPv6 and Unix addresses on POSIX hosts are supported. On Windows,
+`socketpair(AF_UNIX, ...)` is emulated with a loopback connection; named Unix
+sockets are not supported. Ancillary control data such as `SCM_RIGHTS` is not
+transferred: sending non-empty control data returns `-EOPNOTSUPP`, and received
+control data is dropped with `MSG_CTRUNC` set according to the host result.
+Unsupported flags or options return host errors. Socket operations can block,
+depending on the host network stack and permissions. Raw sockets are not
+supported. `sendmmsg` and `recvmmsg` are not implemented and return `-ENOSYS`.
 
-### 未实现（返回 `-ENOSYS`，通常为 `-38`）
+### Not implemented (`-ENOSYS`, usually `-38`)
 
-进程创建与执行（`clone`/`fork`/`execve`/`wait4`）、动态内存（`mmap`/`brk`/
-`munmap`/`mprotect`）、信号（`rt_sigaction` 等）、System V IPC、
-`readv`/`writev`/`sendfile`/`splice`、`poll`/`select`/`epoll`、`futex`、
-`memfd_create`、挂载与配额等。未知调用号统一返回 `-ENOSYS`。
+Process creation/execution (`clone`/`fork`/`execve`/`wait4`), dynamic memory
+(`mmap`/`brk`/`munmap`/`mprotect`), signals (`rt_sigaction` etc.), System V IPC,
+`readv`/`writev`/`sendfile`/`splice`, `poll`/`select`/`epoll`, `futex`,
+`memfd_create`, mount/quota calls, and other unimplemented calls. Unknown call
+numbers return `-ENOSYS`.
 
-### 限制与宿主差异
+### Limits and host differences
 
-- 每次读写最多 4096 字节，调用方应处理短读写。路径最多 4095 字节，fd 范围
-  0 到 255。
-- 系统调用缓冲区必须位于客体的数据内存：RAM 工作区、可写数据/BSS 或只读
-  数据节（如字符串常量）。指向可执行代码节的指针会被视为 `-EFAULT`；为减小
-  生成代码体积，代码节不进入系统调用的缓冲区选择树。
-- 通过 `dup`/`dup3` 复制的目录 fd 与 `fchdir`/相对 `*at` 调用一起工作；相对
-  路径基于目录 fd 记录的绝对路径解析。
-- 权限、符号链接、硬链接、文件时间等行为遵循宿主文件系统；Windows 上
-  `fchown` 改属主返回 `-ENOSYS`，`fchmod` 只映射只读/读写属性，`symlinkat`
-  在无权限时会返回负错误。
-- 传入的路径由宿主运行器以自身权限和工作目录访问。
+- Each read/write is capped at 4096 bytes; callers must handle short I/O. Paths
+  are capped at 4095 bytes and fds range from 0 to 255.
+- Syscall buffers must lie in guest data memory: the RAM workspace, writable
+  data/BSS, or read-only data sections (such as string constants). Pointers into
+  executable code sections are treated as `-EFAULT`; code sections are excluded
+  from the syscall buffer selection tree to keep generated code smaller.
+- Directory fds duplicated by `dup`/`dup3` work with `fchdir` and relative
+  `*at` calls; relative paths resolve against the directory fd's recorded
+  absolute path.
+- Permissions, symlinks, hard links and file times follow the host file system.
+  On Windows, `fchown` returns `-ENOSYS`, `fchmod` maps only read-only/read-write
+  attributes, and `symlinkat` may return a negative error without permission.
+- Paths are accessed by the host runner with the runner's own permissions and
+  working directory.
 
-## BFSC2 传输格式
+## BFSC2 transport format
 
-编译器将一次 `ecall` 生成一段共享引擎代码：按 `a7` 用二叉判定树选出调用号，
-填入少量元数据单元，然后统一完成：校验/扫描输入缓冲区、校验输出缓冲区、
-发出请求、读取返回值、把返回数据写回客体内存。因此无论支持多少系统调用，
-缓冲区选择树只生成固定几份，不会随调用数量线性膨胀。
+The compiler generates one shared engine for `ecall`: it selects the call
+number with a binary decision tree on `a7`, fills a few metadata cells, then
+validates/scans input buffers, validates output buffers, sends the request,
+reads the result and writes returned data into guest memory. The buffer
+selection tree is generated a fixed number of times and does not grow linearly
+with the number of supported calls.
 
-请求格式：
+Request format:
 
 ```text
 RS "BFSC2 " <nr><a0><a1><a2><a3><a4><a5> ":" [blob0] (":" [blob1]) LF
 ```
 
-`RS` 是字节 `0x1e`；7 个字段各为 4 字节小端值的 8 个小写十六进制字符；
-`blob` 是字节数据的十六进制编码：路径传不含结尾零的字节，`write`/`pwrite64`
-等传输入数据；没有输入时冒号后为空；有多个输入（如 `renameat` 的旧、新路径）
-时用额外的 `:` 分隔。调用号不参与宿主的缓冲区长度推断——每个调用期望的输入
-段数由宿主按调用号确定。
+`RS` is byte `0x1e`. Each of the 7 fields is 4 little-endian bytes printed as 8
+lowercase hex digits. `blob` is hex-encoded byte data: paths exclude the
+terminating NUL, and `write`/`pwrite64` etc. carry input data; with no input
+the colon is followed by nothing; multiple inputs (such as the old and new
+paths of `renameat`) are separated by an extra `:`. The call number does not
+encode the input buffer lengths; the host determines the expected input count
+from the call number.
 
-回复格式：
+For example, `write(1, "hi\n", 3)` on fd 1 is sent as:
 
 ```text
-<8 位十六进制结果> [ ":" <输出数据十六进制> ]
+\x1eBFSC2 00000040 00000001 00010000 00000003 00000000 00000000 00000000 :68690a\n
 ```
 
-结果为 32 位二补码的大端十六进制文本（与旧 BFSC1 相同）。只有调用成功
-（结果 >= 0）且该调用有返回缓冲区时才追加冒号和输出字节：固定结构按声明长度
-发送（如 stat 104 字节），可变长度（`read`/`pread64`/`readlinkat`/`getcwd`/
-`getdents64`/`getrandom`）按结果值字节数发送；返回 0 时发送冒号但不带字节。
-`exit`/`exit_group` 不回复。启用 `--linux-syscalls` 时 `RS` 保留为请求起始字节，
-普通非协议输出直接转发。运行器不需要扩展 BF 指令集。
+The result `00000003` is returned as 8 big-endian hex digits; `read` replies with
+a colon and the returned bytes, for example `00000002 :6869`.
 
-Socket 的 `accept`、地址查询、`recvfrom` 和 `getsockopt` 发送 4 字节的输入
-`socklen_t`；回复先给出 4 字节实际长度，再给出容量内的地址或选项字节。
-`recvfrom` 在地址之后附加数据。`sendmsg` 将地址和 `iovec` 数据展平为两个输入段；
-`recvmsg` 的回复依次为实际地址长度、消息标志、地址和数据，编译器将数据分散写回
-客体的 `iovec`。消息帧中的 `a3`、`a4`、`a5` 分别携带数据容量、地址容量和地址
-是否存在；这些字段由编译器根据客体 `msghdr` 生成。
+Reply format:
 
-运行器仍兼容旧的 **BFSC1** 帧（`RS "BFSC1 " nr a0 a2 a3 ":" payload LF`，
-回复为 8 位结果后仅 `read` 附带原始十六进制数据），用于既有测试和手工协议
-调试；编译器现在统一发出 BFSC2。
+```text
+<8 hex digits result> [ ":" <output data hex> ]
+```
 
-## 示例
+The result is the 32-bit two's-complement value in big-endian hex text. A colon
+and output bytes are appended only when the call succeeded (result >= 0) and
+returns data to a guest buffer: fixed structures use their declared length
+(such as 104 bytes for stat); variable-length results (`read`, `pread64`,
+`readlinkat`, `getcwd`, `getdents64`, `getrandom`) use the result byte count;
+a zero-length success sends a colon with no bytes. `exit`/`exit_group` send no
+reply. With `--linux-syscalls`, `RS` is reserved as the request start byte and
+ordinary non-protocol output is forwarded. The runner requires no extension to
+the BF instruction set.
 
-- [linux_files.c](examples/linux_files.c)：`openat`/`write`/`read`/`close` 基础文件读写。
-- [linux_echo.c](examples/linux_echo.c)：`read`/`write` 回显标准输入直到 EOF。
-- [linux_fs.c](examples/linux_fs.c)：目录、`fstat`/`newfstatat`、`llseek`、
-  `pread64`/`pwrite64`、`ftruncate`、`fsync`、`fchmodat`、`linkat`/`renameat2`、
-  `symlinkat`/`readlinkat`、`chdir`/`fchdir`/`getcwd` 与清理。
-- [linux_dir.c](examples/linux_dir.c)：`mkdirat`、`openat(O_DIRECTORY)`、
-  `getdents64` 目录枚举、`unlinkat`、`fchdir` 与空目录删除。
-- [linux_pipe.c](examples/linux_pipe.c)：`pipe2`、`dup`、`dup3` 重定向 stdout、
-  `fcntl` 描述符标志与 `fsync`。
-- [linux_sysinfo.c](examples/linux_sysinfo.c)：`uname`、进程/用户 ID、
-  `clock_gettime`/`clock_getres`/`gettimeofday`/`nanosleep`、`getrandom`、
-  `umask`、`ioctl`、`sched_yield` 与 `exit_group`。
-- [linux_socketpair.c](examples/linux_socketpair.c)：本地流、读写和关闭发送端。
-- [linux_tcp.c](examples/linux_tcp.c)：回环 TCP 的绑定、连接、接受和收发。
-- [linux_udp.c](examples/linux_udp.c)：回环 UDP 数据报与来源地址。
-- [linux_message.c](examples/linux_message.c)：多缓冲区消息的发送和接收。
+Socket calls `accept`, address queries, `recvfrom` and `getsockopt` send a
+4-byte input `socklen_t`; the reply first gives the 4-byte actual length, then
+the address or option bytes within capacity. `recvfrom` appends data after the
+address. `sendmsg` flattens the address and `iovec` data into two input
+segments; `recvmsg` replies with the actual address length, message flags,
+address and data in order, and the compiler scatters the data back into guest
+`iovec` entries. Message frame fields `a3`, `a4` and `a5` carry the data
+capacity, address capacity and whether an address is present; the compiler
+generates them from the guest `msghdr`.
 
-[linux_demo.h](examples/linux_demo.h) 为示例提供极简输出/断言辅助函数（不含
-64 位除法，避免依赖 libgcc）。
+The runner also accepts the older **BFSC1** frame (`RS "BFSC1 " nr a0 a2 a3 ":" payload LF`;
+reply is 8 hex digits, with raw hex data appended only for `read`) for manual
+protocol debugging and existing tests. The compiler always emits BFSC2.
 
-## 参考
+## Examples
 
-调用号及标志依据
-[Linux asm-generic syscall 表](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/unistd.h)、
-[Linux socket 选项](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/socket.h)、
-[Linux open 标志](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/fcntl.h) 与
-[asm-generic stat 布局](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/stat.h)。
+- [linux_files.c](examples/linux_files.c): `openat`/`write`/`read`/`close` basic file I/O.
+- [linux_echo.c](examples/linux_echo.c): echo stdin through `read`/`write` until EOF.
+- [linux_fs.c](examples/linux_fs.c): directory, `fstat`/`newfstatat`, `llseek`,
+  `pread64`/`pwrite64`, `ftruncate`, `fsync`, `fchmodat`, `linkat`/`renameat2`,
+  `symlinkat`/`readlinkat`, `chdir`/`fchdir`/`getcwd` and cleanup.
+- [linux_dir.c](examples/linux_dir.c): `mkdirat`, `openat(O_DIRECTORY)`,
+  `getdents64`, `unlinkat`, `fchdir` and empty directory removal.
+- [linux_pipe.c](examples/linux_pipe.c): `pipe2`, `dup`, `dup3` stdout
+  redirection, `fcntl` descriptor flags and `fsync`.
+- [linux_sysinfo.c](examples/linux_sysinfo.c): `uname`, process/user IDs,
+  `clock_gettime`/`clock_getres`/`gettimeofday`/`nanosleep`, `getrandom`,
+  `umask`, `ioctl`, `sched_yield` and `exit_group`.
+- [linux_socketpair.c](examples/linux_socketpair.c): local stream, read/write and shutdown.
+- [linux_tcp.c](examples/linux_tcp.c): loopback TCP bind, connect, accept and transfer.
+- [linux_udp.c](examples/linux_udp.c): loopback UDP datagrams and source address.
+- [linux_message.c](examples/linux_message.c): multi-buffer message send/receive.
+
+[linux_demo.h](examples/linux_demo.h) provides minimal output/assertion helpers
+without 64-bit division, avoiding libgcc dependencies.
+
+## References
+
+Call numbers and flags follow
+[Linux asm-generic syscall table](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/unistd.h),
+[Linux socket options](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/socket.h),
+[Linux open flags](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/fcntl.h) and
+[asm-generic stat layout](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/stat.h).

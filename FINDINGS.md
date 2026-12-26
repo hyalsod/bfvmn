@@ -1,85 +1,78 @@
-# 性能实测与范围界定
+# Performance measurements
 
-本文记录实际测量的数字，以及由这些数字推出的项目范围。
+[简体中文](FINDINGS.zh.md)
 
-## 1. 表示层：4×8bit 字节通道
+This document records measured numbers for the current build and explains what
+they mean. All numbers come from `build/bfr.exe` in this repository with the
+default optimizing interpreter and folded input unless stated otherwise.
 
-同一台机器、同一个 `bfr` 的对比：
+## 1. MD5 (`examples/md5.bfc`, input `abc`)
 
-| 操作 | 位切片 | 字节通道 |
-| --- | --- | --- |
-| 32 位加常量 | 256 558 字符 / 207 061 步 | 约 4 468 字符 / 约 16 000 步 |
-| 32 位加 | 389 520 字符 / 249 274 步 | — |
-| 32 位与 | 150 218 字符 / 106 984 步 | — |
-| 字节 `a += b`（消耗 b） | — | 74 字符 / 1 260 步 |
-
-字节通道小 **57 倍**、快 **13 倍**。位切片的尺寸与磁带位置无关（这是它唯一
-的贡献），但常数膨胀到不可交付：3 万条指令的程序会产生约 7.5 GB BF 源码。
-
-结论与推导见 `REPRESENTATION.md`。
-
-## 2. 端到端实际性能
-
-当前构建（`build/bfr.exe`，折叠模式，本机）：
-
-| 程序 | stage1 源码 | stage1 步数 | BF 产物 | BF 步数 | BF 耗时 |
-| --- | --- | --- | --- | --- | --- |
-| `fib(10)` | 462 KB | 1 356 128 | 87 MB | 512.9 亿 | 2.2 秒 |
-| Hello（4 字节） | 3.9 KB | 940 | 1.0 MB | 3490 万 | 0.006 秒 |
-| MD5（`abc`） | 503 KB | — | 93 MB | 557.8 亿 | 2.2 秒 |
-
-### 2.1 放大比
-
-BF 产物约为 stage1 源码的 **190 倍**：每条 stage1 指令要展开成数十到数百条
-BF 字符。这是理解的钥匙 —— 任何「stage1 层面看起来很小」的程序，
-到 BF 层面都会放大两个数量级。
-
-### 2.2 解释器速度
-
-`bfr` 把相邻的 `+ - > <` 折叠成计数操作：
-
-| 构建 | `dispatched_ops` | 步/秒 |
-| --- | --- | --- |
-| 折叠模式 | 6.79 亿（MD5） | 约 300–400 亿 |
-
-未折叠时步数相同，但每条字符都要派发一次，速度降到约 8 亿步/秒，所以折叠
-是必需品。
-
-折叠不改变步数计数：步数始终按原始字符数统计，`--no-fold` 与折叠模式逐位相同。
-
-## 3. 交付范围（诚实界定）
-
-完整链条在原理上可行且已跑通，但受 BF 本身的表达力限制：无间接寻址、
-无随机访问，多指针模拟必须靠编译期静态化。
-
-因此本项目交付：
-
-| 交付项 | 文件 | 状态 |
-| --- | --- | --- |
-| 分层设计 + 可行性论证 | `DESIGN.md` | ✅ |
-| stage1 规范（字级运算、字节通道、`@` 绝对寻址） | `stage1/SPEC.md` | ✅ |
-| stage1 Python 参考解释器 | `stage1/ref_s1.py` | ✅ |
-| 4×8bit 字节通道宏库 | `stage1/bytebf.py` 等 | ✅ |
-| RV32I 汇编器 + 链接器 | `stage2/rvasm.py` | ✅ 38 项，逐字节比对真工具链 |
-| RV32I 参考模拟器 | `stage2/rv32i_sim.py` | ✅ |
-| RV32I → stage1 编译器 | `stage2/rv32i_to_s1.py` | ✅ |
-| stage0 高速 BF 解释器 | `stage0/bfr` | ✅ |
-| 端到端 CLI | `compiler.py` | ✅ |
-| RV32I + M → BF | — | 支持全部 M 指令，见 `LIMITATIONS.md` |
-
-## 4. 支持的 C 子集
-
-- `int` 局部变量、算术 / 位运算、`if`、`while`、`for`；
-- 函数调用与**递归**；
-- 数组与栈帧、字符串常量表；
-- ecall I/O 与精简 `printf`。
-
-超出子集的指令，`rv32i_to_s1.py` **明确报错**，不静默生成错误代码。
-
-## 5. 复现入口
+`examples/md5.bfc` is a Linux-syscall-mode build of `examples/md5.c`. Reproduce
+with:
 
 ```powershell
-python tests/run_all.py        # 232 项（+1 项 MD5-BF 需 BFVMN_MD5_BF=1）
-python tests/test_rvasm.py     # 38 项，与真实工具链逐字节比对
-python compiler.py examples/md5.c --run
+printf 'abc' | .\build\bfr.exe --linux-syscalls examples/md5.bfc
 ```
+
+| Metric | Value |
+| --- | --- |
+| `.bfc` file size | 322,959 bytes |
+| BF commands after decoding | 143,244,062 |
+| Folded ops after parsing | 30,289,155 |
+| Optimized ops | 7,018,445 |
+| Ops dispatched at runtime | 58,125,989 |
+| BF steps | 82,453,992,498 |
+| Output | `900150983cd24fb0d6963f7d28e17f72` (33 bytes with newline) |
+| Run time | 0.25–0.27 s |
+| Total without cache | 1.47–1.51 s (parse 0.38 s, optimize 0.76–0.82 s) |
+| Total with cache | 0.31 s (cache load 0.06 s) |
+| `.bfr_cache` size | 11,261,032 bytes |
+| Throughput (`steps / run_seconds`) | about 305–327 G steps/s |
+
+The columns trace the same program through successive forms: the decoded text
+has 143M BF commands; folding merges runs into 30M ops; optimization reduces
+the executed IR to 7M ops; at runtime 58M optimized ops are dispatched because
+some ops are revisited by loops. Step counts always use original BF character
+weights, so they stay comparable across folding and optimization.
+
+The `.bfr_cache` file stores the optimized IR and loop side tables with LZ4
+block compression. Loading it skips parsing and optimization, which dominate
+total startup time when the cache is absent. The cache is 11.3 MB for this
+program; the compressed `.bfc` input is 323 KB.
+
+## 2. Folding and optimization
+
+- Folding merges adjacent `+ - > <` into count operations. Step counts always
+  use original character counts, so folded and `--no-fold` runs report identical
+  `steps` and produce identical heatmap data.
+- Without folding, every BF command is dispatched individually: 143,244,062
+  dispatches for the MD5 input above. With folding and optimization, 58,125,989
+  ops are dispatched while executing 82.45 billion BF steps, i.e. about 1418
+  steps per dispatch. This is why throughput in steps per second is high even
+  though the number of dispatches is only reduced by a few times: each dispatch
+  does a whole run of work.
+- Optimization reduces the executed IR to 7,018,445 ops while preserving step
+  counts and output. Loop classification (Clear, Linear/Even, IfClear, Scan,
+  Byte, Walk, Cache) lets hot loops execute in closed form or reuse cached
+  results.
+
+## 3. Representation and code size
+
+The 32-bit byte-lane representation was chosen over bit-slicing because code
+size would otherwise be unmanageable. In the design comparison, a bit-sliced
+32-bit add with a constant was about 256,000 BF characters / 207,000 steps,
+while the current byte-lane `w_add_const` for a 32-bit constant generates a few
+thousand BF characters (for example 3,631 characters for `0x12345678`). The
+byte-lane version is roughly two orders of magnitude smaller.
+
+Even so, each stage1 instruction expands into tens to hundreds of BF
+characters, so generated BF is roughly two orders of magnitude larger than the
+stage1 source. This amplification is why `bfr`'s runtime folding is required,
+not optional. See [REPRESENTATION.md](REPRESENTATION.md) and
+[LOWERING.md](LOWERING.md) for the layout and cost model.
+
+`.bfc` compression uses LZMA1 (preset 3, 1 MiB dictionary) on the raw BF text.
+Compression is streaming and does not change execution semantics or step
+counts. The small compressed size (323 KB here) is what makes it practical to
+store and distribute programs that expand to tens of megabytes of BF text.

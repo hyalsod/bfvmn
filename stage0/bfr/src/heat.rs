@@ -1,7 +1,20 @@
-//! 热力图统计与保持原始指令映射的追踪执行后端。
+//! Heatmap counters and the trace backend that keeps the original instruction
+//! mapping.
 //!
-//! 热力图模式下不运行会改变指令映射的优化 pass，而是直接解释折叠后的原始
-//! 操作，并用闭式展开（Clear/Linear/Even）统计计数，保证与 `--no-fold` 逐位一致。
+//! Heatmap mode skips optimizer passes that change the instruction mapping and
+//! interprets folded raw ops directly, expanding Clear/Linear/Even loops in
+//! closed form so counts match `--no-fold` byte for byte. Three kinds of data
+//! are collected:
+//!   code: per-BF-character execution counts (folded runs are expanded using
+//!         each op's original weight);
+//!   mem:  per-cell access counts for `+ - . , [ ]`;
+//!   ptr:  per-address pointer positions after each step (folded moves use a
+//!         difference array so a long run is a range add, not a loop).
+//!
+//! `acc` and `ptr` are growable arrays indexed by absolute tape address with a
+//! moving base (`lo`, `cap`); the BMP writer scales counts with a
+//! log-normalized warm color ramp, and TSV writers emit raw counts or
+//! per-region aggregates. See `README.md` for options and file formats.
 
 use crate::cli::Config;
 use crate::io::{InBuf, OutBuf};
@@ -152,7 +165,7 @@ impl Heat {
         }
     }
 
-    /// 闭式展开线性/清除循环的热力计数（与逐操作展开一致）。
+    /// Closed-form heat counters for linear/clear loops (same counts as op-by-op expansion).
     fn note_transfer(&mut self, open: usize, body: &[(u8, i32, u32)], a: i64, n: u64) {
         if self.want_code {
             if open < self.op_exec.len() {

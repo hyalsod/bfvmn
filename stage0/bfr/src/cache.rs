@@ -1,7 +1,25 @@
-//! 优化结果与原生代码缓存（<program>.bfr_cache）。
+//! Cache of optimized IR and native code (`<program>.bfr_cache`).
 //!
-//! 缓存以源文件 128-bit 哈希、折叠/优化选项作为键，保存优化后的 IR、
-//! 循环侧表以及可选的 x86-64 原生代码，从而跳过解析与优化阶段。
+//! The cache avoids re-parsing and re-optimizing a program on every run. It is
+//! keyed by a 128-bit content hash plus the 64-bit file length (192 bits,
+//! stored as three little-endian u64 values) and by the fold/optimize flags;
+//! any mismatch makes the cache a miss, and the caller rebuilds it.
+//!
+//! File layout (little-endian):
+//!   0..8    magic "BFRCACHE"
+//!   8..12   version (currently 5)
+//!   12..16  flags (bit 0 fold, bit 1 optimize)
+//!   16..40  hash[0..3] (hash + length)
+//!   40..72  payload_raw, payload_len, native_raw, native_len (u64 each)
+//!   72..    LZ4-compressed IR payload, then LZ4-compressed native code
+//!
+//! The IR payload is a serialization of `Program`: parse info, optimized ops,
+//! and the linear/byte/walk/cache loop side tables. Both payloads use
+//! `lz4_flex` block compression; a zero raw length means an empty block.
+//! `read_cache` validates lengths, decompresses and decodes, returning `None`
+//! on any inconsistency so corrupt files never abort a run. Writes overwrite
+//! in place first because renaming over an existing file can fail on Windows;
+//! a temp file plus rename is used as a fallback.
 
 use crate::op::*;
 use crate::optimizer::Program;
@@ -23,7 +41,9 @@ pub fn cache_path(prog: &str) -> PathBuf {
     Path::new(prog).with_extension("bfr_cache")
 }
 
-/// 缓存候选路径：优先源文件旁，其次当前目录，最后是低完整性进程也可写的本地缓存目录。
+/// Cache candidates in lookup order: next to the source file, the current
+/// directory, then the per-user local cache directory (writable by
+/// low-integrity processes too).
 pub fn cache_candidates(prog: &str, hash: [u64; 3]) -> Vec<PathBuf> {
     let primary = cache_path(prog);
     let mut out = vec![primary.clone()];
@@ -49,7 +69,7 @@ pub fn cache_candidates(prog: &str, hash: [u64; 3]) -> Vec<PathBuf> {
     out
 }
 
-/// 依次尝试候选缓存路径，返回命中的缓存与路径。
+/// Try the candidate paths in order; return the first matching cache and its path.
 pub fn read_cache_any(
     paths: &[PathBuf],
     hash: [u64; 3],
@@ -475,7 +495,7 @@ pub fn write_cache(
     out.u64(native.len() as u64);
     out.bytes(&payload);
     out.bytes(&native);
-    // 直接覆盖写入：Windows 上对已存在文件 rename 可能失败。
+    // Overwrite in place: renaming over an existing file can fail on Windows.
     if let Ok(()) = fs::write(path, &out.buf) {
         return Ok(());
     }

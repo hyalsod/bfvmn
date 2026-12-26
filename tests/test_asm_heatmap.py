@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tests/test_asm_heatmap.py —— 汇编级代码热力映射与报告测试。
+"""Tests for assembly-level code heatmap mapping and reports.
 
-验证：
-  1. rvasm 符号表导出 instructions（地址/大小/源行号/文本）；
-  2. Python 编译链的映射确定性：BF 区间恰好覆盖全部 BF 指令、无空洞，
-     同一源码重复编译得到逐字节相同的 region_map.tsv / region_counts.tsv；
-  3. bfr 按区间聚合的计数与逐字符计数一致（折叠与 --no-fold 也一致）；
-  4. --asm-heatmap 生成的 HTML 自包含报告、模型 JSON 与统计总步数自洽；
-  5. 区域映射/选项错误的明确报错。
+Covers:
+  1. rvasm symbol JSON exports instructions (addr/size/line/text);
+  2. deterministic BF region mapping covering all commands with no gaps;
+  3. bfr region counts match per-character counts (folded and --no-fold);
+  4. --asm-heatmap HTML report and model JSON agree with total steps;
+  5. explicit errors for invalid region maps and options.
 """
 import json
 import subprocess
@@ -87,7 +86,7 @@ class TestAssemblerListing(unittest.TestCase):
 
 
 class TestRegionAggregation(unittest.TestCase):
-    """bfr --heatmap-region-map/--heatmap-region-data 精确聚合。"""
+    """Exact aggregation for bfr --heatmap-region-map/--heatmap-region-data."""
 
     SRC = "+++[>++<-]>."
     CODE = [1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 1, 1]
@@ -211,7 +210,7 @@ class TestCompilerAsmHeatmap(unittest.TestCase):
         counts, total = parse_region_counts(heat_dir / "region_counts.tsv")
         self.assertEqual(total, steps)
         self.assertEqual(sum(counts.values()), steps)
-        # 所有行列出的区间都必须落在 [0, bf_commands) 内，且字符数一致
+        # Every listed range must lie within [0, bf_commands) and match char counts.
         region_ids = {rid for _, _, rid in entries}
         for row in model["rows"]:
             rid = row["region_id"]
@@ -249,7 +248,7 @@ class TestCompilerAsmHeatmap(unittest.TestCase):
         self.assertEqual(r1.returncode, 0, r1.stderr)
         model1, entries1, counts1 = self._check_artifacts(out1)
 
-        # 同一源码第二次编译：映射与计数必须逐字节一致（编译确定性）
+        # Recompiling the same source must yield byte-identical maps and counts.
         src2 = td2 / "prog.c"
         src2.write_text(SRC_C, encoding="utf-8")
         out2 = td2 / "prog.bfc"

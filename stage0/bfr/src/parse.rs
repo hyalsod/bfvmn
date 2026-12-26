@@ -1,3 +1,13 @@
+//! Streaming Brainfuck parser and run-length folder.
+//!
+//! Input bytes are consumed in chunks; adjacent `+`/`-` and `>`/`<` runs are
+//! merged into single `RawOp` entries with weights (`w` = original character
+//! count), and bracket pairs are recorded on a stack. The parser never keeps
+//! the source text, so arbitrarily large programs can be processed with
+//! bounded memory. Bracket mismatches and invalid bytes set `failed` and are
+//! reported by the caller. Step weights are preserved so folded and
+//! `--no-fold` runs report identical step counts.
+
 use crate::op::*;
 use std::io::Read;
 

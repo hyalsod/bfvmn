@@ -1,18 +1,19 @@
-/* float_convert.c —— 运行期整数与 float / double 的相互转换。
+/* float_convert.c -- runtime conversions between integers and float / double.
  *
- * volatile 操作数阻止常量折叠。当前软浮点下 gcc 发出 __floatsisf /
- * __floatunsisf / __fixsfsi / __fixunssfsi / __extendsfdf2 / __truncdfsf2
- * 等 libgcc 调用，在汇编阶段报「未定义的符号」；这是预期的能力边界。
+ * volatile operands prevent constant folding. Under the current soft-float
+ * target, gcc emits libgcc calls such as __floatsisf / __floatunsisf /
+ * __fixsfsi / __fixunssfsi / __extendsfdf2 / __truncdfsf2, so the assembly
+ * stage reports "undefined symbol"; this is the expected capability boundary.
  *
- * 若补齐软浮点运行时的期望输出（double 先低字后高字）：
+ * Expected output if soft-float runtime support is added (double low word first):
  *   40e00000          (float)7
- *   4b800000          (float)16777217（就近舍入到偶数）
+ *   4b800000          (float)16777217 (round to nearest even)
  *   00000001          (int)1.5
  *   fffffffe          (int)-2.75 = -2
  *   00000003          (unsigned)3.75f
  *   4f6e6b28          (float)4000000000u
  *   00000000 401c0000 (double)7
- *   3fc00000          (float)1.5（由 double 收窄）
+ *   3fc00000          (float)1.5 (narrowed from double)
  *   00000000 c0220000 (double)(int)-9.0 = -9.0
  */
 #include "vm_stdio.h"

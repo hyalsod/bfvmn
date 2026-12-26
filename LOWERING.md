@@ -1,154 +1,184 @@
-# polyfill：stage1 → stage0 的布局与成本模型
+# Polyfill: stage1 → stage0 layout and cost model
 
-本文说明 `stage1/s1_to_bf.py` 的实现，以及它为什么能做到「与磁带位置无关的
-O(1) 访问」。这是整个项目性能的地基。
+[简体中文](LOWERING.zh.md)
 
-## 1. 问题：BF 只有一个头
+This document describes `stage1/s1_to_bf.py`: how a stage1 program is turned into
+standard Brainfuck, why each instruction has a constant cost independent of tape
+position, and which parts of the specification the polyfill covers. The
+representation itself is described in [REPRESENTATION.md](REPRESENTATION.md).
 
-stage0 只有**一个**数据指针，stage1 有**三个**独立指针 `P1 P2 P3`。
-用单头机器模拟多指针，天然要付出「在指针之间移动」的代价。
+## 1. The problem: BF has one head
 
-如果靠运行期定位（维护「回家标志」、每条指令先把指针搬回固定位置再搬到目标），
-单条指令的代价会随磁带位置平方增长，任何真实程序都会立即爆炸。
+stage0 has a single data pointer; stage1 has three independent pointers
+`P1 P2 P3`. Simulating multiple pointers on a single-head machine normally
+requires moving between pointer positions at runtime. A naive implementation
+keeps a "home" cell for each pointer, moves the head home before every access
+and then moves to the target; the cost of one instruction then grows with tape
+position, and real programs slow down immediately.
 
-## 2. 关键洞察：stage1 的指针是编译期常量
+The polyfill avoids runtime positioning completely.
 
-`>N` / `<N` 每次只移动 1 格，且 `[N` / `]N` **必须配对、进出循环时指针相同**。
-因此每一条 stage1 指令执行时，三条磁带的 `P1 P2 P3` 都是编译期可算出的常量。
+## 2. Key property: stage1 pointers are compile-time constants
 
-于是整份翻译是**纯静态**的：每条指令作用在哪个槽的哪个字节，编译期完全已知，
-生成的 BF 里不需要任何「定位」逻辑。
+`>N` and `<N` move one cell at a time, and `[N` / `]N` must be paired with the
+same pointer position on entry and exit. Therefore, when any stage1 instruction
+executes, `P1 P2 P3` are compile-time constants.
 
-`Translator.P = [0, 0, 0]` 就是这个编译期指针。`>N` 只是 `P[N] += 1`，
-**不生成任何 BF 代码**。
+The translation is entirely static: the tape, cell and byte affected by each
+instruction are known at compile time. No runtime positioning code is emitted.
 
-| stage1 指令 | 实现 | 代价 |
+`Translator.P = [0, 0, 0]` tracks these compile-time pointers. `>N` and `<N`
+only update `P[N]` (or use the counted form `>N#k` / `<N#k`) and emit no BF code
+at all.
+
+| stage1 instruction | Implementation | Cost |
 | --- | --- | --- |
-| `>N` / `<N` | 编译期记账 | **O(0)** |
-| `+N` / `-N` | 在已知地址就地做 32 位增减 | O(32) |
-| `&N` `\|N` `^N` `~N` | 在已知地址就地做 | O(32) |
+| `>N` / `<N` / `>N#k` / `<N#k` | compile-time bookkeeping | O(0) |
+| `+N` / `-N` | 32-bit increment/decrement at a known address | O(32) |
+| `&N` `\|N` `^N` `~N` | in-place at a known address | O(32) |
 
-这是「与位置无关」的根本原因，也是相对 v1 的本质改进。
+This is the basis of position-independent O(1) access for all stage1
+operations.
 
-## 3. 表示：4 × 8bit 字节通道
+## 3. Representation: 4 × 8-bit byte lanes
 
-每个 32 位 stage1 cell 存成 **4 个 BF cell**（小端），每格一个字节。
-理由与代价对比见 `REPRESENTATION.md`。
+Each 32-bit stage1 cell is stored in 4 BF cells (little-endian), one byte per
+cell. A BF cell is already an 8-bit container, so byte operations use the
+interpreter's arithmetic directly. See [REPRESENTATION.md](REPRESENTATION.md)
+for the full layout and cost comparison.
 
-### 3.1 槽内 scratch 布局
+### 3.1 Scratch layout inside a slot
 
-每个槽预留 36 格 scratch（`bytebf.scratch(p, i)`，i = 0..35），供宏展开时的
-临时值使用。`s1_to_bf.py` 顶部的常量固定了分配：
+Each slot has 64 cells: 12 cells for the three tapes' words, 36 scratch cells
+(`S[0..35]`), and 16 cells for bounded indirect word access (`WALK`, cells
+48..63). The constants at the top of `s1_to_bf.py` fix the scratch allocation:
 
-| 常量 | 范围 | 用途 |
+| Constant | Range | Use |
 | --- | --- | --- |
-| `T_ADD` | `S[0..9]` | `w_add_const` 要求连续 10 格 |
-| `T_GEN` | `S[2..27]` | `byte_bitop` / `w_bitop` 需要 26 格 |
-| `T_OUT` | `S[28]` | 通用位运算的输出格（必须在 `T_GEN` 之外） |
-| `T_FLAG` | `S[29]` | 循环标志（固定地址，嵌套循环互不干扰） |
-| `T_SPARE` | `S[30..31]` | 零散备用 |
+| `T_ADD` | `S[0..9]` | `w_add_const` needs 10 consecutive cells |
+| `T_GEN` | `S[2..27]` | `byte_bitop` / `w_bitop` need 26 cells |
+| `T_OUT` | `S[28]` | output cell for bitwise ops, outside `T_GEN` |
+| `T_FLAG` | `S[29]` | loop flag at a fixed address, safe for nested loops |
+| `T_SPARE` | `S[30..31]` | spare cells |
+| result temp | `S[32..35]` | temporary word for subtract / multiply / compare |
 
-⚠ 约束：`w_*` 系列宏**内部会清空传给它的每个格**，所以各组区间必须互不重叠。
+The sizes come from what the macros need: a byte-level bit operation splits
+two bytes into 16 one-bit cells, keeps 8 result cells and a few temporaries
+(about 26 cells), while a 32-bit runtime comparison needs several independent
+result cells in addition to its inner temporary. The 64-cell slot is the sum of
+the 12 tape bytes, 36 arithmetic scratch cells and 16 indirect-access cells.
 
-### 3.2 各项运算的代价
+The `w_*` macros clear every cell passed to them, so the ranges used
+simultaneously must not overlap. The constants above are chosen to satisfy
+that.
 
-| stage1 指令 | 实现 | 代价 |
+### 3.2 Operation costs
+
+| stage1 instruction | Implementation | Cost |
 | --- | --- | --- |
-| `+N` / `-N` | 4 字节带进位链 | O(32) |
-| `aN#v`（加立即数） | `w_add_const`：静态常量逐字节加 | O(32) |
-| `AN#v` / `ON#v` / `XN#v` | 静态掩码，逐位 `_set_bit` / `_flip_bit` / 清零 | O(位数为 1/0 的个数) |
-| `q` `r` `&` `\|` `^`（运行时操作数） | `byte_bitop` / `w_add_var`，逐位分解 | O(256) 常数 |
-| `*` `s` `t`（运行时） | `_mul_or_cmp`：移位加法 / 逐字比较 | O(256²) 常数 |
-| `u`（无符号乘积高位） | 32 轮移位加法，保留高字和进位 | 32 轮字运算 |
-| `d` / `e`（无符号除法 / 取余） | 32 轮恢复除法，保留余数的第 33 位 | 32 轮字运算 |
+| `+N` / `-N` | 4-byte carry chain | O(32) |
+| `aN#v` (add immediate) | `w_add_const`: byte-wise static add | O(32) |
+| `AN#v` / `ON#v` / `XN#v` | static mask; set / flip / clear selected bits | O(number of selected bits) |
+| `q` `r` `&` `\|` `^` (runtime operand) | `byte_bitop` / `w_add_var`, bit decomposition | O(256) constant |
+| `*` `s` `t` (runtime) | `_mul_or_cmp`: shift-add / word comparison | O(256²) constant |
+| `u` (unsigned high product) | 32-round shift-add, keeping high word and carry | 32 word rounds |
+| `d` / `e` (unsigned div / rem) | 32-round restoring division | 32 word rounds |
+| `fN@k` / `FN@k` (indirect word access) | bounded walk over slots in two 256-slot groups | O(256 + index) |
 
-`u`、`d`、`e` 的宏使用当前槽和下一槽的私有 scratch，完成后清零。
-RV32M 有符号高位乘法根据输入符号修正无符号高字；有符号除法先处理绝对值，
-再按商或余数的符号修正。除零与 `INT_MIN / -1` 遵循 RV32M 定义。
+`u`, `d`, `e` use the current slot and the next slot's private scratch, then
+clear it. RV32M signed high multiply adjusts the unsigned high word according to
+the input signs; signed division handles absolute values and then corrects the
+quotient or remainder sign. Division by zero and `INT_MIN / -1` follow the
+RV32M definition.
 
-所有代价都是常数，与运行时数值和磁带位置都无关。
+All costs are constants independent of runtime values and tape position.
 
-### 3.3 字节加法的进位判定
+### 3.3 Byte-add carry detection
 
-`a + b >= 256` **不能**用「结果 < 原值」判定。反例：`a = 0xFF, b = 0xFF, cin = 1`
-时结果 `0xFF`，`0xFF < 0xFF` 为假，但确实溢出了。
+Adding two bytes with a carry-in needs care: `a + b >= 256` cannot be tested as
+`result < a` in one step when a carry-in is also present. For example, with
+`a = 0xFF`, `b = 0xFF`, `cin = 1`, the result is `0xFF`, and `0xFF < 0xFF` is
+false even though the byte overflowed.
 
-正确做法是拆成两步各自判进位再相或：
+The implementation splits the carry into two tests and ORs them:
 
 ```
-carry1 = (a + b) < a              # 对 b 单向成立
-carry2 = (a + b + cin) < (a + b)
+carry1 = (a + b) < a              # valid for b >= 1
+carry2 = (mid + cin) < mid        # carry from carry-in
+cout   = carry1 | carry2
 ```
 
-见 `stage1/wordops.py`。
+The first test compares the new byte with the old byte after adding `b`; the
+second compares the intermediate sum with the value after adding `cin`. See
+`stage1/wordops.py` for the macro implementation.
 
-## 4. 控制流：直接映射
+## 4. Control flow: direct mapping
 
-stage1 的 `[N` / `]N` 与 BF 的 `[` / `]` 语义几乎相同（都是「当前 cell 为 0
-则跳出 / 不为 0 则跳回」），差别只在「作用在哪条磁带上」。
+stage1 `[N` / `]N` have the same zero-test semantics as BF `[` / `]`; they only
+differ in which tape they act on. Since the slot address is known at compile
+time, `[N` moves the head to byte 0 of the slot and emits `[`, and `]N` emits
+`]`. No PC, dispatch tree or basic-block splitting is needed.
 
-既然槽地址在编译期已知，`[N` 就直接翻译成「把磁头移到该槽的字节 0，然后 `[`」，
-`]N` 同理。**不需要 PC、不需要分派树、不需要基本块切分。**
+### 4.1 Loop flags
 
-### 4.1 `[N` 的标志位
-
-stage1 的 cell 是 32 位，而 BF 的 `[` 只看**一个** 8 位 cell。
-所以 `[N` 必须先算出「这个 32 位字是否非零」的单一标志位：
+A stage1 cell is 32-bit while BF `[` tests a single 8-bit cell. Before `[N`,
+the polyfill computes a single flag "is this 32-bit word nonzero":
 
 ```
-_emit_flag(W, S)  ->  4 字节或起来 => S[T_FLAG] ∈ {0, 1}
+_emit_flag(W, S)  ->  OR of the 4 bytes into S[T_FLAG] ∈ {0, 1}
 b.loop(S[T_FLAG])         # [N
 ...
 b.endloop(S[T_FLAG])      # ]N
 ```
 
-标志位固定在 `S[29]`，所以嵌套循环互不干扰。
+The flag is fixed at `S[29]`, so nested loops do not interfere. The `]` side
+recomputes the flag from the current word value, matching BF loop semantics.
+`{N` / `}N` test the low byte directly and do not need the 4-byte OR.
 
-## 5. 指令覆盖
+## 5. Instruction coverage
 
-`stage1/SPEC.md` 是权威规范。本 polyfill 的覆盖率：
+[stage1/SPEC.md](stage1/SPEC.md) is authoritative. `s1_to_bf.py` implements:
 
-**已实现**（均有差分测试）：
-
-| 类别 | 指令 |
+| Category | Instructions |
 | --- | --- |
-| 基础 | `+N` `-N` `>N` `<N` `[N` `]N` `.N` `,N` `zN` `~N` |
-| 立即数（`#` 形态） | `k a b A O X q r & \| ^ L J G H I` |
-| 绝对下标（`@k` 形态） | `q r & \| ^ * s t c w` |
-| 双操作数（邻接） | `q r & \| ^ * s t c w x` |
+| Base | `+N` `-N` `>N` `<N` `[N` `]N` `{N` `}N` `.N` `,N` `zN` `~N` |
+| Immediate (`#` form) | `k a b A O X q r & \| ^ L J G H I u d e D E` (and `s`/`t` aliases for `J`/`L`) |
+| Absolute index (`@k` form) | `f F c w q r & \| ^ * u d e s t` |
+| Adjacent operand | `c w x q r & \| ^ * u d e s t` |
+| Data | `YN@k:hex` |
 
-**未实现**（遇到时**显式报错**，不静默生成错码）：
-`g h i n`（一元移位 / 判零）、`d e`（除法 / 取余）、`M D E`（立即数乘除）、
-`pN=j` `PN=j`（字节通道）。
+Not implemented (reported as `LowerError`, never silently miscompiled):
+`g h i n` (unary shifts / zero test), `M` (immediate multiply), `pN=j` /
+`PN=j` (byte lanes). These are operations that would need extra bit-level
+expansion; stage2 never emits them, so the end-to-end chain is unaffected. The
+reference interpreter `stage1/ref_s1.py` implements the full specification and
+is used for differential testing against the polyfill.
 
-未实现的都是需要在字节通道下逐位展开的运算。stage2 生成的代码不使用它们，
-所以端到端链路不受影响；参考解释器 `stage1/ref_s1.py` 实现了全部 SPEC 指令，
-可用于对拍。
+## 6. stage2 cost structure
 
-## 6. stage2 的成本结构
+Performance depends on how the upper layer uses stage1's static addressing. The
+stage2 compiler keeps its state in known tape-1 cells:
 
-真正决定性能的是上层怎么用 stage1 的静态地址能力：
-
-| 资源 | 位置 | 访问代价 |
+| Resource | Location (tape 1) | Access cost |
 | --- | --- | --- |
-| `x0..x31` 寄存器 | tape1 cell 0..31 | **O(1)**，固定偏移 |
-| 临时 `t0 t1 t2` | tape1 cell 32..43 | O(1) |
-| PC / NEXT / RUN | tape1 cell 44..52 | O(1) |
-| 访存服务 | tape1 cell 104..113 | 保存参数、结果和返回块号 |
-| 可写 RAM | tape1 cell 120 起，每个 32 位字占一格 | 已知地址直接访问；动态地址使用共享选择树 |
-| 镜像数据 | 可写节存入 RAM 槽之后，只读节保留为常量 | 动态访问使用共享选择树 |
+| `x0..x31` | cells 0..31 | O(1), fixed offset |
+| temporaries `t0..t8` | cells 32..43, 76..99 | O(1) |
+| PC / NEXT / RUN / EXIT / GUARD | cells 44..60 | O(1) |
+| indirect-jump target / match flag | cells 68, 100 | O(1) |
+| dynamic memory service state | cells 104..113 | saves address, value, count, kind, rd, return block |
+| writable RAM | from cell 120 (or 144 in indexed mode) | known addresses direct; dynamic addresses use a selection tree |
+| image data | writable sections stored in RAM slots after the workspace; read-only sections kept as constants | dynamic access uses the selection tree |
 
-控制流：按跳转目标切基本块，外层套一个 `RUN` 循环，每块一个守卫
-`GUARD = (NEXT == k)`。所以每块一次 O(1) 守卫比较，而不是 O(块数) 分派。
-`jalr` 的运行时目标用「逐块地址比较」映射回块号。
+Control flow: basic blocks split at jump targets, wrapped in an outer `RUN`
+loop, each with a guard `GUARD = (NEXT == k)`. Each block pays one O(1) guard
+comparison instead of an O(blocks) dispatch. `jalr` maps the runtime target
+back to a block number by comparing block addresses. Dynamic memory access is
+lowered to a shared read/write service using a selection tree over mapped
+words. When `ram_words + writable_words >= 1024`, RAM uses indexed word access
+instead of per-word direct cells (`FlatRAM(indexed=True)`).
 
-### 6.1 实测
-
-| 程序 | stage1 源码 | stage1 步数 | BF 产物 | BF 步数 | BF 耗时 |
-| --- | --- | --- | --- | --- | --- |
-| `fib(10)` | 462 KB | 1 356 128 | **87 MB** | 512.9 亿 | 2.2 秒 |
-| Hello（4 字节） | 3.9 KB | 940 | 1.0 MB | 3490 万 | 0.006 秒 |
-
-**放大比很关键**：BF 产物约为 stage1 源码的 **190 倍**，因为每条 stage1 指令
-要展开成数十到数百条 BF 字符。这决定了 `bfr` 的运行期折叠是必需品而非
-优化项 —— 折叠后 `fib(10)` 只需派发约 6.5 亿次操作就跑完 513 亿步。
+Because each stage1 instruction expands into tens or hundreds of BF characters,
+the generated BF file is roughly two orders of magnitude larger than the stage1
+source. The runtime folding in `bfr` is therefore essential: it lets one
+dispatch cover a whole run of `+ - > <` characters, which keeps execution time
+practical on programs with billions of BF steps.

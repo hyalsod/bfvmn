@@ -1,126 +1,164 @@
-# 总体架构
+# Architecture
 
-## 1. Stage 划分
+[简体中文](DESIGN.zh.md)
 
-四个 stage，逐级下降。上层产物都能在下层运行。
+This document explains how the four stages fit together, why the boundaries are
+drawn where they are, and how memory and control flow are represented at each
+level. The language-level details live in
+[stage1/SPEC.md](stage1/SPEC.md), and the cost model lives in
+[LOWERING.md](LOWERING.md).
+
+## 1. Stages
+
+Four stages, each lowered to the next. The output of an upper stage can run on
+the stage below it, and every stage has an independent runner or interpreter so
+a program can be checked at each boundary.
 
 ```
-  C 源码
-    │  gcc -march=rv32i -mabi=ilp32 -O2 -S        （外部工具，本项目不实现 C 前端）
+  C source
+    │  gcc -march=rv32i|rv32im -mabi=ilp32 -O2 -S   (external tool, no C front end here)
     ▼
-  RV32I 汇编
-    │  stage2/rvasm.py                            （本项目实现的汇编器 + 链接器）
+  RV32I assembly
+    │  stage2/rvasm.py                              (assembler + linker)
     ▼
-  RV32I 平坦二进制 + 符号表                       ← stage2 视界：RV32I 子集
-    │  stage2/rv32i_to_s1.py                      （RV32I → stage1 编译器）
+  RV32I flat binary + symbol table                  ← stage2 view: RV32I subset
+    │  stage2/rv32i_to_s1.py                        (RV32I → stage1 compiler)
     ▼
-  stage1 程序：三磁带 32 位 BF                    ← stage1 视界：字运算 + 字节通道
-    │  stage1/s1_to_bf.py                         （polyfill：stage1 → stage0）
+  stage1 program: three-tape 32-bit BF              ← stage1 view: word ops + byte lanes
+    │  stage1/s1_to_bf.py                           (polyfill: stage1 → stage0)
     ▼
-  标准 Brainfuck                                  ← stage0 视界：8 位 cell
-    │  stage0/bfr                              （解释器）
+  standard Brainfuck                                ← stage0 view: 8-bit cells
+    │  stage0/bfr                                   (executor)
     ▼
-  执行
+  execution
 ```
 
-| Stage | 语言 | 单元 | 内存模型 | 实现 |
+| Stage | Language | Unit | Memory model | Implementation |
 | --- | --- | --- | --- | --- |
-| stage0 | 标准 Brainfuck | 8 位 | 单磁带、单指针、向右无限 | `stage0/bfr` |
-| stage1 | 三磁带 32 位 BF + 字运算 | 32 位 × 3 条磁带 | 三条独立指针 | `stage1/s1_to_bf.py` 翻译到 stage0 |
-| stage2 | RV32I | 32 位寄存器 + 寄存器 | 平坦字节寻址 | `stage2/rv32i_to_s1.py` 编译到 stage1 |
-| 前端 | C | — | — | 真实 GCC（rv32i） |
+| stage0 | standard Brainfuck | 8-bit cell | one tape, one pointer, unbounded to the right | `stage0/bfr` |
+| stage1 | three-tape 32-bit BF with word ops | 32-bit × 3 tapes | three independent pointers | `stage1/s1_to_bf.py` translates to stage0 |
+| stage2 | RV32I | 32-bit registers + memory | flat byte addressing | `stage2/rv32i_to_s1.py` compiles to stage1 |
+| front end | C | — | — | real GCC (rv32i/rv32im) |
 
-## 2. 各 stage 的内存模型
+The C front end is not implemented here. GCC already produces a well-defined
+RV32I assembly file, so the project starts at the assembly boundary and focuses
+on the translation layers below it. This also makes the C subset easy to state:
+it is exactly the set of RV32I instructions that `rv32i_to_s1.py` implements
+(plus the M extension when `--arch rv32im` is used).
 
-### stage0：标准 Brainfuck
+## 2. Memory models
 
-8 位 cell（模 256 环绕），磁带向右可扩展。这是唯一的真实执行层。
-`bfr` 按需增长磁带，默认上限 `1<<26` 字节。EOF 写入 0。
+### 2.1 stage0: standard Brainfuck
 
-### stage1：三磁带 32 位 BF
+An 8-bit cell wraps modulo 256, and the tape grows to the right on demand. This
+is the only real execution layer. `bfr` grows the tape as needed; the default
+span limit is `1<<26` bytes. Reading input at EOF writes 0.
 
-规范见 `stage1/SPEC.md`。要点：
+### 2.2 stage1: three-tape 32-bit BF
 
-- 3 条磁带，各 32 位 cell，各有独立指针；
-- 基础指令 `+N -N >N <N [N ]N .N ,N`；
-- 字级运算 `q r & | ^ * d e s t` + 一元 `~ g h i n z`；
-- **三种操作数形态**：邻接 `qN`（操作数在 `P+1`，运算后清零）、
-  立即数 `qN#v`、绝对下标 `qN@k`（不清零，可反复使用同一源单元）；
-- 字节通道 `pN=j` / `PN=j`（取 / 插入第 j 字节）。
+The specification is [stage1/SPEC.md](stage1/SPEC.md). The language exists to
+give the upper compiler a machine that is still close to Brainfuck (so the
+polyfill stays small) but has the operations RV32I needs:
 
-`@k` 形态是关键：只有邻接形态时 `acc += counter` 这类「两个任意单元」的运算
-无法表达。有了绝对下标，编译器能把寄存器、累加器、临时值放在编译期已知的
-固定地址上，所有运算都变成静态偏移访问 —— 对 polyfill 是 O(1)，
-对上层就是一台寄存器机器。
+- three tapes, 32-bit cells, one independent pointer per tape;
+- base instructions `+N -N >N <N [N ]N .N ,N` plus counted moves `>N#k` / `<N#k`
+  and `{N` / `}N` (loop on the low byte);
+- word operations `q r & | ^ * u d e s t` and unary `~ g h i n z`;
+- three operand forms: adjacent `qN` (operand at `P+1`, cleared after the
+  operation), immediate `qN#v`, and absolute index `qN@k` (not cleared);
+- indirect word access `fN@k` / `FN@k`;
+- byte-lane operations `pN=j` / `PN=j` (extract / insert byte j);
+- `YN@k:hex` initializes consecutive little-endian 32-bit words.
 
-### stage2：RV32I 子集
+The absolute-index form is what makes the stage practical. With only adjacent
+operands, an expression such as `acc += counter` cannot be expressed unless the
+two values are next to each other at runtime. The `@k` form lets the compiler
+place registers, accumulators and temporaries at fixed compile-time addresses;
+every operation becomes a static-offset access, which is O(1) for the polyfill
+and turns stage1 into a register machine for the upper layer.
 
-- 32 个通用寄存器 `x0..x31`（x0 恒 0）；
-- 内存：字节寻址，小端；镜像节按属性映射，栈和工作区默认 256 字节，
-  可配置。`sp` 从工作区顶部下方 64 字节开始，按 16 字节对齐；
-- 已实现指令：`lui auipc jal jalr`、6 条分支、`lb/lh/lw/lbu/lhu` 与 `sb/sh/sw`、
-  全部 OP-IMM 与 OP、`fence`（空操作）、`ecall`（服务 1=exit / 2=putc / 3=getc）、
-  `ebreak`、M 扩展的全部乘除指令；
-- 未实现：CSR、异常、中断、F/D/A/C 扩展。
+### 2.3 stage2: RV32I subset
 
-## 3. 为什么把 RV32I 直接编译，而不是写解释器
+- 32 general registers `x0..x31` (`x0` is constant zero);
+- byte-addressed little-endian memory; image sections are mapped by attribute;
+  stack and workspace default to 256 bytes and are configurable. Initial `sp` is
+  64 bytes below the workspace top, 16-byte aligned;
+- implemented instructions: `lui auipc jal jalr`, six branches, `lb/lh/lw/lbu/lhu`
+  and `sb/sh/sw`, all OP-IMM and OP instructions, `fence` (no-op), `ecall`
+  (service 1=exit, 2=putc, 3=getc), `ebreak`, and all RV32M multiply/divide
+  instructions;
+- not implemented: CSR, exceptions, interrupts, F/D/A/C extensions.
 
-两条路：
+The `ecall` services 1–3 are the project's own minimal interface for exit and
+byte I/O. They are not Linux syscalls; Linux syscall mode is a separate
+lowering selected by `--linux-syscalls` (see [SYSCALLS.md](SYSCALLS.md)).
 
-- (a) 用 stage1 写一个 RV32I **解释器**（取指-译码-执行循环）；
-- (b) 把 RV32I **直接编译**成 stage1 代码。
+## 3. Why compile RV32I instead of writing an interpreter
 
-选 (b)。理由：
+There are two ways to run RV32I on top of stage1:
 
-1. **性能**：解释器每执行一条 RV32I 指令，都要在 stage1 里做「按 PC 读指令字 +
-   译码 + 分派」，成本约 100+ 条 stage1 指令。直接编译后一条 RV32I 指令只剩
-   真实工作量，取指与译码开销被完全消除。
-2. **实现难度反而更低**：不需要在 stage1 里手写 32 位除法、译码表、立即数展开 ——
-   译码在**生成器（Python）**里用宿主机整数运算完成。所有「编译器该干的活」
-   都在编译期做掉了。
-3. **有利于覆盖度**：RV32I 的每条指令都在 Python 里逐个实现语义，比在 stage1 里
-   实现更容易做到完整、可测。
+- (a) write an RV32I interpreter in stage1 (a fetch-decode-execute loop);
+- (b) compile RV32I directly to stage1.
 
-所以 stage2 就是「把 RV32I 当作高级语言」的那一层。
+Option (b) is used, for three reasons:
 
-## 4. 控制流如何实现
+1. **Performance.** An interpreter must fetch and decode each instruction at
+   runtime, costing roughly 100+ stage1 instructions per RV32I instruction.
+   Direct compilation leaves only the real work; fetch and decode disappear.
+2. **Lower implementation cost.** Decoding, immediate expansion, 32-bit division
+   and the rest of the compiler work happen in the Python generator using host
+   integers, not in stage1 code. Only the generated program needs to run under
+   Brainfuck.
+3. **Better coverage and testing.** Each RV32I instruction is implemented and
+   tested in Python against a reference simulator, which is much easier to keep
+   complete than hand-written stage1 interpreter code.
 
-RV32I 是任意 CFG，stage1 只有循环、没有 `goto`。做法：
+stage2 therefore treats RV32I as a high-level language whose target is stage1.
 
-1. 按**跳转目标**把镜像切成基本块；
-2. 每个块编成一段 stage1 代码，以「块号 == 本块」为守卫：
-   `GUARD = (NEXT == k)`，块体放在 `[1 ... ]1` 里；
-3. 最外层是一个 `RUN` 循环，体内按块号顺序生成各块。块体末尾把 `NEXT` 设成
-   后继块号，于是下一轮外层循环进入正确的块。`halt`（ecall 退出）把 `RUN` 清零。
+## 4. Control flow
 
-每个块只需一次 O(1) 守卫比较，而不是 O(块数) 分派。`jalr` 的目标是运行时值，
-用「逐块地址比较 + MATCHED 标志」映射回块号。
+RV32I has an arbitrary CFG; stage1 has loops but no `goto`. The compiler:
 
-## 5. 可行性风险与对策
+1. splits the image into basic blocks at jump targets;
+2. compiles each block into a guarded stage1 segment:
+   `GUARD = (NEXT == k)`, with the block body inside `[1 ... ]1`;
+3. wraps all blocks in an outer `RUN` loop. Each block sets `NEXT` to its
+   successor; the next outer iteration enters that block. `halt` (ecall exit)
+   clears `RUN`.
 
-| 风险 | 对策 |
+For a branch from block `A` to block `B`, block `A` simply writes `B` into
+`NEXT` and falls out to the end of its guard; the next iteration of `RUN` tests
+each guard and enters `B`. Each block therefore needs one O(1) guard comparison
+instead of an O(blocks) dispatch tree. `jalr` targets are runtime values; they
+are mapped back to block numbers by comparing the target address against each
+block address and setting a match flag.
+
+## 5. Risks and countermeasures
+
+| Risk | Countermeasure |
 | --- | --- |
-| polyfill 过大，BF 文件爆炸 | 生成器按宏复用；运行期折叠（`bfr` 把相邻 `+ - > <` 折成计数操作） |
-| C 程序用到未实现的 RV32I 指令 | `rv32i_to_s1.py` 对未实现指令**报错并列出**，不静默生成错码 |
-| gcc 生成 `__mulsi3` 等 libgcc 调用 | `-nostdlib -ffreestanding`；用 `--arch rv32im` 让 32 位乘除内联为 M 指令 |
-| 执行太慢 | 分阶段可测：先用 stage1 参考解释器（快），再用 stage0；`--max-steps` 限步 |
-| 栈 / 堆越界 | RAM 容量可配置；静态非法访问报错，动态地址未映射时读零、写入无效 |
+| polyfill size blows up BF files | generator reuses macros; runtime folding (`bfr` folds adjacent `+ - > <` into count operations) |
+| C uses an unimplemented RV32I instruction | `rv32i_to_s1.py` reports an error and lists the instruction instead of emitting wrong code |
+| gcc emits `__mulsi3` or other libgcc calls | `-nostdlib -ffreestanding`; `--arch rv32im` inlines 32-bit multiply/divide as M instructions |
+| execution is too slow | stages are testable separately: stage1 reference interpreter first, then stage0; `--max-steps` bounds execution |
+| stack or heap overflow | RAM size is configurable; statically known invalid accesses fail at compile time; unmapped dynamic reads return zero and writes are ignored |
 
-## 6. 文件清单
+## 6. Files
 
 ```
-stage0/bfr/             stage0 原生解释器（优化解释器、JIT/AOT、热力图、syscall）
-stage1/SPEC.md               stage1 语言规范（权威）
-stage1/ref_s1.py             stage1 Python 参考解释器
+stage0/bfr/                  stage0 native executor (optimizing interpreter, JIT/AOT, heatmaps, syscalls)
+stage1/SPEC.md               stage1 language specification (authoritative)
+stage1/ref_s1.py             Python reference interpreter for stage1
 stage1/s1_to_bf.py           stage1 → stage0 polyfill
-stage1/bfcore.py             BF 代码缓冲 + 绝对磁头位置追踪
-stage1/bytebf.py             4×8bit 字节通道宏库
-stage1/wordops.py            32 位运行时字运算
-stage1/runtimeops.py         运行时位运算 / 移位 / 比较
-stage2/rvasm.py              RV32I 汇编器 + 链接器
-stage2/rv32i_to_s1.py        RV32I → stage1 编译器
-stage2/rv32i_sim.py          RV32I 参考模拟器
-stage2/README_rvasm.md       汇编器完整手册
-compiler.py                  端到端 CLI：C → BF
-tests/                       测试套件（232 项）
+stage1/bfcore.py             BF code buffer and absolute head tracking
+stage1/bytebf.py             4×8-bit byte-lane macro library
+stage1/wordops.py            32-bit runtime word operations
+stage1/runtimeops.py         runtime bitwise / shift / comparison operations
+stage2/rvasm.py              RV32I assembler + linker
+stage2/rv32i_to_s1.py        RV32I → stage1 compiler
+stage2/rv32i_sim.py          RV32I reference simulator
+stage2/linux_syscalls.py     Linux RV32 syscall lowering
+stage2/README_rvasm.md       assembler manual
+compiler.py                  end-to-end CLI: C → BF
+tests/                       test suite
 ```

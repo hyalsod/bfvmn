@@ -1,21 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tests/test_e2e.py —— 端到端测试：C 源码 → Brainfuck → 执行结果。
+"""End-to-end tests: C source -> Brainfuck -> execution result.
 
-## 验证方式（不是自证）
-每个用例：
-1. 用**真实 gcc**（riscv-none-elf-gcc，rv32i）编译 C；
-2. 用本项目 `stage2/rvasm.py` 汇编成镜像；
-3. `stage2/rv32i_to_s1.py` → stage1；
-4. **两条路各自执行**：
-   a) stage1 参考解释器（`stage1/ref_s1.py`）
-   b) `stage1/s1_to_bf.py` → 标准 BF → `build/bfr.exe` 真实执行
-5. 断言 a 与 b 的寄存器/输出**完全一致**，且等于 C 程序的期望值。
-
-这样即使两条路都错，也必须错得一模一样才会漏过 —— 而期望值来自对 C 程序的
-人工计算，所以这是一个真正的正确性测试。
-
-用法：python tests/test_e2e.py
+Each case compiles C with riscv-none-elf-gcc, assembles with stage2/rvasm.py,
+lowers via stage2/rv32i_to_s1.py, then runs both the stage1 reference
+interpreter and the translated BF on build/bfr.exe. Both results must match
+each other and the hand-computed expectation.
 """
 
 from __future__ import annotations
@@ -68,7 +58,7 @@ def find_gcc() -> Path:
 
 def build_image(c_src: str, tmp: Path, entry: str,
                 arch: str = "rv32i") -> tuple[bytes, dict]:
-    """C → 镜像 + 符号表。"""
+    """Compile C to an image and symbol table."""
     c = tmp / "p.c"
     c.write_text(c_src, encoding="utf-8")
     s = tmp / "p.s"
@@ -89,7 +79,7 @@ def build_image(c_src: str, tmp: Path, entry: str,
 
 def bfr_state(bf_code: str, cells: list[int], tmp: Path,
                  limit: str = "3000000000") -> dict | None:
-    """用真实 BF 解释器执行，返回指定 stage1 单元的值。"""
+    """Run the real BF interpreter and return the watched stage1 cell values."""
     p = tmp / "p.bf"
     tp = tmp / "p.tape"
     p.write_text(bf_code, encoding="utf-8")
@@ -113,7 +103,7 @@ def bfr_state(bf_code: str, cells: list[int], tmp: Path,
 def check_program(name: str, c_src: str, entry: str, watch: dict[int, int],
                   arch: str = "rv32i", timeout_note: str = "",
                   bf_limit: str = "3000000000") -> None:
-    """编译并双重验证一个 C 程序。watch: {stage1 cell: 期望值}"""
+    """Compile a C program and verify it through both paths. watch: {stage1 cell: expected}"""
     tmp = Path(tempfile.mkdtemp(prefix="e2e_"))
     try:
         img, syms = build_image(c_src, tmp, entry, arch)
@@ -122,11 +112,11 @@ def check_program(name: str, c_src: str, entry: str, watch: dict[int, int],
         s1 = comp.gen()
         (tmp / "p.s1").write_text(s1, encoding="utf-8")
 
-        # 路线 a：stage1 参考解释器
+        # Path a: stage1 reference interpreter
         ref = ref_run(s1, limit=5000000)
         ref_vals = {c: ref.tapes[0][c] for c in watch}
 
-        # 路线 b：BF 真实执行
+        # Path b: real BF execution
         bf = translate(s1)
         bf_vals = bfr_state(bf, list(watch), tmp, limit=bf_limit)
 
@@ -144,7 +134,7 @@ def check_program(name: str, c_src: str, entry: str, watch: dict[int, int],
 
 
 # --------------------------------------------------------------------------- #
-# 用例
+# Test cases
 # --------------------------------------------------------------------------- #
 ARITH_C = """
 int main_(void) {
@@ -200,14 +190,14 @@ int main_(void) {
 }
 """
 
-# 递归：gcc 会把 `return fib(n-1)+fib(n-2)` 变成尾调用 `tail fib`，
-# 于是 fib 的 `ret` 用的是 main 的 ra —— 这正好验证编译器设置的 ra 哨兵。
+# Recursion: gcc turns `return fib(n-1)+fib(n-2)` into `tail fib`, so fib's
+# `ret` uses main's ra, exercising the ra sentinel set by the compiler.
 FIB_C = """
 int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 int main_(void) { return fib(10); }   /* 55 */
 """
 
-# 函数调用：多参数 + 返回值参与外层运算。
+# Function call: multiple arguments, return value used in outer arithmetic.
 ADD3_C = """
 int add3(int a, int b, int c) { return a + b + c; }
 int main_(void) {
@@ -216,7 +206,7 @@ int main_(void) {
 }
 """
 
-# ecall 输出：验证真实字节流，而不只是寄存器值。
+# ecall output: checks the actual byte stream, not just register values.
 PUTC_C = """
 #include "vm_stdio.h"
 int main_(void) {
@@ -228,7 +218,7 @@ int main_(void) {
 
 def check_output(name: str, c_src: str, entry: str, expect_out: bytes,
                  arch: str = "rv32i") -> None:
-    """编译一个会输出的 C 程序，走 stage1 与 BF 两条路比对字节流。"""
+    """Compile a C program that writes output and compare byte streams on both paths."""
     tmp = Path(tempfile.mkdtemp(prefix="e2e_"))
     try:
         img, syms = build_image(c_src, tmp, entry, arch)
@@ -262,7 +252,7 @@ def main() -> int:
         print(f"找不到 {BFR}，请先编译 stage0/bfr.c")
         return 1
     print("=== 端到端：C → RV32I → stage1 → Brainfuck ===")
-    # 返回值放在 x10（a0）
+    # Return value is in x10 (a0)
     check_program("算术/位运算", ARITH_C, "main_", {10: 12 + 2 + 5 + 15 + 2 + 28 + 3 - 7})
     check_program("for 循环", LOOP_C, "main_", {10: 45})
     check_program("比较/条件", CMP_C, "main_", {10: 13})

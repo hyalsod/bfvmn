@@ -1,3 +1,13 @@
+//! Load a program from plain `.bf` or compressed `.bfc` and feed it to the
+//! streaming parser.
+//!
+//! `.bf` is read in 1 MiB chunks. `.bfc` is recognised by its `BFC\x04` header;
+//! the LZMA1 stream is decoded in 1 MiB chunks through the bundled 7-Zip SDK
+//! decoder (`stage0/lzma/`, linked by `build.rs`). The declared uncompressed
+//! length and the LZMA end marker are verified so truncation or corruption is
+//! reported as a load error. `hash_file` computes the 128-bit content hash
+//! plus length used as the cache key.
+
 use crate::op::*;
 use crate::parse::ParserState;
 use std::fs::File;

@@ -1,5 +1,6 @@
-/* 按小端序读写字节缓冲区，访问可以跨越 32 位字边界。
- * 输入 0 到 3 选择偏移，默认偏移为 1。通过字节指针保持 C 访问对齐合法。
+/* Read and write a byte buffer in little-endian order; accesses may cross
+ * 32-bit word boundaries. Input 0 to 3 selects the offset, defaulting to 1.
+ * Byte pointers keep C accesses alignment-legal.
  */
 #include "vm_stdio.h"
 

@@ -1,3 +1,9 @@
+//! Command-line options and validation.
+//!
+//! `parse` turns argv into `Config`; backend aliases (`--interp`, `--jit`,
+//! `--fast`, `--aot`, `--backend ...`) are normalised to `Backend`.
+//! `--no-fold` also disables optimizer passes, matching the README.
+
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

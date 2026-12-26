@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stage1/bfcore.py —— Brainfuck 代码缓冲 + 绝对磁头位置追踪（`BF` 类）。
+"""Brainfuck code buffer with absolute head-position tracking (`BF`).
 
-单独成文件，供 `bytebf.py` / `wordops.py` / `runtimeops.py`（4×8bit 字节通道
-宏库）共同混入使用，避免循环导入。
+This module is shared by the byte-channel macro libraries (`bytebf.py`,
+`wordops.py`, `runtimeops.py`) to avoid circular imports.
 
-## 为什么追踪「绝对磁头位置」
+Why track an absolute head position: when generating BF code by hand or by
+concatenating macro fragments, the most common bug is a wrong pointer
+position. A missing `>` or an extra `<` still produces a runnable program but
+corrupts the result, and it is hard to find by inspection. `BF` keeps `pos`
+and routes every emitted operation through `at(p)`, so each macro starts and
+ends at a known absolute cell. BF loops `[...]` are naturally position
+balanced (entry and exit have the same pointer), so the bookkeeping stays
+exact as long as each macro is correct.
 
-手写/拼接 BF 最容易犯的错是**磁头位置算错**：多一个 `>` 或少一个 `<`，程序
-仍能跑但结果全错，极难调试。`BF` 维护 `pos`，所有生成操作都通过 `at(p)` 把
-磁头移到绝对位置；宏结束时磁头位置是确定的。
-
-BF 的 `[...]` 循环天然位置平衡（进入与离开时磁头相同），所以只要每个宏自己
-写对，整体追踪就是精确的。
+The buffer has two modes with identical external behaviour:
+- Buffered mode: output accumulates in a bytearray. `code()` decodes it to str
+  for tests and small outputs.
+- Streaming mode: short strings are collected up to `chunk_size` (default
+  1 MiB), joined, encoded and passed to a sink (for example a streaming LZMA
+  compressor), then cleared. The full BF text never lives in memory; the hot
+  path is just `list.append`.
 """
 
 from __future__ import annotations
@@ -22,7 +30,7 @@ class BFError(Exception):
     pass
 
 
-# 单字节重复串（add/at 等热路径高频使用）
+# Repeated single-character strings (hot path in add/at).
 _PLUS = [b"+" * i for i in range(129)]
 _MINUS = [b"-" * i for i in range(128)]
 _PLUS_S = ["+" * i for i in range(129)]
@@ -30,19 +38,17 @@ _MINUS_S = ["-" * i for i in range(128)]
 
 
 class BF:
-    """Brainfuck 代码缓冲 + 绝对磁头位置追踪。
+    """Brainfuck code buffer with absolute head-position tracking.
 
-    两套内部缓冲，对外行为一致：
+    Two internal buffers with identical external behaviour:
+    - Buffered mode (no sink): output accumulates in a bytearray; `code()`
+      decodes it to str.
+    - Streaming mode (sink given): short strings are collected up to
+      `chunk_size` (default 1 MiB), joined, encoded and handed to the sink,
+      then cleared.
 
-    - **普通模式**（无 sink）：输出累积进 `bytearray`，而不是「字符串碎片
-      列表」—— 上千万次 `_emit` 不会制造上千万个 Python 对象。`code()`
-      再解码成 str（仅测试/小输出用）。
-    - **流式模式**（传入 sink）：用短字符串列表攒到 `chunk_size`（默认
-      1 MiB），一次 join+encode 后交给 sink（如流式 LZMA 压缩器）并清空。
-      全程不保留完整 BF 文本，峰值内存只与块大小和压缩器状态有关；热路径
-      就是 `list.append`，比普通模式还快。
-
-    sink 必须同步消费传入的 bytes；`flush()` 把最后不足一块的部分送出。
+    sink must consume the bytes synchronously; `flush()` emits the trailing
+    partial chunk.
     """
 
     def __init__(self, strict: bool = True, sink=None,
@@ -61,21 +67,22 @@ class BF:
             self._emit = self._emit_buf
         self.pos = 0
         self.strict = strict
-        # 编译解释模式的可选输出预览：只记录每段开头 limit 个字符，
-        # 正常编译时 _preview_left 恒为 0，热路径只多一次属性判断。
+        # Optional output preview for the compile-explainer: records the first
+        # `limit` chars of a segment. During normal compilation _preview_left
+        # stays 0, so the hot path only pays one attribute check.
         self._preview_left = 0
         self._preview_parts: list[str] = []
         self.max_addr = 0
-        self.n_cmds = 0          # 已输出的指令字节数（流式时含已 flush 的块）
+        self.n_cmds = 0          # emitted instruction bytes (includes flushed chunks)
 
-    # ---------------- 输出 ----------------
+    # ---------------- Output ----------------
     def begin_preview(self, limit: int) -> None:
-        """开始记录接下来输出的前 limit 个 BF 字符（供编译解释使用）。"""
+        """Start recording the first `limit` emitted BF chars (for the explainer)."""
         self._preview_left = limit
         self._preview_parts = []
 
     def end_preview(self) -> str:
-        """结束预览记录并返回已截取的 BF 片段。"""
+        """Stop preview recording and return the captured BF fragment."""
         parts = self._preview_parts
         self._preview_left = 0
         self._preview_parts = []
@@ -109,16 +116,16 @@ class BF:
             self._sink(data)
 
     def flush(self) -> None:
-        """流式模式下把缓冲区剩余部分交给 sink；可重复调用。"""
+        """In streaming mode, hand the remaining buffer to sink; idempotent."""
         if self._stream:
             self._flush_stream()
 
     def stream_mark(self) -> tuple[int, int, int]:
-        """标记当前流式输出位置，供 stream_fragment() 使用。"""
+        """Mark the current stream position for stream_fragment()."""
         return self.n_cmds, self._pending, len(self._parts)
 
     def stream_fragment(self, mark: tuple[int, int, int]) -> str:
-        """取仍在缓冲区里的片段，忽略已 flush 或太短的片段。"""
+        """Return the still-buffered fragment, or "" if flushed or too short."""
         flushed, pending, index = mark
         if flushed != self.n_cmds or self._pending - pending < 64:
             return ""
@@ -151,7 +158,7 @@ class BF:
         self._buf.extend(b)
         self.n_cmds += len(b)
 
-    # ---------------- 基础 ----------------
+    # ---------------- Basics ----------------
     def raw(self, s: str) -> "BF":
         # raw() is the hottest primitive during stage1 lowering. In streaming
         # mode, append here directly so every tiny BF fragment avoids another
@@ -171,7 +178,7 @@ class BF:
         return self
 
     def at(self, p: int) -> "BF":
-        """把磁头移到绝对位置 p。"""
+        """Move the head to absolute position p."""
         if p < 0:
             raise BFError(f"磁头移到负地址 {p}")
         d = p - self.pos
@@ -214,12 +221,12 @@ class BF:
     def move(self, d: int) -> "BF":
         return self.at(self.pos + d)
 
-    # ---------------- 单元操作 ----------------
+    # ---------------- Cell operations ----------------
     def clear(self, p: int) -> "BF":
         return self.at(p).raw("[-]")
 
     def add(self, p: int, n: int) -> "BF":
-        """cell p += n（模 256；负数走 `-`）。"""
+        """cell p += n (mod 256; negative deltas emit `-`)."""
         if n == 0:
             return self
         self.at(p)
@@ -296,9 +303,9 @@ class BF:
     def output(self, p: int) -> "BF":
         return self.at(p).raw(".")
 
-    # ---------------- 数据移动 ----------------
+    # ---------------- Data movement ----------------
     def move_val(self, src: int, dst: int) -> "BF":
-        """破坏性移动：dst += src，src 归零。"""
+        """Destructive move: dst += src, src becomes 0."""
         if src == dst:
             return self
         self.at(src).raw("[")
@@ -308,10 +315,10 @@ class BF:
         return self
 
     def ncopy(self, src: int, dst: int, tmp: int) -> "BF":
-        """非破坏复制：dst += src，src 不变，tmp 归零。
+        """Non-destructive copy: dst += src, src unchanged, tmp ends at 0.
 
-        ⚠ 结束时 `tmp` 被清零。**绝不能把 `dst` 当 `tmp` 传进来**，
-        否则 `dst` 先被清掉 —— 这是本项目实际踩过的 bug。
+        `tmp` is cleared on exit; never pass `dst` as `tmp` (dst would be
+        cleared first). All three addresses must differ.
         """
         if src == dst or len({src, dst, tmp}) != 3:
             raise BFError("ncopy 需要三个不同地址")
@@ -327,7 +334,7 @@ class BF:
         return self
 
     def copy2(self, src: int, d1: int, d2: int) -> "BF":
-        """src 同时复制到 d1、d2，src 归零（三者必须不同）。"""
+        """Copy src to d1 and d2, clearing src (three distinct addresses)."""
         if len({src, d1, d2}) != 3:
             raise BFError("copy2 需要三个不同地址")
         self.at(src).raw("[")

@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tests/test_explain.py —— BF 编译解释 HTML（compiler.py --explain）测试。
+"""Tests for the BF compilation explain HTML report (compiler.py --explain).
 
-验证：
-  1. --explain 生成的 HTML 自包含，内嵌模型可解析且满足映射不变量：
-     BF 片段连续覆盖全部 BF 字符、顶层分区按顺序覆盖所有片段；
-  2. 每个片段的 BF 片段预览与实际生成的 .bf 文本逐字符一致，
-     折叠（流式压缩）与非折叠（未压缩文本）路径得到相同的模型；
-  3. 汇编指令语义描述覆盖生成代码中的指令，函数分布与地址一致；
-  4. --explain 不运行程序、默认输出命名、--explain-out 覆盖与选项报错。
+Covers:
+  1. self-contained HTML with a parseable model satisfying mapping invariants;
+  2. BF previews match the generated .bf text, folded and unfolded paths agree;
+  3. instruction descriptions cover generated code and function addresses match;
+  4. --explain does not run the program; default naming, --explain-out, errors.
 """
 
 import json
@@ -185,7 +183,7 @@ class ExplainTests(unittest.TestCase):
             out = d / "prog.bfc"
             r = self._compile(["--explain", "--explain-out", str(d / "custom.html"),
                                "-o", str(out)])
-            # 未指定 --run：标准输出只有编译产物路径，不执行程序
+            # Without --run: stdout is only the output path, no execution.
             self.assertEqual(r.stdout.decode("utf-8", "replace").strip(), str(out))
             self.assertTrue((d / "custom.html").exists())
             self.assertFalse((d / "prog_explain.html").exists())

@@ -1,26 +1,29 @@
-/* float_bits.c —— IEEE 754 位布局、浮点变量内存读写与符号位取反。
+/* float_bits.c -- IEEE 754 bit layout, floating-point variable memory access,
+ * and sign-bit negation.
  *
- * 不做运行期算术/比较/转换：volatile 变量保证真正读写内存，取负只需翻转
- * 符号位，不依赖 libgcc 软浮点辅助函数。double 按小端序先输出低 32 位。
+ * No runtime arithmetic/comparison/conversion: volatile variables force real
+ * memory reads/writes, and negation only flips the sign bit, so no libgcc
+ * soft-float helper is needed. double prints its low 32 bits first
+ * (little-endian).
  *
- * 期望输出：
+ * Expected output:
  *   3fc00000          1.5f
  *   00000000          0.0f
  *   80000000          -0.0f
  *   3dcccccd          0.1f
  *   3dcccccd          (float)0.1
- *   00000001          最小正次正规 float
- *   80000001          -最小正次正规 float
- *   7f7fffff          最大有限 float
+ *   00000001          smallest positive subnormal float
+ *   80000001          -smallest positive subnormal float
+ *   7f7fffff          largest finite float
  *   7f800000          +Inf
  *   7fc00000          quiet NaN
- *   3e800000          .data 中的 0.25f
- *   bfc00000          volatile 1.5f 运行期取负
+ *   3e800000          0.25f in .data
+ *   bfc00000          runtime negation of volatile 1.5f
  *   9999999a 3fb99999 double 0.1
  *   00000000 80000000 double -0.0
- *   00000001 00000000 最小正次正规 double
- *   ffffffff 7fefffff 最大有限 double
- *   00000000 bff80000 volatile 1.5 运行期取负
+ *   00000001 00000000 smallest positive subnormal double
+ *   ffffffff 7fefffff largest finite double
+ *   00000000 bff80000 runtime negation of volatile 1.5
  */
 #include "vm_stdio.h"
 

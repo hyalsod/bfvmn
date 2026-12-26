@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""asm_heatmap.py —— 汇编指令级代码热力映射与 HTML 报告生成。
+"""ASM-instruction-level code heatmap and HTML report.
 
-利用编译链的确定性（同一份输入总是生成同一份 stage1 / BF），把
-``rv32i_to_s1`` 的行归属与 ``s1_to_bf`` 的 BF 字节区间合并，得到：
-
-    BF 指令区间 [start, end)  <->  汇编指令（RV32I 地址 / .s 行）
-
-再由 ``bfr --heatmap-region-map/--heatmap-region-data`` 按区间聚合
-逐字符执行次数，最后生成自包含的 ``report.html``：
-
-* 左侧按地址列出汇编指令、热力（BF 步数）、占比、生成代码长度与均次；
-* 右侧用 canvas 画出 BF 代码热力缩略图（按自动近似正方形网格布局），
-  点击汇编指令或悬停/点击热力图，可互相对应到具体的 BF 区间与行列坐标；
-* 编译器生成的调度守卫、动态访存服务、系统调用引擎等开销区域单独列出。
+Uses pipeline determinism (same input -> same stage1/BF) to merge
+rv32i_to_s1 line ownership with s1_to_bf BF byte ranges, mapping each BF
+range [start, end) to an assembly instruction (RV32I address / .s line).
+bfr --heatmap-region-map/--heatmap-region-data aggregates per-character
+counts per range; write_report emits a self-contained report.html.
 """
 
 from __future__ import annotations
@@ -72,12 +65,12 @@ def _find_insn(addr: int, instructions: list[dict], starts: list[int]) -> int | 
 
 def build_mapping(segments, total_bf: int, instructions: list[dict],
                   symbols: dict, sections: dict | None = None):
-    """把 BF 片段归属映射成区域。
+    """Map BF segment owners to regions.
 
-    返回 ``(map_entries, regions, rows)``：
-      map_entries: [(start, end, region_id)]，按 BF 次序、恰好覆盖 [0,total_bf)
-      regions   : 每个区域的元数据（不含 exec）
-      rows      : 与 instructions 一一对应的汇编行（region_id 可能为 None）
+    Returns ``(map_entries, regions, rows)``:
+      map_entries: [(start, end, region_id)] in BF order, covering [0, total_bf)
+      regions   : per-region metadata (without exec)
+      rows      : assembly rows matching instructions (region_id may be None)
     """
     instructions = sorted(instructions or [], key=lambda x: (int(x["addr"]), int(x.get("line", 0))))
     starts = _insn_lookup_table(instructions)
@@ -249,7 +242,7 @@ def read_region_counts(path: Path) -> tuple[dict[int, int], int | None]:
 def build_model(source: Path, program: Path, entry: str | None, bf_commands: int,
                 stats: dict, rows: list[dict], regions: list[dict],
                 counts: dict[int, int]) -> dict:
-    """附加执行计数，生成报告模型（可序列化为 JSON）。"""
+    """Attach execution counts and build the JSON-serializable report model."""
     for reg in regions:
         reg["exec"] = int(counts.get(reg["id"], 0))
         reg["avg"] = (reg["exec"] / reg["chars"]) if reg["chars"] else 0.0
@@ -589,7 +582,7 @@ canvas#heatCanvas{display:block;width:100%;height:auto;aspect-ratio:1/1;border-r
   function heatExecT(v){ return v > 0 ? Math.log1p(v) / logMaxExec : 0; }
   function heatAvgT(v){ return v > 0 ? Math.log1p(v) / logMaxAvg : 0; }
 
-  // ---- 顶部信息 ----
+  // ---- Header info ----
   const st = D.stats || {};
   document.getElementById('meta').innerHTML =
     '<span>源文件 <code>' + esc(D.source) + '</code></span>' +
@@ -615,7 +608,7 @@ canvas#heatCanvas{display:block;width:100%;height:auto;aspect-ratio:1/1;border-r
     '<div class="card"><div class="k">' + esc(c[0]) + '</div><div class="v">' + esc(c[1]) +
     '</div><div class="s" title="' + esc(c[2]) + '">' + esc(c[2]) + '</div></div>').join('');
 
-  // ---- 区域索引 + 扁平区间表 ----
+  // ---- Region index + flat range table ----
   const regionById = new Map();
   const flat = [];
   function addFlat(s, e, rid){
@@ -663,7 +656,7 @@ canvas#heatCanvas{display:block;width:100%;height:auto;aspect-ratio:1/1;border-r
     'BF 指令按每行 ' + fmt(W) + ' 格（自动近似正方形）排列；颜色为区域平均每字符执行次数的 log 归一化。' +
     ' 悬停查看所在汇编指令，点击可锁定高亮，左侧点击指令也会在此标出对应 BF 区间。';
 
-  // ---- 列表渲染 ----
+  // ---- List rendering ----
   const state = {query:'', sort:'addr', hideZero:false, selected:null, selectedReg:null};
   const listEl = document.getElementById('asmList');
   const listCount = document.getElementById('listCount');
@@ -721,7 +714,7 @@ canvas#heatCanvas{display:block;width:100%;height:auto;aspect-ratio:1/1;border-r
     if (el) el.scrollIntoView({block:'nearest'});
   }
 
-  // ---- 画布：BF 热力缩略图 ----
+  // ---- Canvas: BF heatmap thumbnail ----
   const canvas = document.getElementById('heatCanvas');
   const ctx = canvas.getContext('2d', {willReadFrequently:true});
   const S = canvas.width;
@@ -859,7 +852,7 @@ canvas#heatCanvas{display:block;width:100%;height:auto;aspect-ratio:1/1;border-r
     selectSelection(reg.sel, true);
   });
 
-  // ---- 详情与选择 ----
+  // ---- Details and selection ----
   function coordOf(idx){
     return {row: Math.floor(idx / W), col: idx % W};
   }
@@ -942,7 +935,7 @@ canvas#heatCanvas{display:block;width:100%;height:auto;aspect-ratio:1/1;border-r
     selectSelection(row.getAttribute('data-sel'), false);
   });
 
-  // ---- 开销区域表 ----
+  // ---- Overhead region table ----
   function kindLabel(k){
     return ({init:'初始化', dispatch:'调度', guard:'基本块守卫', mem_load:'动态读服务',
       mem_store:'动态写服务', linux_service:'系统调用', other:'其他'})[k] || k;
@@ -978,7 +971,7 @@ canvas#heatCanvas{display:block;width:100%;height:auto;aspect-ratio:1/1;border-r
     selectSelection(tr.getAttribute('data-sel'), false);
   });
 
-  // ---- 交互绑定 ----
+  // ---- Interaction bindings ----
   const searchEl = document.getElementById('search');
   searchEl.addEventListener('input', () => {
     state.query = searchEl.value;

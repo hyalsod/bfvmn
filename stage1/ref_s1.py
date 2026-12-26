@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stage1/ref_s1.py —— stage1（三磁带 32 位 BF + 字级扩展）的 Python 参考解释器。
+"""stage1/ref_s1.py — Python reference interpreter for stage1 (three-tape 32-bit BF + word-level extensions).
 
-用途：**对拍基准**。`s1_to_bf.py` 把 stage1 程序翻译成 stage0 标准 BF，
-翻译得对不对，靠这个解释器与 stage0 解释器的输出/磁带状态逐字节比对来判定。
+Purpose: **differential-testing baseline**. `s1_to_bf.py` translates stage1 programs
+into stage0 standard BF; whether the translation is correct is decided by byte-for-byte
+comparison of output and tape state between this interpreter and the stage0 interpreter.
 
-严格按 `stage1/SPEC.md` 实现。任何与 SPEC 不一致的地方以 SPEC 为准并修这里。
+Implemented strictly according to `stage1/SPEC.md`. Wherever this differs from the
+SPEC, the SPEC is authoritative and this file is fixed.
 
-用法：
+Usage:
     python stage1/ref_s1.py prog.s1 [--input FILE] [--limit N]
                                     [--dump TAPE:LO:HI] [--trace]
 
-作为模块：
+As a module:
     from ref_s1 import run
     r = run(source, input_bytes=b"")   # -> Result(out, steps, tapes, ptrs)
 """
@@ -24,13 +26,13 @@ import re
 
 MASK32 = 0xFFFFFFFF
 
-# 带「#立即数」或「@绝对下标」后缀的操作符（§2 §4）
+# Operators with a "#immediate" or "@absolute index" suffix (§2 §4)
 _IMM_OPS = set("kabAOXMDEGHILJ")
-# 支持操作数形态的指令（含二元 + 传送）
+# Instructions that support operand forms (binary operations + transfers)
 _OPERAND_OPS = _IMM_OPS | set("qr&|^*duestcwxfF")
-# 带「=字节下标」后缀的操作符（§5）
+# Operators with a "=byte index" suffix (§5)
 _LANE_OPS = set("pP")
-# 普通一字指令的操作符（§1.1 §3）
+# Operators for plain single-tape instructions (§1.1 §3)
 _PLAIN_OPS = set("+-<>[]{}.,qr&|^*duest~ghinzcwx")
 _WORD_DATA = re.compile(r"Y([123])@([0-9]+):([0-9a-fA-F]+)")
 
@@ -43,16 +45,17 @@ class S1Error(Exception):
 class Ins:
     op: str
     tape: int            # 0,1,2
-    arg: object = None   # 立即数 / 字节下标 / 绝对下标
-    form: str = "adj"    # "adj" 邻接 | "imm" 立即数 | "abs" 绝对下标
-    pos: int = 0         # 行号
-    match: int = -1      # [ ] 配对
+    arg: object = None   # immediate / byte index / absolute index
+    form: str = "adj"    # "adj" adjacent | "imm" immediate | "abs" absolute index
+    pos: int = 0         # line number
+    match: int = -1      # [ ] pairing
 
 
 def _read_literal(src: str, i: int, line: int) -> tuple[int, int]:
-    """读 `#` 之后的字面量：十进制（默认）、0x 十六进制、0b 二进制。
+    """Read the literal after `#`: decimal (default), 0x hex, or 0b binary.
 
-    返回 (值, 新下标)。十六进制和二进制值的截断或范围检查由调用方处理。
+    Returns (value, new index). Truncation or range checks for hex and binary values
+    are handled by the caller.
     """
     n = len(src)
     if i + 1 < n and src[i] == "0" and src[i + 1] in "xX":
@@ -88,7 +91,7 @@ def parse(src: str) -> list[Ins]:
         ch = src[i]
         if ch == "\n":
             line += 1; i += 1; continue
-        if ch == "#":                       # 行注释
+        if ch == "#":                       # line comment
             while i < n and src[i] != "\n":
                 i += 1
             continue
@@ -123,7 +126,7 @@ def parse(src: str) -> list[Ins]:
                 raise S1Error(f"第 {line} 行：{ch}{tape+1}= 后应为字节下标 0..3")
             ins.append(Ins(ch, tape, int(src[i]), "adj", line))
             i += 1
-        elif ch in _OPERAND_OPS:            # 支持 #立即数 / @绝对下标 / 邻接
+        elif ch in _OPERAND_OPS:            # supports #immediate / @absolute index / adjacent
             if i < n and src[i] == "#":
                 i += 1
                 val, i = _read_literal(src, i, line)
@@ -172,7 +175,8 @@ def _s32(v: int) -> int:
 
 def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
         tape0: int = 1 << 16, trace: bool = False) -> Result:
-    """执行 stage1 程序。limit>0 时超过该步数抛 S1Error（防跑飞）。"""
+    """Execute a stage1 program. With limit>0, exceeding that many steps raises
+    S1Error (guards against runaway execution)."""
     ins = parse(src)
     T = [[0] * tape0 for _ in range(3)]
     P = [0, 0, 0]
@@ -186,7 +190,7 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
         p = P[t]
         if p < 0:
             raise S1Error(f"步 {steps}：磁带{t+1} 指针 < 0")
-        if p + 1 >= len(T[t]):                       # 需要 P 和 P+1
+        if p + 1 >= len(T[t]):                       # need P and P+1
             T[t].extend([0] * max(len(T[t]), 64, p + 2 - len(T[t])))
         return p
 
@@ -198,7 +202,7 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
         if limit and steps > limit:
             raise S1Error(f"超过步数上限 {limit}")
 
-        # ---- §1.1 基础 ----
+        # ---- §1.1 basics ----
         if op == "+":
             p = cur(t); tp[p] = (tp[p] + 1) & MASK32
         elif op == "-":
@@ -228,10 +232,10 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
             ip += 1
             tp[p] = b & 0xFF
 
-        # ---- §3.1 二元，O 按 form 处理 ----
+        # ---- §3.1 binary, O handled according to form ----
         elif op in "qr&|^*duest":
             p = cur(t)
-            if it.form == "imm":                 # 立即数形态：直接算
+            if it.form == "imm":                 # immediate form: compute directly
                 h = it.arg
                 c = tp[p]
                 if op == "q":   tp[p] = (c + h) & MASK32
@@ -246,12 +250,12 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
                 elif op == "s": tp[p] = 1 if _s32(c) < _s32(h) else 0
                 elif op == "t": tp[p] = 1 if c < h else 0
             else:
-                if it.form == "abs":             # 绝对下标，O 不清零
+                if it.form == "abs":             # absolute index, O is not cleared
                     if it.arg >= len(tp):
                         tp.extend([0] * (max(it.arg + 1, len(tp)) - len(tp)))
                     oi = it.arg
                     clear_o = False
-                else:                            # 邻接，O 清零
+                else:                            # adjacent, O is cleared
                     oi = p + 1
                     clear_o = True
                 o = tp[oi]
@@ -269,7 +273,7 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
                 if clear_o:
                     tp[oi] = 0
 
-        # ---- §3.2 一元 ----
+        # ---- §3.2 unary ----
         elif op == "~":
             p = cur(t); tp[p] = (~tp[p]) & MASK32
         elif op == "g":
@@ -283,7 +287,7 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
         elif op == "z":
             p = cur(t); tp[p] = 0
 
-        # ---- §3.3 传送 ----
+        # ---- §3.3 transfers ----
         elif op == "c":
             p = cur(t)
             if it.form == "abs":
@@ -321,7 +325,7 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
             else:
                 tp[target] = tp[p + 1]
 
-        # ---- §4 立即数 ----
+        # ---- §4 immediates ----
         elif op in _IMM_OPS:
             p = cur(t)
             h = it.arg
@@ -343,11 +347,11 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
             elif op == "J": v = 1 if _s32(v) < _s32(h) else 0
             tp[p] = v & MASK32
 
-        # ---- §5 字节通道 ----
-        elif op == "p":                         # O = 第 j 字节
+        # ---- §5 byte lanes ----
+        elif op == "p":                         # O = byte j of C
             p = cur(t)
             tp[p + 1] = (tp[p] >> (8 * it.arg)) & 0xFF
-        elif op == "P":                         # C 的第 j 字节 = O 低字节
+        elif op == "P":                         # byte j of C = low byte of O
             p = cur(t)
             sh = 8 * it.arg
             tp[p] = ((tp[p] & (~(0xFF << sh) & MASK32))
@@ -368,7 +372,7 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 1
     path = argv[1]
-    inp = None  # CLI 默认从 stdin 按需读取，--input 指定文件时使用文件内容。
+    inp = None  # by default the CLI reads stdin on demand; --input uses the file contents.
     limit = 0
     trace = False
     dumps: list[str] = []

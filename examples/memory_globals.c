@@ -1,5 +1,5 @@
-/* 可写全局数据：库存从 .data 初始化，销量从 .bss 的零值开始。
- * 输入 A 到 D 选择商品；其他输入或 EOF 选择 B。
+/* Writable global data: stock is initialized from .data, while sold starts at
+ * zero in .bss. Input A to D selects the item; other input or EOF selects B.
  */
 #include "vm_stdio.h"
 

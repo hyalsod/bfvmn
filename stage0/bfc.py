@@ -1,34 +1,29 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stage0/bfc.py —— Brainfuck 压缩格式（.bfc）的编码器。
+"""Encoder for the Brainfuck compressed format (.bfc).
 
-格式（版本 0x04）：整份 BF 文本直接过一次 7-Zip 的 LZMA（LZMA1）。
+The file is a 24-byte little-endian header followed by a raw 7-Zip LZMA1
+stream (no `.7z` container and no 13-byte `.lzma` header):
 
-    文件头（24 字节）
-      'B' 'F' 'C' 0x04            魔数 + 版本
-      u32  reserved (=0)          保留
-      u64  original_bytes         解压后的 BF 文本字节数（LE）
-      5 字节 LZMA 属性             1 字节 (pb*5+lp)*9+lc + 4 字节小端字典大小
-      3 字节 reserved (=0)         保留
-    数据段
-      LZMA1 裸流（FORMAT_RAW + FILTER_LZMA1，没有 13 字节 .lzma 头，
-      带结束标记；原始长度由头部给）
+    offset 0   3 bytes  magic "BFC"
+    offset 3   1 byte   format version 0x04
+    offset 4   4 bytes  reserved (0)
+    offset 8   8 bytes  uncompressed BF byte count (u64)
+    offset 16  5 bytes  LZMA properties: 1 byte (pb*5+lp)*9+lc + 4-byte dict size
+    offset 21  3 bytes  reserved (0)
 
-压缩参数（preset 3，1 MiB 字典）：
+The stream is encoded with Python's standard `lzma` module using FORMAT_RAW
+and FILTER_LZMA1, preset 3, 1 MiB dictionary, with an end marker. Preset 3 is
+chosen for fast compression and a small memory footprint while still achieving
+a much better ratio than LZ4; the dictionary size is carried in the header, so
+the decoder does not depend on encoder settings. The decoder is the bundled
+7-Zip LZMA SDK (`LzmaDec.c` in stage0/lzma/), compiled into bfr by build.rs.
 
-  编码端用 Python 标准库 lzma，不需要安装任何第三方模块；解码端是随仓库
-  的 7-Zip LZMA SDK（stage0/lzma/，Public domain）。这里不套 .7z 归档容器：
-  bfc 永远是单个字节流，容器里的文件名/目录/CRC 等结构对执行没有意义。
-
-  为什么不用更高的 preset 6 / 8 MiB 字典：BF 文本有 76 MB 级，preset 6
-  的 BT4 匹配器要 2 秒左右、约 100 MB 内部状态，而 preset 3 + 1 MiB 字典
-  只要约 0.3 秒、约 10 MB，压缩率仍有 0.21%（LZ4 约 1.32%，体积小 6 倍
-  多）。对每次改代码都要跑的编译流程，时间和内存更值钱。字典大小写在头部
-  属性里，解码端不依赖编码时的选择。
-
-  `Compressor` 支持流式写入：编译器每生成 1 MiB BF 文本就喂一块进来，不
-  必先在内存里拼出完整的 76 MB 字符串/字节串。输出仍收集在内存里（压缩后
-  只有百 KB 级），全程不产生中间文件。
+The encoder accepts streaming input (the compiler feeds about 1 MiB of BF text
+at a time) and collects the compressed output in memory; the result is small
+enough to write once at the end. `verify()` decodes a `.bfc` and compares it
+with the original BF text. See README.md ("Compressed format .bfc") for
+properties and usage.
 """
 
 from __future__ import annotations
@@ -77,7 +72,7 @@ def _header(size: int, props: bytes) -> bytes:
 
 
 def _decode_filters(props: bytes) -> list[dict]:
-    """把头部 5 字节 LZMA 属性还原成 FILTER_LZMA1 参数。"""
+    """Restore FILTER_LZMA1 parameters from the 5-byte header properties."""
     if len(props) != PROPS_SIZE:
         raise ValueError("truncated LZMA properties")
     d = props[0]
@@ -100,7 +95,7 @@ def _decode_filters(props: bytes) -> list[dict]:
 
 
 class Compressor:
-    """流式 .bfc 编码器：`write()` 喂 BF 文本块，`finish()` 返回完整 .bfc。"""
+    """Streaming .bfc encoder: write() feeds BF text chunks, finish() returns the complete .bfc."""
 
     def __init__(self, preset: int = LZMA_PRESET,
                  dict_size: int = LZMA_DICT_SIZE):
@@ -128,26 +123,26 @@ class Compressor:
 
 def compress_bytes(data, preset: int = LZMA_PRESET,
                    dict_size: int = LZMA_DICT_SIZE) -> bytes:
-    """BF 文本 -> 完整 .bfc 字节串。全程内存操作。"""
+    """BF text -> complete .bfc bytes, all in memory."""
     comp = Compressor(preset, dict_size)
     comp.write(data)
     return comp.finish()
 
 
 def looks_like_bfc(blob: bytes) -> bool:
-    """按魔数 + 版本判断是不是 .bfc（不看扩展名）。"""
+    """Check magic and version to detect .bfc (extension-independent)."""
     return len(blob) >= HEADER_SIZE and blob[:4] == MAGIC + bytes([VERSION])
 
 
 def decode(blob: bytes) -> tuple[bytes, int]:
-    """把 .bfc 解回 BF 文本。返回 (文本, 指令总数)。供校验/测试用。"""
+    """Decode .bfc back to BF text. Returns (text, command count) for verification/tests."""
     if len(blob) < HEADER_SIZE or blob[:3] != MAGIC:
         raise ValueError("not a .bfc file")
     if blob[3] != VERSION:
         raise ValueError(f"unsupported .bfc version {blob[3]}")
     want = struct.unpack_from("<Q", blob, 8)[0]
 
-    # 空程序是合法的：与 bfr 一致，不解码数据段直接返回
+    # Empty programs are valid: like bfr, skip the payload and return directly
     if want == 0:
         return b"", 0
 
@@ -163,7 +158,7 @@ def decode(blob: bytes) -> tuple[bytes, int]:
 
 
 def compress_file(src: Path, dst: Path) -> tuple[int, int]:
-    """把 src(.bf) 压成 dst(.bfc)。返回 (原始字节数, 压缩后字节数)。"""
+    """Compress src (.bf) to dst (.bfc). Returns (raw bytes, compressed bytes)."""
     data = src.read_bytes()
     blob = compress_bytes(data)
     dst.write_bytes(blob)

@@ -1,27 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stage1/wordops.py —— 通用 32 位运算（两个**运行时**操作数）。
+"""General 32-bit word operations with two runtime operands.
 
-`bytebf.py` 只提供了「与编译期常量运算」的宏。编译 RV32I 时大量指令需要
-`dst = dst OP src`（两个操作数都是寄存器，即运行时值），所以需要这一层。
+bytebf.py covers operations against compile-time constants (adding a constant,
+static masks, shifts by constants). Lowering RV32I also needs
+`dst = dst OP src` where both operands are register values; this module
+implements those operations on the 4-byte representation:
 
-## 为什么通用运算比常量运算贵，但仍然可接受
+- byte comparison (`lt_var`) and copy helpers (`w_copy_keep`);
+- 32-bit add with carry (`w_add_var`);
+- shifts by a constant (`w_shl_const`, `w_shr_const`, `w_sar_const`);
+- unsigned high product (`w_mul_hi_var`) and division/remainder
+  (`w_divmod_var`);
+- internal helpers for single-bit shifts and halving used by the above.
 
-BF 的 cell 是 8 位（0..255）。任何「搬动一个值 v」的操作代价都是 O(v)，
-所以单字节运算的代价下界约 1000~5000 步。32 位 = 4 字节，一次通用加法
-约 40 000 步。这是 BF 表达力的物理下界，不是实现缺陷。
-
-## 精确的字节进位（本项目踩过坑）
-
-`a + b >= 256` 的判定**不能**简单用「结果 < 原值」：
-反例 `a = 0xFF, b = 0xFF, cin = 1` 时结果 `0xFF`，`0xFF < 0xFF` 为假，
-但确实溢出。正确做法是**拆成两步各自判进位**再相或：
-
-    carry1 = (a + b) < a          # 与「结果 < 原值」等价，对 b 单向成立
-    carry2 = (mid + cin) < mid
-    cout   = carry1 | carry2
-
-这个恒等式对任意 a、b ∈ 0..255 都成立（证明见下方注释）。
+All methods take explicit scratch cell lists `T`; the macro clears every cell
+it uses, so callers must not overlap live values with `T`. The exact scratch
+sizes are documented on each method. For the byte-carry rule and cost model
+see ../LOWERING.md.
 """
 
 from __future__ import annotations
@@ -32,9 +28,9 @@ NBYTES = 4
 
 
 class WordOpsMixin:
-    """混入 bytebf.ByteBF 使用。w 参数为 [b0,b1,b2,b3]（小端）。"""
+    """Mixin for bytebf.ByteBF; `w` is [b0,b1,b2,b3] (little-endian)."""
 
-    # ==================== 运行时字节比较 ====================
+    # ==================== Runtime byte compare ====================
     def lt_var(self, a: int, b: int, out: int, T: list[int]) -> "BF":
         """Compare two bytes, consuming temporary copies until one reaches zero."""
         assert out not in T and len(T) >= 4
@@ -67,18 +63,14 @@ class WordOpsMixin:
         self.clear(h)
         return self
 
-    # ==================== 32 位通用加 / 减 ====================
+    # ==================== 32-bit runtime add / subtract ====================
     def w_add_var(self, dst: list[int], src: list[int], T: list[int],
                   keep_src: bool = True) -> "BF":
-        """dst = (dst + src) mod 2^32。src 按 keep_src 决定是否保持。
+        """dst = (dst + src) mod 2^32; src preserved iff keep_src.
 
-        ## 进位证明
-        对 a、b ∈ 0..255，令 t = (a+b) mod 256。
-          - 若 a+b < 256：t = a+b > a（因 b ≥ 1）⇒ t < a 为假 ✓ 无进位
-          - 若 a+b ≥ 256：t = a+b-256。因 b ≤ 255 ⇒ t = a+b-256 ≤ a-1 < a
-            （b=0 时 a+b=a 不走此分支）⇒ t < a 为真 ✓ 有进位
-        所以 `carry = (t < a)` 在「加 b」这一步是精确的。
-        再单独对 cin 做一次同样的判定，两者相或即得总进位。
+        For bytes a, b, `t = (a+b) mod 256 < a` holds exactly when a+b
+        overflows (for b in 1..255); the cin addition is tested the same way
+        and both carries are OR-ed.
         """
         cin, old, copy, c1, c2, sp = T[:6]
         LT = T[7:11]
@@ -87,7 +79,7 @@ class WordOpsMixin:
         for j in range(NBYTES):
             a = dst[j]
             b = src[j]
-            # ---- 第一步：a += b，判 carry1 = (新 a < 旧 a) ----
+            # ---- Step 1: a += b, carry1 = (new a < old a) ----
             if j < NBYTES - 1:
                 self.clear(old)
                 self.ncopy(a, old, sp)
@@ -109,23 +101,23 @@ class WordOpsMixin:
                 self.loop(c2).dec(c2).setv(c1, 1).endloop(c2)
                 self.endloop(cin)
             self.move_val(c1, cin)
-        self.clear(cin)                     # 最高字节进位丢弃（模 2^32）
+        self.clear(cin)                     # drop carry out of the top byte (mod 2^32)
         for t in T:
             self.clear(t)
         return self
 
     def w_copy_keep(self, dst: list[int], src: list[int], T: list[int]) -> "BF":
-        """dst = src（src 保持）。"""
+        """dst = src (src preserved)."""
         for j in range(NBYTES):
             self.clear(dst[j])
             self.ncopy(src[j], dst[j], T[0])
         return self
 
-    # ==================== 常量移位 ====================
+    # ==================== Constant shifts ====================
     def w_shl_const(self, w: list[int], n: int, T: list[int]) -> "BF":
-        """w <<= n（n = 0..31），高位丢弃。字节通道下 = 字节内移位 + 跨字节搬位。
+        """w <<= n (n = 0..31), high bits discarded.
 
-        先移动完整字节，再处理剩余位。
+        Moves whole bytes first, then shifts the remaining bits.
         """
         whole, rest = divmod(n & 31, 8)
         if whole:
@@ -138,7 +130,7 @@ class WordOpsMixin:
         return self
 
     def w_shr_const(self, w: list[int], n: int, T: list[int]) -> "BF":
-        """w >>= n（逻辑右移）。"""
+        """w >>= n (logical right shift)."""
         whole, rest = divmod(n & 31, 8)
         if whole:
             for j in range(NBYTES):
@@ -150,62 +142,52 @@ class WordOpsMixin:
         return self
 
     def w_sar_const(self, w: list[int], n: int, T: list[int]) -> "BF":
-        """w >>= n（算术右移，保留符号）。"""
+        """w >>= n (arithmetic right shift, sign preserved)."""
         for _ in range(n & 31):
             self._shr1(w, T, arith=True)
         return self
 
     def _shl1(self, w: list[int], T: list[int]) -> "BF":
-        """左移 1 位：每个字节 = (byte * 2) & 0xFF，并加上低字节的最高位。
+        """Shift left by 1 bit: byte = (byte * 2) & 0xFF plus the previous MSB.
 
-        ## 关键 bug（实测踩过）
-        `b_add(w[j], w[j])` 想表达「自己加自己」，但 `b_add` 会**消耗源**，
-        而源与目标同格时生成的代码是 `[-+]` —— 净效果为 0，
-        于是 `]` 永远看到非零，**死循环**（实测 shl 跑到 20 亿步不终止）。
-
-        正确做法：先复制到临时格，再把副本加回自身。
+        b_add(w[j], w[j]) would consume its own source: source == destination
+        emits `[-+]`, a net zero that loops forever. Copy to a temp first.
         """
-        carry = T[0]        # 从低字节移出的最高位（0/1）
+        carry = T[0]        # MSB shifted out of the previous byte (0/1)
         msb = T[1]
-        dbl = T[2]          # 本字节的副本（用于 *2）
+        dbl = T[2]          # copy of this byte (for *2)
         self.clear(carry)
         for j in range(NBYTES):
-            self._byte_msb(w[j], msb, T)      # msb = w[j] 的最高位（0/1）
+            self._byte_msb(w[j], msb, T)      # msb = MSB of w[j] (0/1)
             # ---- w[j] = (w[j] * 2 + carry) mod 256 ----
             self.clear(dbl)
             self.ncopy(w[j], dbl, T[3])       # dbl = w[j]
             self.b_add(w[j], dbl)             # w[j] = w[j] + dbl = 2*w[j]
-            self.b_add(w[j], carry)           # 加上进位的 0/1（carry 被消耗）
+            self.b_add(w[j], carry)           # add the 0/1 carry (carry is consumed)
             self.clear(carry)
-            self.move_val(msb, carry)         # 本位最高位成为下一字节的进位
+            self.move_val(msb, carry)         # this MSB becomes the next byte's carry
         self.clear(carry)
         self.clear(msb)
         self.clear(dbl)
         return self
 
     def _shr1(self, w: list[int], T: list[int], arith: bool) -> "BF":
-        """右移 1 位。arith 时最高位由符号位填充。
+        """Shift right by 1 bit; arith fills the MSB with the sign bit.
 
-        ## 处理顺序（关键）
-        低字节要接收高字节移出的**最低位**，所以从高字节向低字节处理：
-            for j from 3 downto 0:
-                lsb_j = w[j] & 1                 # 先取（此时 w[j] 还没变）
-                w[j] = w[j] / 2 + carry_in * 128 # carry_in 来自 j+1
-                carry_out = lsb_j
-
-        ## 符号位必须**一开始就备份**
-        `w[3]` 在处理过程中会被修改，而 `sar` 最后要用原始的符号位填最高位。
-        所以先算 `sign`，并且用一个**不与 `_byte_msb` 内部临时格冲突**的格保存。
+        Bytes are processed high to low because each byte receives the LSB
+        shifted out of the next higher byte. The original sign bit is saved
+        up front (w[3] changes during shifting); `save` lives in T[10] to
+        avoid the T[5..9] cells used by _byte_msb/_byte_lsb.
         """
         cs = T[0]
         lsb = T[1]
         sign = T[2]
-        save = T[10]     # 专门保存符号位，避开 _byte_msb/_byte_lsb 用的 T[5..9]
+        save = T[10]     # holds the sign bit; avoids T[5..9] used by _byte_msb/_byte_lsb
         self.clear(cs)
         self.clear(save)
         if arith:
             self._byte_msb(w[NBYTES - 1], sign, T)
-            self.move_val(sign, save)               # save = 符号位
+            self.move_val(sign, save)               # save = sign bit
         for j in range(NBYTES - 1, -1, -1):
             self._div2(w[j], T, remainder=lsb)
             self.clear(T[3])
@@ -232,18 +214,15 @@ class WordOpsMixin:
         return self
 
     def _byte_msb(self, a: int, out: int, T: list[int]) -> "BF":
-        """out = a 的最高位（0/1）；a 保持。
-
-        用 ge_const(a, 128) 判定 —— 代价 O(256) 常数。
-        """
+        """out = MSB of a (0/1); a preserved. Uses ge_const(a, 128), O(256)."""
         self.ge_const(a, 128, out, [T[5], T[6], T[7], T[8]])
         return self
 
     def _byte_lsb(self, a: int, out: int, T: list[int]) -> "BF":
-        """out = a 的最低位（0/1）；a 保持。
+        """out = LSB of a (0/1); a preserved.
 
-        用「互补交换」：n 递减，同时交换 (p,q)（恰好一个为 1）。
-        递减 n 次后 p=1 ⟺ n 偶，故最低位 = q。
+        Complement-swap: decrement n while swapping (p, q), exactly one of
+        which is 1. After n decrements p == 1 iff n is even, so the LSB is q.
         """
         n, p, q, tmp = T[5], T[6], T[7], T[8]
         self.clear(n)
@@ -266,18 +245,11 @@ class WordOpsMixin:
         return self
 
     def _div2(self, a: int, T: list[int], remainder: int | None = None) -> "BF":
-        """a //= 2（就地）。O(a)，无分支。
+        """a //= 2 in place, O(a), branchless.
 
-        ## 为什么不用 `a[ a- a[ a- cnt+ ] ]`
-        那种写法看起来对，但内层 `a[ a- cnt+ ]` 会**把 a 一直减到 0**，
-        而不是只减一次 —— 实测 `div2(3)` 得到 2（应为 1）、`div2(200)` 得到 199。
-
-        ## 正确做法：奇偶交换
-        用两格 p、q 恒保持「恰好一个为 1」（初始 p=1,q=0）。每减 1 交换一次，
-        于是 **p==1 ⟺ 已减次数为偶数**。在「减完第 2k 次」时 p 恰好回到 1，
-        此时 cnt += 1，就把计数器变成了 floor(a/2)。
-
-            while a: a -= 1 ; swap(p,q) ; if p: cnt += 1
+        A nested `a[ a- a[ a- cnt+ ] ]` decrements a all the way to 0 in the
+        inner loop. Instead keep (p, q) with exactly one set: per decrement
+        swap them and increment cnt when p == 1 (even count of decrements).
         """
         work, flag, join, half, temp = T[5:10]
         if (flag, join) == (work + 1, work + 2):
@@ -303,7 +275,7 @@ class WordOpsMixin:
         self.move_val(p, tmp)
         self.move_val(q, p)
         self.move_val(tmp, q)
-        # if p: cnt += 1   （p 为 1 表示已减偶数次）
+        # if p: cnt += 1   (p == 1 means an even number of decrements so far)
         self.clear(tmp)
         self.ncopy(p, tmp, T[9])
         self.at(tmp).raw("[")

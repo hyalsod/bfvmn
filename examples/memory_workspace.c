@@ -1,5 +1,6 @@
-/* 使用超过默认栈容量的缓冲区。编译时设置 --ram-bytes 2048。
- * 读取最多 512 字节，再将缓冲区中的小写字母改成大写并输出。
+/* Uses a buffer larger than the default stack capacity. Set --ram-bytes 2048
+ * when compiling. Reads up to 512 bytes, converts lowercase letters in the
+ * buffer to uppercase, and prints the result.
  */
 #include "vm_stdio.h"
 

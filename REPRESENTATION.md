@@ -1,89 +1,89 @@
-# 32 位 cell 的表示：4 × 8bit 字节通道
+# 32-bit cell representation: 4 × 8-bit byte lanes
 
-stage1 的 cell 是 32 位，而 stage0 的 cell 是 8 位。如何用 8 位格子承载 32 位值，
-是整个项目性能的决定性选择。
+[简体中文](REPRESENTATION.zh.md)
 
-## 1. 采用方案：4 个 BF cell，每格一个字节
+stage1 cells are 32-bit while stage0 cells are 8-bit. How a 32-bit value is
+stored in 8-bit cells decides both generated code size and execution cost. This
+document describes the chosen layout and the reasoning behind it.
 
-把 32 位值存成 **4 个 BF cell（小端）**，每格装一个字节：
+## 1. Layout
+
+A 32-bit value is stored in 4 BF cells, little-endian, one byte per cell:
 
 ```
-字节 j（j = 0..3）= BF cell  addr(i, tape, j)
+byte j (j = 0..3) = BF cell at addr(i, tape, j)
 ```
 
-BF 的 cell 本身就是 8 位，**天然是 0..255 的数值容器**。把它当字节用，
-就直接借用了底层解释器的算术能力。
+A BF cell is already an 8-bit modulo-256 container, so byte-level arithmetic
+can use the interpreter's built-in `+` and `-` directly instead of building
+gates. The value is kept as four bytes at all times; no conversion between
+"packed" and "unpacked" forms is needed.
 
-### 1.1 各项运算的代价
+Each tape cell index `i` occupies a 64-cell slot:
 
-| 操作 | 实现 | 代价 |
+| Offset in slot | Cells | Use |
 | --- | --- | --- |
-| `+n` / `-n`（常量） | 直接 `+` / `-` | O(1) |
-| `C += O`（字节，模 256） | `O[- C+ ]` | O(1) |
-| `&` / `\|` / `^`（字节） | 逐位提取后重组 | O(256) 常数 |
-| 32 位加（带进位） | 4 字节 + 进位链 | O(4·256) 常数 |
-| 32 位乘 / 除 | 移位加法 | O(32·256) 常数 |
-| `pN=j` / `PN=j`（取 / 插字节） | 直接寻址 | O(1) |
-| `>` / `<` | 编译期记账，**不生成 BF** | O(0) |
+| 0..3 | 4 | tape 1 word at index `i` |
+| 4..7 | 4 | tape 2 word at index `i` |
+| 8..11 | 4 | tape 3 word at index `i` |
+| 12..47 | 36 | arithmetic / logic scratch (`SCRATCH_N = 36`) |
+| 48..63 | 16 | bounded indirect word access (`WALK`) |
 
-### 1.2 位运算的代价是可接受的常数
-
-字节通道下 `& | ^ ~` 和移位需要「逐位提取」，代价 O(256)。这是**常数**，
-与运行时数值和磁带位置都无关。实践中：
-
-- RV32I 的位运算指令（`and/or/xor/sll/srl/sra`）只占指令流的一小部分；
-- `add/sub/load/store/branch` 占绝大多数，它们在字节通道下都很便宜。
-
-### 1.3 摆放
+Address formulas (see `stage1/bytebf.py`):
 
 ```
-槽 i（每条磁带下标 i）：36 格
-    字节 0..3    = 32 位值的 4 个字节（小端）
-    格 4..35     = scratch（宏展开用的临时值）
+addr(i, tape t, byte j) = i * 64 + t * 4 + j
+scratch(i, s)           = i * 64 + 12 + s      (0 <= s < 36)
 ```
 
-三条磁带各有自己的槽区，指针在编译期已知。槽内 scratch 的分配约定见
-`LOWERING.md` §3.1。
+Keeping all three tapes' words and the scratch cells in the same slot means a
+single slot base is enough to address any operand, and the polyfill never needs
+to move between distant tape regions.
 
-## 2. 被否决的方案：位切片
+## 2. Costs
 
-另一种做法是把 32 位值存成 **32 个 0/1 格**（第 b 格 = 第 b 位）。
+All costs are compile-time constants; they do not depend on runtime values or
+tape position.
 
-它确实做到了「与磁带位置无关的 O(1)」：`& | ^ ~` 每 bit 一个门，
-常量移位只是重映射 bit 地址。但**常数是灾难** —— 它把每一次位运算都展开成
-显式 BF 门电路，等于主动放弃解释器自带的 8 位算术能力。
-
-实测（同一台机器、同一个 `bfr`）：
-
-| 操作 | 位切片 | 字节通道 |
+| Operation | Implementation | Cost |
 | --- | --- | --- |
-| `set_word`（32 位常量） | 279 字符 / 215 步 | — |
-| `add_const`（32 位加常量） | **256 558 字符 / 207 061 步** | 约 4 468 字符 / 约 16 000 步 |
-| `add_words`（32 位加） | **389 520 字符 / 249 274 步** | — |
-| `and_word`（32 位与） | **150 218 字符 / 106 984 步** | — |
+| `+n` / `-n` (constant) | direct `+` / `-` | O(1) |
+| byte `C += O` (mod 256) | `O[- C+ ]` | O(1) |
+| byte `&` / `\|` / `^` | bit decomposition and recombination | O(256) constant |
+| 32-bit add with carry | 4 byte adds plus carry chain | O(4·256) constant |
+| 32-bit multiply / divide | shift-add / restoring division | O(32·256) constant |
+| `pN=j` / `PN=j` | direct byte addressing | O(1) |
+| `>N` / `<N` | compile-time pointer bookkeeping, no BF emitted | O(0) |
 
-一个 RV32I 程序动辄数万条指令，每条至少一次 32 位运算：
-`30 000 × 250 KB ≈ 7.5 GB` BF 源码。不可交付。
+Bitwise operations need bit decomposition because BF has no bitwise
+instructions: each byte is split into 8 one-bit cells, the operation is applied
+bit by bit, and the result is recombined. The cost is a constant O(256) per
+byte, independent of the values involved. In typical RV32I code, bitwise and
+shift instructions are a small fraction of the instruction stream; arithmetic,
+loads, stores and branches dominate, and those are cheap in this
+representation.
 
-字节通道小 **57 倍**、快 **13 倍**。
+## 3. Why not bit-slicing
 
-### 2.1 为什么位切片这么贵
+Storing a 32-bit value as 32 cells of 0/1 (one cell per bit) also gives
+position-independent O(1) access, and bitwise operations become small gate
+sequences. The problem is code size: every operation expands into explicit BF
+gate logic, discarding the interpreter's built-in 8-bit arithmetic. A 32-bit
+add with a constant becomes hundreds of kilobytes of BF source instead of a few
+kilobytes. For a program with tens of thousands of RV32I instructions, that
+difference would turn a few megabytes of Brainfuck into gigabytes.
 
-`bit_xor` 一个门就要 626 字符。32 位一次加法要「32 个全加器 × 每个约 6 个门 ×
-每门几百字符」≈ 25 万字符。
+The byte-lane representation keeps generated programs small while still
+allowing static addressing. For example, the current `w_add_const` macro for a
+32-bit constant generates a few thousand BF characters, whereas a bit-sliced
+adder needs roughly two orders of magnitude more.
 
-## 3. 结论
+## 4. Byte-lane instructions and the polyfill
 
-| 方案 | 位置无关 | 32 位加代价 | 交付可行性 |
-| --- | --- | --- | --- |
-| 字节通道 4×8bit | ✅ | 约 5 000 步 / 约 1 KB | **采用** |
-| 位切片 | ✅ | 207 061 步 / 257 KB | 体积不可接受 |
-
-采用**字节通道**。
-
-向 SPEC 的映射：`pN=j` / `PN=j` 在字节通道下是**最自然的实现** ——
-就是直接访问第 j 个 cell，完全不需要额外展开。
-
-> 实现状态：`pN=j` / `PN=j` 是 SPEC 的正式语义，`stage1/ref_s1.py` 已实现；
-> polyfill `stage1/s1_to_bf.py` 尚未实现这两条，遇到会显式报错。
-> stage2 生成的代码不使用它们（字节通道是内部表示），见 `LIMITATIONS.md`。
+The byte-lane instructions `pN=j` / `PN=j` map directly to the four cells of a
+slot: `pN=j` extracts byte `j` into the adjacent operand cell, and `PN=j`
+inserts the low byte of the operand into byte `j` of the current cell. They are
+part of [stage1/SPEC.md](stage1/SPEC.md) and implemented by
+`stage1/ref_s1.py`. The polyfill `stage1/s1_to_bf.py` reports them as
+unimplemented because stage2 does not emit them; the polyfill uses the byte
+layout internally, so the upper layer never needs to address bytes directly.

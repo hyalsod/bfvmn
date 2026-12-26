@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tests/test_bfc.py —— .bfc 压缩格式（7-Zip LZMA）的往返与执行一致性测试。
+"""Round-trip and execution tests for the .bfc format (7-Zip LZMA).
 
-验证四件事：
-  1. 编码/解码往返无损（逐字节一致）；
-  2. bfr 执行 .bfc 与执行 .bf 的统计与输出完全相同；
-  3. 损坏/截断的 .bfc 会被明确报错，而不是被误判成程序本身写错；
-  4. 压缩确实显著减小体积，且足够快（防止有人把压缩改坏了还「测试通过」）。
+Covers:
+  1. lossless encode/decode round-trip, including streaming;
+  2. .bfc execution matches .bf stats and output;
+  3. corrupt or truncated .bfc files report corruption errors;
+  4. compression ratio and speed stay within bounds.
 """
 
 import json
@@ -27,14 +27,14 @@ BFR = ROOT / "build" / "bfr.exe"
 
 
 def ensure_runner() -> Path:
-    """确保 bfr.exe 存在且不比源码旧。"""
+    """Ensure bfr.exe exists and is not older than its sources."""
     sys.path.insert(0, str(ROOT / "stage0"))
     import build as bfbuild
     return bfbuild.ensure(BFR)
 
 
 def run_stats(program: Path, inp: bytes = b"", limit="3000000000") -> dict:
-    """跑一次，返回 --stats-json 的解析结果。"""
+    """Run once and return the parsed --stats-json output."""
     runner = ensure_runner()
     with tempfile.TemporaryDirectory() as td:
         ip = Path(td) / "in.bin"
@@ -53,7 +53,7 @@ def run_stats(program: Path, inp: bytes = b"", limit="3000000000") -> dict:
         return st
 
 
-# 各种形态的 BF 程序：覆盖长游程、注释、EOF、读写、空程序
+# BF programs of various shapes: long runs, comments, EOF, I/O, empty program
 PROGRAMS = {
     "hello": "++++++++[>++++[>++>+++>+++>+<<<<-]>+>+>->>+[<]<-]>>."
              ">---.+++++++..+++.>>.<-.<.+++.------.--------.>>+.>++.",
@@ -71,7 +71,7 @@ PROGRAMS = {
 
 class TestBfcRoundTrip(unittest.TestCase):
     def test_roundtrip_all(self):
-        """编码再解码，必须逐字节一致；流式分块写入也要一致。"""
+        """Encode/decode must be byte-identical, including chunked streaming."""
         for name, src in PROGRAMS.items():
             with self.subTest(prog=name):
                 raw = src.encode("utf-8")
@@ -81,7 +81,7 @@ class TestBfcRoundTrip(unittest.TestCase):
                 want = sum(1 for b in raw if b in bfc.CMDS)
                 self.assertEqual(cmds, want)
 
-                # 流式编码器（编译器 [4/4] 走这条路）分小块喂入
+                # Stream the encoder (used by compiler stage [4/4]) in small chunks.
                 stream = bfc.Compressor()
                 for i in range(0, len(raw), 7):
                     stream.write(raw[i:i + 7])
@@ -91,7 +91,7 @@ class TestBfcRoundTrip(unittest.TestCase):
                 self.assertEqual(cmds2, want)
 
     def test_header_layout(self):
-        """文件头：魔数、版本、保留位、原始长度、LZMA 属性。"""
+        """Header layout: magic, version, reserved bytes, raw length, LZMA props."""
         raw = b"+++[>+<-]" * 100
         blob = bfc.compress_bytes(raw)
         self.assertEqual(blob[:3], b"BFC")
@@ -99,22 +99,22 @@ class TestBfcRoundTrip(unittest.TestCase):
         self.assertEqual(blob[3], 0x04)
         self.assertEqual(blob[4:8], b"\x00" * 4)
         self.assertEqual(struct.unpack("<Q", blob[8:16])[0], len(raw))
-        # LZMA 属性：lc=3 lp=0 pb=2 -> (2*5+0)*9+3 = 0x5D；字典 1 MiB
+        # LZMA props: lc=3 lp=0 pb=2 -> (2*5+0)*9+3 = 0x5D; 1 MiB dictionary
         self.assertEqual(blob[16], 0x5D)
         self.assertEqual(struct.unpack("<I", blob[17:21])[0], 1 << 20)
         self.assertEqual(blob[21:24], b"\x00" * 3)
         self.assertEqual(bfc.HEADER_SIZE, 24)
 
     def test_compresses_well(self):
-        """真实 BF 的冗余极高，必须压得下来（防止改坏压缩还绿着）。"""
+        """Real BF programs are highly redundant and must compress well."""
         raw = ("+>" * 5000 + "[-]" + "<" * 5000).encode()
         blob = bfc.compress_bytes(raw)
         self.assertLess(len(blob), len(raw) // 20,
                         f"压缩率异常: {len(raw)} -> {len(blob)}")
 
     def test_fast_enough(self):
-        """压缩必须快 —— 之前那版 RLE 要 18 秒，这里划一条底线。"""
-        raw = (b"+>-<." * 200000)      # 1.2 MB 真实冗余度偏低的输入
+        """Compression must stay fast."""
+        raw = (b"+>-<." * 200000)      # 1.2 MB with low redundancy
         t = time.perf_counter()
         bfc.compress_bytes(raw)
         dt = time.perf_counter() - t
@@ -124,7 +124,7 @@ class TestBfcRoundTrip(unittest.TestCase):
         self.assertFalse(bfc.looks_like_bfc(b"NOTBFC" + b"\x00" * 40))
         with self.assertRaises(ValueError):
             bfc.decode(b"XXXX" + b"\x00" * 40)
-        # 旧版 LZ4 的 0x03 文件不再被当作 .bfc
+        # Version 0x03 files are not treated as .bfc.
         old = bytearray(bfc.compress_bytes(b"+++[>+<-]."))
         old[3] = 0x03
         self.assertFalse(bfc.looks_like_bfc(bytes(old)))
@@ -159,7 +159,7 @@ class TestBfcExecutes(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn(b"corrupt .bfc", result.stderr)
 
-    """bfr 执行 .bfc 与执行 .bf 必须完全等价。"""
+    """Executing a .bfc with bfr must be fully equivalent to executing a .bf."""
 
     def _compare(self, name: str, src: str):
         with tempfile.TemporaryDirectory() as td:
@@ -172,7 +172,7 @@ class TestBfcExecutes(unittest.TestCase):
             a = run_stats(bf)
             b = run_stats(bfc_path)
 
-            # 步数是「程序的工作量」，必须与压缩无关
+            # Steps measure program work and must not depend on compression.
             self.assertEqual(b["steps"], a["steps"], f"{name}: 步数不一致")
             self.assertEqual(b["dispatched_ops"], a["dispatched_ops"],
                              f"{name}: 派发数不一致")
@@ -191,7 +191,7 @@ class TestBfcExecutes(unittest.TestCase):
                 self._compare(name, src)
 
     def test_check_mode_on_bfc(self):
-        """--check 对 .bfc 同样可用。"""
+        """--check works on .bfc files too."""
         runner = ensure_runner()
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "x.bfc"
@@ -203,12 +203,12 @@ class TestBfcExecutes(unittest.TestCase):
                           .replace("\r", ""))
 
     def test_corrupt_bfc_reports_corruption(self):
-        """损坏的 .bfc 应报「损坏」，而不是被误报成「括号不配对」。"""
+        """A corrupt .bfc reports corruption, not an unmatched-bracket error."""
         runner = ensure_runner()
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "t.bfc"
             blob = bfc.compress_bytes(b"+++[>+<-]." * 50)
-            p.write_bytes(blob[:-8])  # 砍掉 LZMA 尾部
+            p.write_bytes(blob[:-8])  # truncate the LZMA tail
             r = subprocess.run([str(runner), str(p)],
                                capture_output=True, timeout=60)
             self.assertNotEqual(r.returncode, 0)

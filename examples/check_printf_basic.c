@@ -1,5 +1,6 @@
-/* check_printf_basic.c —— 最小精简 printf 自检：无参数、单 %s、%c、%%。
- * 期望输出：
+/* check_printf_basic.c -- minimal reduced printf self-test: no arguments,
+ * a single %s, %c, and %%.
+ * Expected output:
  *   A
  *   B
  *   C

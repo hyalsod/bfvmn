@@ -1,7 +1,7 @@
-/* boundary_stack.c —— 栈容量边界：递归深度由输入字符 '0'..'9' 决定。
- * 每层 sumto 栈帧约 32 字节；默认 256 字节工作区下深度 1..4 可计算结果，
- * 深度 5 起超出栈容量后会破坏运行状态（需自己加 --max-steps 或换大 RAM）。
- * 例：printf '4' | python compiler.py examples/boundary_stack.c --entry main_ --run
+/* boundary_stack.c - stack capacity boundary: recursion depth from input '0'..'9'.
+ * Each sumto frame is ~32 bytes; default 256-byte workspace handles depths 1..4.
+ * Depth 5+ overflows the stack and corrupts state (use --max-steps or larger RAM).
+ * Example: printf '4' | python compiler.py examples/boundary_stack.c --entry main_ --run
  */
 #include "vm_stdio.h"
 

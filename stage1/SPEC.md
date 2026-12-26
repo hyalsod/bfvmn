@@ -1,73 +1,104 @@
-# stage1 规范 v2（三磁带 32 位 Brainfuck + 字级扩展）
+# stage1 specification (three-tape 32-bit Brainfuck with word operations)
 
-本文件是 stage1 的**权威规范**。实现（Python 参考解释器 `ref_s1.py`、
-到 stage0 的 polyfill `s1_to_bf.py`）必须严格符合本文件。
+[简体中文](SPEC.zh.md)
 
-## 1. 基础模型
+This file is the authoritative specification for stage1. Implementations
+(`ref_s1.py`, `s1_to_bf.py`) must follow it.
 
-- **三条磁带** `1` `2` `3`，每条有独立数据指针 `P1 P2 P3`，初始指向 0。
-- 每个 cell 是 **32 位无符号整数**，模 `2^32` 环绕。
-- 所有 cell 初值 0。指针不得为负（`<N` 在 0 处为未定义行为 / 运行期错误）。
-- 指令写作「操作符 + 磁带号」，如 `+1` `>3` `[2`。
-- `.N` 输出当前 cell 的**最低字节**；`,N` 读一字节写入最低字节、高 24 位清零。
+## 1. Base model
 
-### 1.1 基础指令（v1 兼容，必须全部支持）
+- Three tapes `1` `2` `3`, each with its own data pointer `P1 P2 P3`, initially 0.
+- Each cell is a 32-bit unsigned integer, wrapping modulo `2^32`.
+- All cells start at 0. Pointers must not be negative (`<N` at 0 is an error).
+- Instructions are written as operator + tape number, e.g. `+1`, `>3`, `[2`.
+- `.N` outputs the low byte of the current cell. `,N` reads one byte into the low
+  byte and clears the upper 24 bits (EOF reads 0).
 
-| 指令 | 语义 |
+### 1.1 Base instructions
+
+| Instruction | Semantics |
 | --- | --- |
 | `+N` | `C += 1 (mod 2^32)` |
 | `-N` | `C -= 1 (mod 2^32)` |
 | `>N` | `P += 1` |
-| `<N` | `P -= 1`（`P==0` 时错误） |
-| `>N#k` / `<N#k` | 向右 / 向左移动 `k` 格（`k` 为 32 位无符号字面量，结果不得为负） |
-| `[N` | `C == 0` 则跳到匹配的 `]N` 之后 |
-| `]N` | `C != 0` 则跳回匹配的 `[N` 之后 |
-| `{N` / `}N` | 与 `[N` / `]N` 相同，仅用 `C` 的低字节判断 |
-| `.N` | 输出 `C & 0xFF` |
-| `,N` | `C = 读入字节`（EOF 为 0） |
+| `<N` | `P -= 1` (error when `P == 0`) |
+| `>N#k` / `<N#k` | move right/left by `k` cells (`k` is a 32-bit unsigned literal; result must not be negative) |
+| `[N` | if `C == 0`, jump past the matching `]N` |
+| `]N` | if `C != 0`, jump back to just after the matching `[N` |
+| `{N` / `}N` | like `[N` / `]N` but test only the low byte of `C` |
+| `.N` | output `C & 0xFF` |
+| `,N` | `C = input byte` (EOF = 0) |
 
-带格数的移动仍是一条 stage1 指令。到 stage0 的翻译只更新编译期磁头位置。
+A counted move is still one stage1 instruction. Translation to stage0 only
+updates the compile-time head position.
 
-`YN@k:hex` 将连续的十六进制字节按小端 32 位字写入磁带 `N`，从单元 `k` 开始。数据长度必须是四字节的倍数，磁头不移动。
+`YN@k:hex` writes consecutive hex bytes as little-endian 32-bit words into tape
+`N` starting at cell `k`. The data length must be a multiple of 4 bytes. The
+head does not move.
 
-## 2. 双操作数约定与三种操作数形态
+A small example:
 
-记号：当前 cell `C = tape_N[P_N]`。
+```
++1+1+1          tape 1 cell 0 = 3
+>1+1+1          move to tape 1 cell 1 and increment it twice
+[1  ...  ]1     loop while tape 1 cell 0 is nonzero
+Y2@0:78563412   tape 2 cell 0 = 0x12345678 (little-endian)
+```
 
-每条「带操作数」的指令（§3.1 二元、§4 立即数族、§5 字节通道写入）都有
-**三种操作数形态**，语法上互斥、语义正交：
+## 2. Operands and three operand forms
 
-| 形态 | 语法 | 操作数 O 来源 |
+Notation: current cell `C = tape_N[P_N]`.
+
+Every operand-taking instruction (binary operations in §3.1, immediate family
+in §4, and the `c`/`w` transfers in §3.3) has three mutually exclusive forms:
+
+| Form | Syntax | Operand O |
 | --- | --- | --- |
-| **邻接** | `qN` | `O = tape_N[P_N + 1]` |
-| **立即数** | `qN#5` | `O` 是编译期常量 5 |
-| **绝对下标** | `qN@7` | `O = tape_N[7]`（编译期常量下标） |
+| Adjacent | `qN` | `O = tape_N[P_N + 1]` |
+| Immediate | `qN#5` | `O` is the compile-time constant 5 |
+| Absolute index | `qN@7` | `O = tape_N[7]` (compile-time constant index) |
 
-> 立即数形态的寻址规则见 §4；`@` 形态见上。三者都以磁带号为锚，
-> 因此语法无歧义：磁带号之后只可能是 `#`、`@` 或结束。
+Immediate addressing is described in §4. In all forms the tape number anchors
+the syntax: after the tape number only `#`, `@` or end of instruction can follow.
 
-> **`@` 形态是本规范的关键**。只有 `P+1` 邻接形态时，`acc += counter` 这类
-> 「两个任意单元」的运算根本无法表达（实测踩到）。而 `@k` 让编译器能把
-> 寄存器、累加器、临时值都放在**编译期已知**的固定地址上，于是所有运算都
-> 变成静态偏移访问 —— 对 polyfill 是 O(1)，对上层是「寄存器机器」。
+The `@` form is the key to static addressing: it lets the compiler place
+registers, accumulators and temporaries at fixed addresses known at compile
+time. All operations become static-offset accesses, O(1) for the polyfill and
+a register machine for the upper layer.
 
-三种形态的**副作用差异**必须记住：
+Side effects differ by form:
 
-| 形态 | 运算后 O 是否被清零 |
+| Form | Is O cleared after the operation? |
 | --- | --- |
-| `qN`（邻接） | **是**（SPEC 历史约定，保持兼容） |
-| `qN@k`（绝对下标） | **否**（这也是它的价值：可反复使用同一源单元） |
-| `qN#lit`（立即数） | 不适用 |
+| `qN` (adjacent) | Yes |
+| `qN@k` (absolute index) | No (the source can be reused) |
+| `qN#lit` (immediate) | Not applicable |
 
-### 2.1 一元与传送指令的操作数
-一元指令（`~ g h i n z`）只用 `C`，没有操作数形态。
-传送指令（`c w x`）只有邻接形态；`@k` 形态见 §3.3。
+For example, with `C = tape[P]` and `O = tape[P+1]`:
 
-## 3. 字级运算
+```
+q1          C = C + O; O becomes 0
+q1@7        C = C + tape[7]; tape[7] is unchanged
+q1#5        C = C + 5
+c1@7        C = tape[7] (absolute-index transfer)
+x1          swap C and tape[P+1]
+```
 
-### 3.1 二元，`O` 按 §2 的规则处理
+The adjacent form is useful when a value is produced right next to the
+accumulator (for example by an earlier `cN` or `wN`); the absolute form is used
+for named registers and temporaries that must survive repeated reads.
 
-| 指令 | 语义 |
+### 2.1 Unary and transfer operands
+
+Unary instructions (`~ g h i n z`) use only `C` and have no operand form.
+Transfers (`c w x`) have an adjacent form; `c`/`w` also have an absolute-index
+form (§3.3).
+
+## 3. Word operations
+
+### 3.1 Binary operations, `O` handled by §2
+
+| Instruction | Semantics |
 | --- | --- |
 | `qN` | `C = C + O` |
 | `rN` | `C = C - O` |
@@ -75,63 +106,64 @@
 | `\|N` | `C = C \| O` |
 | `^N` | `C = C ^ O` |
 | `*N` | `C = (C * O) mod 2^32` |
-| `uN` | `C = (C * O) >> 32`（无符号乘积的高 32 位） |
-| `dN` | `C = C / O`（无符号；`O==0` → `0xFFFFFFFF`） |
-| `eN` | `C = C % O`（无符号；`O==0` → `C`） |
-| `sN` | `C = ((i32)C < (i32)O) ? 1 : 0`（有符号比较） |
-| `tN` | `C = (C < O) ? 1 : 0`（无符号比较） |
+| `uN` | `C = (C * O) >> 32` (high 32 bits of unsigned product) |
+| `dN` | `C = C / O` (unsigned; `O==0` → `0xFFFFFFFF`) |
+| `eN` | `C = C % O` (unsigned; `O==0` → `C`) |
+| `sN` | `C = ((i32)C < (i32)O) ? 1 : 0` (signed) |
+| `tN` | `C = (C < O) ? 1 : 0` (unsigned) |
 
-### 3.2 一元
+### 3.2 Unary operations
 
-| 指令 | 语义 |
+| Instruction | Semantics |
 | --- | --- |
 | `~N` | `C = ~C` |
 | `gN` | `C = C << 1 (mod 2^32)` |
-| `hN` | `C = C >> 1`（逻辑） |
-| `iN` | `C = (i32)C >> 1`（算术） |
+| `hN` | `C = C >> 1` (logical) |
+| `iN` | `C = (i32)C >> 1` (arithmetic) |
 | `nN` | `C = (C == 0) ? 1 : 0` |
 | `zN` | `C = 0` |
 
-### 3.3 传送（均不消耗源）
+### 3.3 Transfers
 
-| 指令 | 语义 |
+All transfers preserve the source unless noted.
+
+| Instruction | Semantics |
 | --- | --- |
-| `cN` | `C = O`（邻接，`O = tape[P+1]`） |
-| `cN@k` | `C = tape[k]`（绝对下标） |
-| `wN` | `O = C`（邻接，写到 `tape[P+1]`） |
-| `wN@k` | `tape[k] = C`（绝对下标） |
-| `fN@k` | `tape[P+1] = tape[k + (C & 65535)]`（`k >= 256`） |
-| `FN@k` | `tape[k + (C & 65535)] = tape[P+1]`（`k >= 256`） |
+| `cN` | `C = tape[P+1]` |
+| `cN@k` | `C = tape[k]` |
+| `wN` | `tape[P+1] = C` |
+| `wN@k` | `tape[k] = C` |
+| `xN` | swap `C` and `tape[P+1]` |
+| `fN@k` | `tape[P+1] = tape[k + (C & 65535)]` (`k >= 256`) |
+| `FN@k` | `tape[k + (C & 65535)] = tape[P+1]` (`k >= 256`) |
 
-间接读写保留用作下标的 `C`，除非写入目标正是 `C`。目标按写入之前的下标确定。
-| `xN` | 交换 `C` 与 `O`（邻接） |
+Indirect access preserves the index cell `C` unless the write target is `C`
+itself. The target is computed from the index before the write.
 
-> `wN@k` 是**「把 C 存到任意单元」**的唯一手段，编译器用它做寄存器溢出/保存。
+## 4. Immediate operations
 
-## 4. 立即数运算（**本项目的核心性能特征**）
+Immediate operations do not need an operand cell: at the BF level they lower to
+static masks and static carry chains, much cheaper than two-variable
+operations. RV32I `addi`/`andi`/`ori`/`xori`/`slli`/`srli`/`srai`/`slti`/`lui`/
+`auipc` rely on this group.
 
-带立即数的运算不需要操作数 cell：在 BF 层可以退化为对位切片的
-静态掩码 / 静态进位链，代价远低于双变量运算。**RV32I 的 `addi`/`andi`/
-`ori`/`xori`/`slli`/`srli`/`srai`/`slti`/`lui`/`auipc` 全靠这一组。**
+Syntax: operator + tape number + `#` + literal, no spaces. Three literal forms:
 
-语法：`操作符` + 磁带号 + `#` + 字面量，无空格。字面量三种写法：
-
-| 写法 | 含义 | 例 |
+| Form | Meaning | Example |
 | --- | --- | --- |
-| `#123` | **十进制**（默认，最直观） | `a1#5` → 加 5 |
-| `#0x1F` / `#0X1f` | 十六进制 | `A1#0xFF00` |
-| `#0b1010` | 二进制 | `A1#0b11110000` |
+| `#123` | decimal (default) | `a1#5` → add 5 |
+| `#0x1F` / `#0X1f` | hexadecimal | `A1#0xFF00` |
+| `#0b1010` | binary | `A1#0b11110000` |
 
-字面量按 32 位截断（`#0x100000000` 视为 `0`）。
+Literals are truncated to 32 bits (`#0x100000000` is `0`). Bare hexadecimal
+without a prefix is invalid: `a1#FF` is an error; write `a1#0xFF` or `a1#255`.
 
-> 早期草案用「裸十六进制」，实测极易出错（`#10` 到底是 10 还是 16？），
-> 已改为十进制默认 + 显式前缀。**没有前缀的裸十六进制是不允许的。**
+Because the tape number comes before `#`, the syntax is unambiguous. For
+example, `a1#0x10` adds 16 to tape 1's current cell, `A1#0b11110000` masks it
+with `0xF0`, and `G1#4` shifts it left by 4. The tape number is always a single
+digit `1`, `2` or `3`; a literal such as `#12` is a decimal value, not tape 12.
 
-例：`a1#FF` 是错的（缺 `0x`）；应写 `a1#0xFF` 或 `a1#255`。
-
-因为磁带号在 `#` **之前**，而 `#` 之后才读字面量，语法无歧义。
-
-| 指令 | 语义 |
+| Instruction | Semantics |
 | --- | --- |
 | `kN#H` | `C = H` |
 | `aN#H` | `C = C + H` |
@@ -140,71 +172,69 @@
 | `ON#H` | `C = C \| H` |
 | `XN#H` | `C = C ^ H` |
 | `MN#H` | `C = C * H` |
-| `DN#H` | `C = C / H`（无符号；`H==0` → `0xFFFFFFFF`） |
-| `EN#H` | `C = C % H`（无符号；`H==0` → `C`） |
-| `GN#H` | `C = C << H`（`H = 0..31`；`H>=32` → 0） |
-| `HN#H` | `C = C >> H`（逻辑；`H>=32` → 0） |
-| `IN#H` | `C = (i32)C >> H`（算术；`H>=32` → 符号位铺满） |
-| `LN#H` | `C = (C < H) ? 1 : 0`（无符号） |
-| `JN#H` | `C = ((i32)C < (i32)H) ? 1 : 0`（有符号） |
+| `DN#H` | `C = C / H` (unsigned; `H==0` → `0xFFFFFFFF`) |
+| `EN#H` | `C = C % H` (unsigned; `H==0` → `C`) |
+| `GN#H` | `C = C << H` (`H = 0..31`; `H>=32` → 0) |
+| `HN#H` | `C = C >> H` (logical; `H>=32` → 0) |
+| `IN#H` | `C = (i32)C >> H` (arithmetic; `H>=32` → sign fill) |
+| `LN#H` | `C = (C < H) ? 1 : 0` (unsigned) |
+| `JN#H` | `C = ((i32)C < (i32)H) ? 1 : 0` (signed) |
 
-### 4.1 等价关系（重要）
+### 4.1 Equivalences
 
-§3.1 的二元指令也可以带 `#` 立即数，语义等价于上表中对应的立即数指令：
+Binary operations in §3.1 can also take an immediate operand; they are
+equivalent to the immediate mnemonics:
 
 ```
-q1#5   ≡   a1#5        （加）
-r1#5   ≡   b1#5        （减）
-&1#5   ≡   A1#5        （与）
+q1#5   ≡   a1#5
+r1#5   ≡   b1#5
+&1#5   ≡   A1#5
 ...
 ```
 
-两套写法**都合法**，指向同一语义。上层生成器（`stage2/rv32i_to_s1.py`）统一用
-`q/r/&/|/^/...` + `#` 的形式，于是「二元指令」只有一套助记符、
-三种操作数形态（邻接/立即数/绝对下标），SPEC 更小、实现更简单。
+Both spellings are legal and denote the same operation. The stage2 generator
+(`stage2/rv32i_to_s1.py`) uses the `q/r/&/|/^/...` + `#` spelling so that binary
+operations have one set of mnemonics and three operand forms.
 
-`k / a / b / A / O / X / M / D / E / G / H / I / L / J` 是**为可读性提供的
-别名**，实现里可以合并成一个 `(op, form)` 的二维表。
+`k / a / b / A / O / X / M / D / E / G / H / I / L / J` are readability aliases;
+an implementation may map them to a single `(op, form)` table.
 
-> 设计回顾：早期草案只有「邻接」一种形态，导致 `acc += counter`（两个任意
-> 单元相加）无法表达 —— 因为操作数被限制在 `P+1`。加入 `#`（立即数）与
-> `@`（绝对下标）后，所有运算都能落到**编译期已知的静态地址**上，
-> 这正是 polyfill 能做到 O(1)、以及上层能做「寄存器机器」的前提。
+## 5. Byte-lane operations
 
-## 5. 字节通道（byte lane）运算 —— 「把整数分成 4 个 8bit」
+A 32-bit cell is viewed as 4 bytes: `byte_j = (C >> (8*j)) & 0xFF`, `j = 0..3`.
 
-把 32 位 cell 视作 4 个字节：`byte_j = (C >> (8*j)) & 0xFF`，`j = 0..3`。
+Syntax: `p`/`P` + tape number + `=` + byte index (`0`–`3`).
 
-格式：`p`/`P` + 磁带号 + `=` + 字节下标（`0`~`3`）。
-
-| 指令 | 语义 |
+| Instruction | Semantics |
 | --- | --- |
-| `pN=j` | **取出到 O**：`O = (C >> (8*j)) & 0xFF`；`C` 不变 |
-| `PN=j` | **从 O 插入**：`C = (C & ~(0xFF << (8*j))) \| ((O & 0xFF) << (8*j))`；`O` 不变 |
+| `pN=j` | extract: `O = (C >> (8*j)) & 0xFF`; `C` unchanged |
+| `PN=j` | insert: `C = (C & ~(0xFF << (8*j))) \| ((O & 0xFF) << (8*j))`; `O` unchanged |
 
-两条都不破坏另一个操作数，可连续使用。要把取出的字节搬到 C，用 `xN` 交换。
+Neither destroys the other operand, so they can be used repeatedly. Use `xN` to
+move an extracted byte into `C`.
 
-## 6. 注释与空白
+## 6. Comments and whitespace
 
-- 指令字面量前缀以外的 `#` 到行尾为注释。紧跟在磁头移动指令后的 `#` 后若有数字，则表示移动格数。
-- 空白（空格、制表、换行、回车）忽略。
-- 其它未定义字符：**报错**。polyfill 必须严格，不能静默当注释
-  （v1 的 `str.replace` 式转译正是这样踩到过坑）。
+- `#` to end of line is a comment, except as the prefix of an immediate literal
+  or a counted move (`>N#k` / `<N#k` with a digit after `#`).
+- Whitespace (space, tab, newline, carriage return) is ignored.
+- Any other undefined character is an error. The polyfill must be strict and not
+  silently treat unknown characters as comments.
 
-## 7. 与 stage0 的关系
+## 7. Relation to stage0
 
-`stage0` = 标准 Brainfuck（8 位 cell，磁带向右无限）。
-`s1_to_bf.py` 把本规范的程序翻译为**等价**的 stage0 程序。
+stage0 is standard Brainfuck (8-bit cells, unbounded tape to the right).
+`s1_to_bf.py` translates a stage1 program into an equivalent stage0 program.
 
-**性能要求（本项目的核心约束）**：每条 stage1 指令翻译出的 stage0 代码片段，
-其执行步数必须是 **O(1)**，与磁带位置和运行时数值都无关。v1 的 polyfill 用
-「HomeFlag 回家」机制，导致单条 `+1` 在 cell 500 处要 3200 万步
-（O(position²)），不可用。详见 `LOWERING.md`。
+Performance requirement: the stage0 code emitted for each stage1 instruction
+must execute in O(1) steps, independent of tape position and runtime values.
+See [../LOWERING.md](../LOWERING.md).
 
-## 8. 操作数位置与「作用域」提醒
+## 8. Operand position and scope
 
-`O` 恒为 `C+1`，因此：
-- `.N` / `,N` / `[N` / `]N` 只看 `C`，与 `O` 无关；
-- 二元运算会**清掉 `C+1`**，生成器必须保证 `P+1` 处没有需要保留的数据
-  （或用 `cN`/`wN` 先保存）。
-- 双操作数指令**不改变指针**。
+`O` is at `C+1` for the adjacent form, therefore:
+
+- `.N` / `,N` / `[N` / `]N` / `{N` / `}N` look only at `C`;
+- binary operations clear `C+1` (adjacent form); the generator must ensure no
+  live data is at `P+1`, or save it first with `cN` / `wN`;
+- two-operand instructions do not change the pointer.

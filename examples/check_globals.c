@@ -1,6 +1,6 @@
-/* check_globals.c —— 可写全局自检：.data 初值、.bss 零初始化与静态全局写入。
- * 用 volatile 强制真正访存，避免 gcc -O2 常量折叠掩盖行为。
- * 输出初始化值、写入后的值和静态全局值。
+/* check_globals.c - writable globals: .data initial values, .bss zeroing, static global writes.
+ * volatile forces real memory accesses so gcc -O2 cannot fold them away.
+ * Prints initial, written, and static global values.
  */
 #include "vm_stdio.h"
 

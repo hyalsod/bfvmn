@@ -1,294 +1,300 @@
-# bfvmn —— C → Brainfuck 四级编译链
+# bfvmn — C to Brainfuck compiler chain
 
-把 C 语言编译成标准 Brainfuck。四个 stage 逐级下降，任一级都能单独运行和测试。
+[简体中文](README.zh.md)
 
-> 感谢 DeepSeek-V4.1-Flash 和 GPT-6.3 Astra 对本项目的大力支持
->
-> 关于名字：原本是像写成一个虚拟机的，但是因为性能原因改变了路线。名字中的n是Next的意思，其实之前已经失败过一次了...
+`bfvmn` compiles C into standard Brainfuck through four stages. The C front end
+is a real RISC-V GCC; everything after the assembly file is implemented in this
+repository. Each stage can be run and tested on its own, which makes it possible
+to compare the same program at every level: RV32I simulation, the stage1
+reference interpreter, and real Brainfuck execution.
 
-## 流水线
+## Pipeline
 
 ```
-  C 源码
-    │  riscv-none-elf-gcc 15.2.0  -march=rv32i -mabi=ilp32 -O2 -S
+  C source
+    │  riscv-none-elf-gcc 15.2.0  -march=rv32i|rv32im -mabi=ilp32 -O2 -S
     ▼
-  RV32I 汇编
-    │  stage2/rvasm.py                  汇编器 + 链接器
+  RV32I assembly
+    │  stage2/rvasm.py                  assembler + linker
     ▼
-  RV32I 平坦镜像 + 符号表
-    │  stage2/rv32i_to_s1.py            RV32I → stage1 编译器
+  RV32I flat image + symbol table
+    │  stage2/rv32i_to_s1.py            RV32I → stage1 compiler
     ▼
-  stage1 程序：三磁带 32 位 BF
+  stage1 program: three-tape 32-bit BF
     │  stage1/s1_to_bf.py               stage1 → stage0 polyfill
     ▼
-  标准 Brainfuck
-    │  stage0/bfr                      解释器（优化解释器 / JIT / AOT）
+  standard Brainfuck
+    │  stage0/bfr                       optimizing interpreter / JIT / AOT
     ▼
-  执行
+  execution
 ```
 
-## 目录结构
+- **stage2** (`rvasm.py`, `rv32i_to_s1.py`) reads a flat RV32I image, splits it
+  into basic blocks and compiles each instruction directly into stage1 code.
+  The compiler records which assembly instruction produced each stage1 line, so
+  later tools can map generated BF back to assembly.
+- **stage1** is a three-tape 32-bit extension of Brainfuck with word operations
+  and absolute-index operands. The absolute-index form lets the compiler put
+  registers and temporaries at fixed addresses, so every operation becomes a
+  static-offset access.
+- **stage0** is standard 8-bit Brainfuck. `s1_to_bf.py` translates each stage1
+  instruction into a fixed-size polyfill; `bfr` then executes the result with
+  run-length folding, optimization, JIT/AOT compilation and heatmap support.
+
+The detailed design is in [DESIGN.md](DESIGN.md), the 32-bit representation in
+[REPRESENTATION.md](REPRESENTATION.md), and the polyfill layout in
+[LOWERING.md](LOWERING.md).
+
+## Directory layout
 
 ```
-compiler.py                  端到端 CLI：C → BF
-asm_heatmap.py               汇编指令 ↔ BF 区间确定性映射与 HTML 热力报告生成
-bf_explain.py                BF 编译解释 HTML 生成（逐段说明 BF ↔ 汇编 ↔ stage1）
-demo.c                       示例：循环 + 函数调用 + printf
-examples/                    md5.c（真实程序）、vm_stdio.h、linux_syscall.h 与 linux_*.c 系统调用示例
+compiler.py                  end-to-end CLI: C → BF
+asm_heatmap.py               assembly-instruction ↔ BF range mapping and HTML heat report
+bf_explain.py                HTML report explaining generated BF (BF ↔ assembly ↔ stage1)
+demo.c                       small C example
 
-stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
-  bfr/                       Rust 实现：优化解释器、x86-64 JIT、AOT 缓存、热力图与 syscall
-  bfc.py                     .bfc 压缩格式的编码器（解码器在 bfr 的 loader.rs 里）
-  build.py                   构建 bfr 到 build/bfr.exe
-  lzma/                      7-Zip LZMA SDK 解码器（LzmaDec.c，Public domain）
+examples/                    md5.c, vm_stdio.h, linux_syscall.h, Linux syscall and HTTP/HTTPS examples
 
-stage1/                      三磁带 32 位 BF + 字级运算
-  SPEC.md                    语言规范（权威）
-  ref_s1.py                  参考解释器（实现全部 SPEC 指令）
-  s1_to_bf.py                → stage0 的 polyfill
-  bfcore.py                  BF 代码缓冲 + 绝对磁头位置追踪（各宏库的基类）
-  bytebf.py                  4×8bit 字节通道宏库
-  wordops.py                 32 位运行时字运算
-  runtimeops.py              运行时位运算 / 移位 / 比较
+stage0/                      standard Brainfuck (8-bit cells, the only real execution layer)
+  bfr/                       Rust implementation: optimizing interpreter, x86-64 JIT, AOT cache,
+                             heatmaps, Linux syscall transport
+  bfc.py                     .bfc encoder (decoder lives in bfr's loader.rs and stage0/lzma/)
+  build.py                   builds build/bfr.exe (and bfr on Unix)
+  lzma/                      7-Zip LZMA SDK decoder (LzmaDec.c, public domain)
 
-stage2/                      RV32I（倒数第二层）
-  rvasm.py                   RV32I 汇编器 + 链接器
-  rv32i_to_s1.py             RV32I → stage1 编译器
-  rv32i_sim.py               RV32I 参考模拟器（对拍基准）
-  README_rvasm.md            汇编器完整手册
+stage1/                      three-tape 32-bit BF with word operations
+  SPEC.md                    language specification (authoritative)
+  ref_s1.py                  Python reference interpreter for the full specification
+  s1_to_bf.py                stage1 → stage0 polyfill
+  bfcore.py                  BF code buffer and absolute head tracking
+  bytebf.py                  4×8-bit byte-lane macro library
+  wordops.py                 32-bit runtime word operations
+  runtimeops.py              runtime bitwise / shift / comparison operations
 
-tests/                       测试套件（232 项）
+stage2/                      RV32I
+  rvasm.py                   RV32I assembler + linker
+  rv32i_to_s1.py             RV32I → stage1 compiler
+  rv32i_sim.py               RV32I reference simulator
+  linux_syscalls.py          Linux RV32 syscall lowering and BFSC2 service generation
+  README_rvasm.md            assembler manual
+
+tests/                       test suite, run with python tests/run_all.py
 ```
 
-## 实测结果
+## Requirements
 
-下表每项都由 `tests/test_e2e.py` 自动验证：stage1 参考解释器与 BF 真实执行  
-两条路的寄存器/输出必须一致，且等于人工计算的期望值。
+- Python 3 (standard library only)
+- Rust toolchain (`cargo`) to build `stage0/bfr`
+- RISC-V GCC. `compiler.py` looks in `build/tc/x/` for xPack 15.2.0 first, then
+  `riscv-none-elf-gcc`, `riscv64-unknown-elf-gcc` or `riscv32-esp-elf-gcc` on
+  `PATH`. The toolchain is only needed when compiling C or running the
+  assembler comparison tests.
 
-| C 程序                           | 期望       |
-| ------------------------------ | -------- |
-| 算术 + 位运算组合式                    | 60       |
-| 单层 for 循环 `Σi, i<10`           | 45       |
-| 比较 / 条件（含三目）                   | 13       |
-| 双层嵌套 for                       | 12       |
-| 函数调用 `add3(1,2,3)*2`           | 12       |
-| `mul_(6,7)`（rv32im）            | 42       |
-| `fib(10)`（递归）                  | 55       |
-| `vm_putbyte('H','i','!','\n')` | 输出 `Hi!` |
+## Usage
 
-另有独立用例：数组 + 栈帧 + 子字访存（`test_array.py`）、  
-递归与真实程序 MD5（`test_md5.py`）。
-
-## 用法
-
-可写全局变量、链表、跨字节缓冲区和大栈示例见 [examples/README.md](examples/README.md)。
-
-需要 Python 3、Rust 工具链（`cargo`）和 RISC-V GCC。编译器优先查找 `build/tc/x/` 下的  
-xPack 15.2.0，也可从 PATH 找到 `riscv-none-elf-gcc` 或 `riscv64-unknown-elf-gcc`。
+`compiler.py` runs the whole chain: GCC produces assembly, `rvasm.py` builds a
+flat image, `rv32i_to_s1.py` compiles it to stage1, and `s1_to_bf.py` lowers it
+to Brainfuck. By default the Brainfuck text is compressed into `.bfc`; pass
+`--no-compress` or name the output `.bf` to get plain text.
 
 ```powershell
-# 编译并直接运行
+# Compile and run
 python compiler.py demo.c --entry main_ --run
 
-# 生成压缩产物（默认行为，体积小几百倍）
+# Compressed output (default)
 python compiler.py examples/md5.c -o build/md5.bfc
 
-# 需要未压缩的 .bf 时才显式要求
+# Uncompressed .bf output
 python compiler.py examples/md5.c -o build/md5.bf --no-compress
 
-# 管道输入
+# Pipe input
 'abc' | python compiler.py examples/md5.c --run
 # 900150983cd24fb0d6963f7d28e17f72
 
-# 为栈和工作区配置 4096 字节 RAM
+# Configure stack/workspace RAM (default 256 bytes, minimum 64, multiple of 4)
 python compiler.py demo.c --entry main_ --ram-bytes 4096 --run
 
-# 汇编级代码热力图：编译、运行并生成自包含 HTML 报告
+# Assembly-level code heatmap: compile, run, write a self-contained HTML report
 'abc' | python compiler.py examples/md5.c --asm-heatmap -o build/md5.bfc
-# 报告：build/md5_heatmap/report.html
+# report: build/md5_heatmap/report.html
 
-# BF 编译解释：不运行程序，逐段说明 BF 每一部分对应哪些指令与功能
+# Explain generated BF without running the program
 python compiler.py examples/check_longlong.c --entry main_ --explain -o build/ll.bfc
-# 报告：build/ll_explain.html
+# report: build/ll_explain.html
 ```
 
-`--keep` 保留中间文件（`.s` / `.bin` / `.sym.json` / `.s1`），便于逐层验证。  
-编译日志和运行统计走 stderr。`--max-steps` 限制 BF 步数，默认 0 不限。
+`--keep` keeps intermediate files in `<source_stem>_build/` next to the source
+(`prog.s`, `prog.bin`, `prog.sym.json`, `prog.s1`); this is what the
+layer-by-layer verification below uses. Compiler progress and runtime
+statistics go to stderr, so program output on stdout stays clean.
+`--max-steps` limits BF steps (default 0, unlimited). `--ram-bytes` changes the
+stack and workspace size; larger RAM increases generated BF size.
 
-省略 `--entry` 时依次查找 `_start`、`main`、`main_`。找不到入口或入口不在
-可执行代码中时编译会报错；也可用 `--entry NAME` 显式指定。
+Without `--entry`, the compiler tries `_start`, `main`, `main_` in that order.
+The entry symbol must be defined and lie in an aligned executable section;
+otherwise compilation fails. `--arch rv32im` enables the M extension (default
+`rv32i`); with `rv32i`, C multiply/divide calls libgcc helpers and fails at the
+`-nostdlib` link step with an explicit undefined-symbol error.
 
-### 解释器
+### Building and running bfr
 
-`--run` 会在 `build/bfr.exe` 缺失或比源文件旧时自动调用 `cargo` 构建。也可手动构建后  
-复用同一个 BF（bfr 依赖 `stage0/lzma/`，用统一的构建脚本即可）：
+`--run` builds `build/bfr.exe` with `stage0/build.py` when it is missing or older
+than its sources. To build manually:
 
 ```powershell
-python stage0/build.py                             # -> build/bfr.exe
+python stage0/build.py                             # -> build/bfr.exe (bfr on Unix)
 python compiler.py examples/md5.c -o build/md5.bfc
 'abc' | .\build\bfr.exe --quiet build/md5.bfc
 ```
 
-`bfr` 把相邻的 `+ - > <` 折叠成计数操作以提速，但步数计数始终按原始字符数  
-统计，因此 `--no-fold` 与折叠模式的步数逐位相同。默认先解析、优化（循环分类、  
-窥孔、数据流与指针折叠等）再执行；`--no-opt` 可跳过优化 pass，`--no-cache`  
-禁用 `.bfr_cache` 读写。
+`bfr` folds adjacent `+ - > <` into count operations while keeping step counts
+equal to the original character count, so folded and `--no-fold` runs report the
+same `steps` and produce the same heatmap data. By default it parses, optimizes
+(loop classification, peephole passes, dataflow and pointer folding) and
+executes. `--no-opt` skips optimizer passes; `--no-fold` disables folding and
+optimizer passes; `--no-cache` disables `.bfr_cache` reads and writes.
 
-`--jit`（或 `--fast`）在 x86-64 上把优化 IR 编译为动态机器码执行；`--aot` 在首次  
-运行时编译原生代码并连同优化结果写入 `<程序>.bfr_cache`，后续运行直接加载。  
-不支持或超大的程序会自动回退到优化解释器；Linux syscall transport 与  
-`--trace-syscalls` 在各后端均可用。热力图模式使用独立的追踪后端以保留原始指令映射。
+Backends:
 
-### 执行后端与缓存
+- `--interp` / `--backend interp`: optimizing interpreter (default).
+- `--jit` / `--fast` / `--backend jit`: x86-64 JIT backend.
+- `--aot` / `--backend aot`: AOT backend. It reuses JIT code generation and stores
+  native code in the cache. Unsupported or very large programs fall back to the
+  optimizing interpreter.
 
-- `--interp` / `--backend interp`：优化解释器（默认）。
-- `--jit` / `--fast` / `--backend jit`：x86-64 JIT 后端。
-- `--aot` / `--backend aot`：AOT 后端，复用 JIT 代码生成并把原生代码写入缓存。
-- `.bfr_cache`：与源文件同名的缓存文件，保存 LZ4 压缩的优化 IR 与可选原生代码；  
-  以源文件 192-bit 哈希与折叠/优化选项校验，损坏时自动重建。
+The `.bfr_cache` file stores the optimized IR and optional native code with LZ4
+block compression, keyed by the source content hash and fold/optimize flags.
+A corrupt or mismatched cache is ignored and rebuilt. See
+[stage0/bfr/README.md](stage0/bfr/README.md) for all options, the cache format,
+heatmaps and the syscall transport.
 
-### 压缩格式 `.bfc`
+### Compressed format `.bfc`
 
-**默认就输出压缩的 `.bfc`**，`bfr` 能直接执行它。未压缩的 `.bf` 动辄几百 MB，  
-所以变成需要主动要求的例外：
+Plain Brainfuck output is large (tens of megabytes for real programs), so
+`compiler.py` writes `.bfc` by default; `bfr` executes both formats. The file is
+a 24-byte header followed by a raw 7-Zip LZMA1 stream (no `.7z` container). The
+encoder uses Python's standard `lzma` module (`FORMAT_RAW` + `FILTER_LZMA1`,
+preset 3, 1 MiB dictionary). Preset 3 is used instead of the slowest preset
+because it compresses in a fraction of a second with a small memory footprint
+while still achieving much better ratios than LZ4; the dictionary size is
+stored in the header, so the decoder does not depend on encoder settings. The
+decoder is the 7-Zip LZMA SDK `LzmaDec.c` in `stage0/lzma/`, built into `bfr`
+by `stage0/bfr/build.rs`.
 
 ```powershell
-python compiler.py examples/md5.c -o build/md5.bfc   # 默认：压缩
-python compiler.py examples/md5.c --no-compress      # 例外：未压缩 .bf
-.\build\bfr.exe build\md5.bfc < input.txt            # 与跑 .bf 完全等价
-python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf 并校验
+python compiler.py examples/md5.c -o build/md5.bfc   # default: compressed
+python compiler.py examples/md5.c --no-compress      # plain .bf
+.\build\bfr.exe build\md5.bfc < input.txt
+python stage0/bfc.py build/md5.bf --verify           # compress an existing .bf and verify
 ```
 
-格式就是**整份 BF 文本过一次 7-Zip 的 LZMA（LZMA1）**，没有中间编码层。实测：
+Header layout (little-endian):
 
-| 文件           | 原始         | `.bfc`    | 比例    | 倍数  |
-| ------------ | ---------- | --------- | ----- | --- |
-| `md5` 产物     | 76,544,422 | 161,411 | 0.211% | 474x |
-| `fib(10)` 产物 | 77,356,629 | 145,622 | 0.188% | 531x |
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 3 | `BFC` |
+| 3 | 1 | version `0x04` |
+| 4 | 4 | reserved (0) |
+| 8 | 8 | uncompressed BF byte count |
+| 16 | 5 | LZMA properties (1 byte `(pb*5+lp)*9+lc` + 4-byte dictionary size) |
+| 21 | 3 | reserved (0) |
 
-> 早先版本用 LZ4：`md5` 压出来约 1.32% ；换成 7-Zip 的 LZMA 后是 0.211%，
-> **体积小 6 倍多**。LZMA 参数取 preset 3 + 1 MiB 字典（不是最慢最小的
-> preset 6 + 8 MiB）：preset 6 压 76 MB 要约 2 秒、约 100 MB 内部状态，
-> preset 3 只要约 0.3 秒、约 10 MB，压缩率仍然远好于 LZ4。字典大小写在
-> 文件头属性里，解码端不依赖编码时的参数。
->
-> 编码端直接用 Python 标准库 `lzma`（`FORMAT_RAW` + `FILTER_LZMA1`，无需
-> 安装任何第三方模块）；解码端是随仓库的 7-Zip LZMA SDK `LzmaDec.c`
-> （Public domain，见 `stage0/lzma/`）。没有套 `.7z` 归档容器：bfc 永远是
-> 单个字节流，容器里的文件名/CRC 等结构对执行没有意义，压缩率全部来自
-> LZMA1 裸流。
->
-> 格式版本从 `0x03` 升到 `0x04`，旧的 LZ4 `.bfc` 文件不能直接执行，用
-> `compiler.py` 或 `stage0/bfc.py` 重新压缩即可。
+Properties:
 
-关键性质：
+- Step counts do not depend on compression: `.bfc` and `.bf` produce identical
+  `steps`, `dispatched_ops`, `program_commands`, tape range and output
+  (`tests/test_bfc.py` checks each of these).
+- Translation and compression are streaming. The compiler feeds the LZMA
+  compressor about 1 MiB at a time; the full BF text is never held in memory.
+  The compressed result is small enough to be collected in memory and written
+  once.
+- The decoder checks the declared length and requires the LZMA stream to reach
+  its end marker; truncated or corrupt files are reported as corruption instead
+  of being misdiagnosed as unmatched brackets.
+- `--check` works on `.bfc` as well.
 
-- **步数与压缩无关**。`.bfc` 与 `.bf` 的 `steps`、`dispatched_ops`、  
-  `program_commands`、磁带范围、输出全部逐项相同（`tests/test_bfc.py` 逐条验证）。
-- **流式翻译 + 流式压缩，内存占用低**。`Translator` 不再把上千万个片段
-  存成 Python 字符串列表，而是每生成约 1 MiB BF 文本就交给流式 LZMA
-  压缩器；完整 76 MB BF 文本从未在内存里出现过。实测 md5 编译进程峰值
-  内存约 24 MB（此前约 430 MB），`[4/4]` 步骤耗时约 2.5 秒（此前约 4 秒，
-  其中翻译约 2.2 秒、压缩约 0.3 秒）。
-- **压缩全程在内存里**。输出 `.bfc` 只有百 KB 级，在内存里收集完一次性写盘，
-  不产生任何中间文件。
-- **压缩仍然快**。preset 3 下 76 MB 约 0.3 秒（测试里保留 3 秒的性能底线，
-  防止有人把慢实现加回来）。
-- 文件头记录原始长度，解码要求 LZMA 流完整读到结束标记且产出长度一致，
-  截断的文件会明确报「损坏」而不是被误判成「括号不配对」。`--check` 对
-  `.bfc` 同样可用。
+### Tape dump and statistics
 
-LZMA SDK 源码随仓库放在 `stage0/lzma/`，只用到解码（`LzmaDec.c`）。编译
-入口统一在 `stage0/build.py`，不用再记「要不要加 LzmaDec.c」。
+`--dump-tape FILE` writes raw tape bytes in `[min_addr..max_addr]` at exit.
+`--max-tape N` limits the tape span; `--allow-negative` allows negative
+addresses. `--stats-json` prints machine-readable statistics on stderr.
 
-### 磁带导出
+### Heatmaps
 
-`--dump-tape FILE` 在退出时把 `[min_addr..max_addr]` 范围内的磁带原始字节写入文件；  
-`--max-tape N` 限制磁带跨度，`--allow-negative` 允许指针移到负地址。`--stats-json`  
-在 stderr 输出机器可读的运行统计。
+`bfr --heatmap` enables code, memory and pointer heatmaps and writes
+`<program_stem>_heatmap/{code.bmp,memory.bmp,pointer.bmp}` next to the program.
+The three maps answer different questions:
 
-### 热力图（代码 / 内存访问 / 内存指针）
+- `--heatmap-code`: how many times each original BF character executes.
+  Folded runs are expanded, so the result is identical to `--no-fold`.
+- `--heatmap-mem`: how many times each tape address is accessed by `+ - . , [ ]`
+  (pointer moves `>` `<` are not counted).
+- `--heatmap-ptr`: where the data pointer is after each step. The sum of all
+  counts equals the total step count.
 
-运行结束时把统计写成 24 位 BMP。最简用法是直接 `--heatmap`：一次开启三项，  
-默认输出到程序同级的 `<程序名去扩展名>_heatmap/` 目录：
+Individual options:
 
 ```powershell
 .\build\bfr.exe --heatmap build/md5.bfc
-# 生成 build/md5_heatmap/{code.bmp, memory.bmp, pointer.bmp}
-```
-
-需要自定路径时可用单独选项：
-
-```powershell
 .\build\bfr.exe --heatmap-code build/code.bmp `
                    --heatmap-mem  build/mem.bmp  `
                    --heatmap-ptr  build/ptr.bmp  `
                    --heatmap-data build/heat.tsv big.bf
 ```
 
-- `--heatmap`：一键启用代码/内存/指针三张热力图；默认目录  
-  `<程序文件名去掉扩展名>_heatmap/`，文件名为 `code.bmp`、`memory.bmp`、  
-  `pointer.bmp`。显式给出的 `--heatmap-code` 等路径优先。
-- `--heatmap-code`：每个原始 BF 指令字符的执行次数（折叠游程展开后与  
-  `--no-fold` 完全一致）。
-- `--heatmap-mem`：每个磁带地址被 `+ - . , [ ]` 访问的次数（`>` `<` 移动不计）。
-- `--heatmap-ptr`：每一步执行后数据指针所在的地址（移动记目的地，所有地址  
-  计数之和恒等于总步数）。
-- `--heatmap-data`：把已启用统计的原始计数写成 TSV（`#code` / `#memory` /  
-  `#pointer` 节），方便精确分析。`--heatmap-code` 等可单独使用。
-- `--heatmap-width N`：每行格数；**不指定时自动取 `ceil(sqrt(格数))`**，  
-  让每张图大致呈正方形（最后一行不足补黑）。图像颜色为 log 归一化的暖色  
-  渐变：黑→紫→红→橙→近白。
+`--heatmap-data FILE` writes raw counts as TSV (`#code`, `#memory`, `#pointer`
+sections). `--heatmap-width N` sets cells per row; the default is
+`ceil(sqrt(cells))`, so images are roughly square and the last row is padded
+with black. Images are 24-bit BMP files with a log-normalized warm color ramp
+(black → purple → red → orange → near white).
 
-热力图计数与折叠无关：折叠与 `--no-fold` 生成的 TSV 和 BMP 逐字节相同。  
-计数数组按已覆盖地址区间几何增长（支持负地址）；折叠移动用差分数组做区间  
-加，长距离移动仍是 O(1)。开启热力图**不会关闭** `transfer_loop` 短循环快速  
-路径：折叠循环按等价公式一次展开计数（代码、访问、指针均与逐操作逐位一致），  
-所以大程序开热力图的额外开销很小。
+Heatmap counting is independent of folding: folded and `--no-fold` runs produce
+identical TSV and BMP output. Heatmap mode uses a separate tracing backend that
+preserves the original instruction mapping; Clear/Linear/Even loops are
+expanded in closed form, so enabling heatmaps adds little overhead even on large
+programs. See [stage0/bfr/README.md](stage0/bfr/README.md) for details.
 
-### 汇编级代码热力图（`compiler.py --asm-heatmap`）
+### Assembly-level code heatmap
 
-`bfr` 的 `code.bmp` 是逐 BF 指令字符的热力，但生成代码与汇编之间没有直接
-对应关系。`--asm-heatmap` 利用 Python 编译链的**确定性**补上这层映射：
+`bfr`'s `code.bmp` is per-BF-character heat. `compiler.py --asm-heatmap` adds
+the missing link between generated BF and assembly instructions by using the
+determinism of the Python compile chain:
 
-1. `stage2/rv32i_to_s1.py` 为每条发射的 stage1 行记录归属标签
-   （`insn:0x地址` / `guard:0x地址` / `init` / `dispatch` / `mem:load` 等）；
-2. `stage1/s1_to_bf.py` 在翻译时记录每条 stage1 指令生成的 BF 字节区间
-   `[start, end)`，相邻同归属合并；
-3. `compiler.py` 把 BF 区间按汇编指令归并成区域映射（`region_map.tsv`）；
-4. `bfr` 用新增的 `--heatmap-region-map` / `--heatmap-region-data` 在运行
-   结束后按区间聚合逐字符执行次数，**不需要输出巨大的逐字符 TSV**；
-5. `asm_heatmap.py` 生成自包含的 `report.html`（无需联网、无外部资源）。
+1. `stage2/rv32i_to_s1.py` records an owner label for each emitted stage1 line
+   (`insn:0x...`, `guard:0x...`, `init`, `dispatch`, `mem:load`, ...).
+2. `stage1/s1_to_bf.py` records the BF byte range `[start, end)` emitted for each
+   stage1 instruction and merges adjacent ranges with the same owner.
+3. `compiler.py` builds the region map (`region_map.tsv`).
+4. `bfr --heatmap-region-map` / `--heatmap-region-data` aggregates execution
+   counts per region after the run, without writing a huge per-character TSV.
+5. `asm_heatmap.py` writes a self-contained `report.html` (no network or
+   external resources).
 
 ```powershell
-# 默认输出到 <输出程序去扩展名>_heatmap/；--asm-heatmap 隐含 --run
 'abc' | python compiler.py examples/md5.c --asm-heatmap -o build/md5.bfc
 # build/md5_heatmap/
-#   report.html          交互式报告：左侧汇编热力表，右侧 BF 热力缩略图
-#   asm_heatmap.json     机器可读模型（每条指令的 BF 区间、计数、统计）
-#   region_map.tsv       BF 区间 -> 区域号映射（bfr 输入）
-#   region_counts.tsv    每个区域的聚合执行次数
-#   program.s            对应的汇编源文件
+#   report.html           interactive report: assembly heat table + BF heat thumbnail
+#   asm_heatmap.json      machine-readable model (BF ranges, counts, statistics)
+#   region_map.tsv        BF range → region map (input to bfr)
+#   region_counts.tsv     aggregated execution count per region
+#   program.s             assembly source
 ```
 
-`--asm-heatmap-dir DIR` 可改输出目录。报告支持：
+`--asm-heatmap-dir DIR` changes the output directory. The report lists
+assembly instructions in address order with function, `.s` line number, heat
+(attributed BF steps), share, generated BF characters and average executions per
+character; it supports sorting by address or heat and searching. The right-hand
+canvas draws the BF instructions in an automatic `ceil(sqrt(N))` grid, shows the
+average region heat, and lets you hover or click an instruction to highlight its
+BF range `#start–#end`. Compiler overhead regions (basic-block guards, outer
+dispatch, dynamic memory service, syscall engine) are listed separately so their
+share of total steps is visible.
 
-- 按地址顺序列出汇编指令、所属函数、`.s` 行号、热力（归因 BF 步数）、
-  占比、生成的 BF 字符数与平均每字符执行次数；可按地址/热力排序和搜索；
-- 右侧 canvas 把 BF 指令按 `ceil(sqrt(N))` 自动近似正方形网格画出区域平均
-  热力缩略图；悬停查看所在汇编指令，点击锁定并在左侧定位；
-- 点击任意汇编指令后，右侧显示其对应的 **BF 区间 `#start–#end`** 以及
-  **按自动网格换算的行/列坐标**，同时在缩略图上高亮该区间；
-- 编译器生成的基本块守卫、外层调度、动态访存服务、系统调用引擎等开销
-  区域单独列出，可查看它们占总步数的比例。
+The mapping is deterministic: recompiling the same source produces byte-identical
+`region_map.tsv` and `region_counts.tsv`, the BF ranges cover all BF commands
+without gaps, and region counts sum to the total BF steps.
 
-映射是编译确定性的：同一份源码重复编译得到逐字节相同的
-`region_map.tsv` 与 `region_counts.tsv`；BF 区间恰好无缝覆盖全部 BF 指令，
-区域计数之和恒等于 `bfr` 统计的总步数（折叠与 `--no-fold` 一致）。
-
-`bfr` 也可单独使用区域映射：映射文件是 TSV，`#` 开头为注释，每行
-`start<TAB>end<TAB>region`，区间左闭右开且必须恰好覆盖 `[0, n_cmd)`；
-输出为 `#region<TAB>id<TAB>exec` 与末尾 `#total`。
+`bfr` can use the region map directly:
 
 ```powershell
 .\build\bfr.exe --quiet --heatmap-region-map build/md5_heatmap/region_map.tsv `
@@ -296,92 +302,96 @@ LZMA SDK 源码随仓库放在 `stage0/lzma/`，只用到解码（`LzmaDec.c`）
                    build/md5.bfc
 ```
 
-### BF 编译解释（`compiler.py --explain`）
+The map is a TSV file (`#` comments, lines `start<TAB>end<TAB>region`) whose
+half-open ranges must cover `[0, n_cmd)` exactly. Output starts with
+`#region<TAB>id<TAB>exec` and ends with `#total`.
 
-`--explain` 与 `--asm-heatmap` 共用同一套确定性映射，但**不运行程序**、也不
-依赖 `bfr`：编译完成后直接生成一个自包含的 HTML 报告，详细解释编译出来的
-BF 文件每一部分是什么、对应哪条汇编指令、做了什么：
+### BF compilation explain
+
+`compiler.py --explain` uses the same mapping but does not run the program or
+invoke `bfr`. It writes a self-contained HTML report describing each part of the
+generated BF:
 
 ```powershell
 python compiler.py examples/md5.c --explain -o build/md5.bfc
-# 默认输出 build/md5_explain.html；可用 --explain-out FILE 指定路径
+# default output: build/md5_explain.html; override with --explain-out FILE
 ```
 
-报告内容：
+The report includes BF character counts, top-level sections (initialization,
+outer dispatch loop, each basic block, dynamic read/write services, Linux
+syscall engine) with BF ranges and share bars, and per-segment details: BF
+preview, corresponding RV32I instructions and source lines, stage1 opcode
+counts, stage1 source line range and excerpt. It also has search/filter
+controls and a function distribution table.
 
-- **BF 字符统计**：`+ - > < [ ] . ,` 各出现多少次，以及整份 BF 的规模；
-- **结构总览**：按 BF 偏移顺序把文件划分为顶层分区（初始化、外层分派循环的
-  入口与回边、每个基本块、动态读/写服务、Linux 系统调用引擎），画出比例条
-  并列出 BF 区间、长度、占比、功能说明；
-- **逐片段解释**：每个分区再细分为与汇编指令 / 守卫对应的片段，点击后显示：
-  - BF 区间 `#start–#end`、长度与占比，以及片段开头的 BF 代码预览
-    （按字符类别着色）；
-  - 对应的 RV32I 汇编指令、函数、`.s` 行号与中文语义（如 `lw t2,12(a0)` →
-    从内存 `[a0 + 12]` 读取 32 位字；`call` 等伪指令的后半机器字归属到原指令）；
-  - stage1 微指令构成（各操作码出现次数及含义）、`stage1` 源码行号范围与
-    源码节选；
-  - 所在分区的上下文说明。
-- **搜索与筛选**：可按地址 / 指令 / 函数 / BF 区间搜索，按片段类型筛选；
-  右侧函数分布表按 BF 生成顺序汇总各函数的指令数、BF 字符与占比。
-
-映射由 `stage1/s1_to_bf.py` 在翻译时采集：每个 BF 片段记录归属标签、stage1
-操作统计、源码行范围与前 160 个 BF 字符预览（流式翻译路径同样采集），再与
-rvasm 导出的汇编指令清单合并。压缩与未压缩路径生成的解释模型逐项一致。
-
-### 逐层验证
+### Layer-by-layer verification
 
 ```powershell
 python compiler.py examples/md5.c --keep -o build/md5.bfc
 
-# stage2：RV32I 模拟器
+# stage2: RV32I simulator
 'abc' | python stage2/rv32i_sim.py examples/md5_build/prog.bin `
             --sym examples/md5_build/prog.sym.json --entry _start
 
-# stage1：参考解释器
+# stage1: reference interpreter
 'abc' | python stage1/ref_s1.py examples/md5_build/prog.s1
 ```
 
-## 回归测试
+## Tests
 
 ```powershell
-python tests/run_all.py       # 232 项（含 rvasm 38 项、端到端 16 项、.bfc 9 项）
+python tests/run_all.py
+```
 
-# MD5 的完整 BF 用例（生成约 93 MB BF，较慢，默认跳过）
+The suite runs every `tests/test_*.py` file. Tests that compile C need the
+RISC-V GCC toolchain; tests for optional features are skipped when their
+prerequisites are missing. The full MD5 Brainfuck execution test is skipped
+unless `BFVMN_MD5_BF=1` is set:
+
+```powershell
 $env:BFVMN_MD5_BF = '1'
 python tests/run_all.py
 ```
 
-## 设计要点
+See [STATUS.md](STATUS.md) for the test breakdown and environment switches.
 
-| 主题                           | 文档                                     |
-| ---------------------------- | -------------------------------------- |
-| 总体架构、stage 划分、可行性论证          | [DESIGN.md](DESIGN.md)                 |
-| 32 位 cell 的表示选择（4×8bit 字节通道） | [REPRESENTATION.md](REPRESENTATION.md) |
-| polyfill 的布局、成本模型、指令覆盖       | [LOWERING.md](LOWERING.md)             |
-| 已实现 / 未实现清单                  | [LIMITATIONS.md](LIMITATIONS.md)       |
-| 性能实测数据                       | [FINDINGS.md](FINDINGS.md)             |
-| 项目状态与代码规模                    | [STATUS.md](STATUS.md)                 |
+## Design documents
 
-## 当前边界
+| Topic | English | 中文 |
+| --- | --- | --- |
+| Architecture, stage split, feasibility | [DESIGN.md](DESIGN.md) | [DESIGN.zh.md](DESIGN.zh.md) |
+| 32-bit cell representation (4×8-bit byte lanes) | [REPRESENTATION.md](REPRESENTATION.md) | [REPRESENTATION.zh.md](REPRESENTATION.zh.md) |
+| Polyfill layout, cost model, coverage | [LOWERING.md](LOWERING.md) | [LOWERING.zh.md](LOWERING.zh.md) |
+| Implemented / unimplemented | [LIMITATIONS.md](LIMITATIONS.md) | [LIMITATIONS.zh.md](LIMITATIONS.zh.md) |
+| Performance measurements | [FINDINGS.md](FINDINGS.md) | [FINDINGS.zh.md](FINDINGS.zh.md) |
+| Test coverage and reproduction | [STATUS.md](STATUS.md) | [STATUS.zh.md](STATUS.zh.md) |
+| Linux syscalls and BFSC2 protocol | [SYSCALLS.md](SYSCALLS.md) | [SYSCALLS.zh.md](SYSCALLS.zh.md) |
+| stage1 language specification | [stage1/SPEC.md](stage1/SPEC.md) | [stage1/SPEC.zh.md](stage1/SPEC.zh.md) |
+| Assembler manual | [stage2/README_rvasm.md](stage2/README_rvasm.md) | [stage2/README_rvasm.zh.md](stage2/README_rvasm.zh.md) |
+| Examples | [examples/README.md](examples/README.md) | [examples/README.zh.md](examples/README.zh.md) |
+| bfr runner | [stage0/bfr/README.md](stage0/bfr/README.md) | [stage0/bfr/README.zh.md](stage0/bfr/README.zh.md) |
 
-Linux 系统调用模式、支持的调用和 BF 输入输出协议见 [SYSCALLS.md](SYSCALLS.md)。
+## Current boundaries
 
-`.data*`、`.sdata*`、`.bss*`、`.sbss*` 按镜像地址提供可写存储，BSS 初始为零；  
-代码和只读节可读取。栈和工作区默认 256 字节，可用 `--ram-bytes` 调整（至少  
-64 字节，4 的倍数）。通常从 `0x10000` 开始；与镜像节重叠时移到镜像之后。  
-初始 `sp` 在工作区顶部下方 64 字节并按 16 字节对齐。
+Linux syscall mode, supported calls and the BF input/output protocol are described
+in [SYSCALLS.md](SYSCALLS.md). The full implemented/unimplemented list is in
+[LIMITATIONS.md](LIMITATIONS.md). The main points:
 
-已知地址直接访问；运行时地址通过共享访存服务读取或写入。`lb/lbu/lh/lhu/lw` 和  
-`sb/sh/sw` 支持小端、非对齐及跨字访问。动态访问未映射的字节读零、写入忽略；  
-只读字节不可写。静态可确定的非法访问会在编译时报错。RAM 越大，生成的 BF  
-也越大；按程序需要配置容量。项目不提供 `malloc` 实现。
-
-直接使用 `RV32Compiler` 编译汇编结果时，传入  
-`sections=asm.symbol_json['sections']` 和 `base=asm.base`，以保留数据节与 BSS 的映射。
-
-[精简 I/O](examples/vm_stdio.h) 使用 ecall 实现 `getc` / `putc`；`printf` 支持普通  
-文本、`%%`、`%s`、`%c`。VM 中 EOF 和 NUL 的返回值均为零。
-
-RV32M 的八条乘除指令均已实现。编译 C 时可用 `--arch rv32im` 启用 M 扩展，  
-默认仍为 `rv32i`。示例见 [rv32m\_extension.c](examples/rv32m_extension.c)，运行方法见  
-[示例说明](examples/README.md)。完整清单见 [LIMITATIONS.md](LIMITATIONS.md)。
+- `.data*`, `.sdata*`, `.bss*` and `.sbss*` sections are mapped as writable
+  storage at their image addresses; BSS is zero-initialized. Code and read-only
+  sections are readable.
+- Stack and workspace default to 256 bytes and can be changed with `--ram-bytes`.
+  The workspace starts at `0x10000` and moves after the image if it overlaps.
+  Initial `sp` is 64 bytes below the top, 16-byte aligned.
+- Static addresses are accessed directly. Runtime addresses use the shared memory
+  service. `lb/lbu/lh/lhu/lw` and `sb/sh/sw` support little-endian, unaligned and
+  cross-word access. Dynamic reads from unmapped bytes return zero and writes are
+  ignored; read-only bytes are not writable. Statically provable invalid accesses
+  fail at compile time. There is no `malloc`.
+- Direct `RV32Compiler` use requires `sections=asm.symbol_json['sections']` and
+  `base=asm.base` to preserve data and BSS mappings.
+- The reduced I/O header [vm_stdio.h](examples/vm_stdio.h) implements `getc` and
+  `putc` through `ecall`. `printf` supports literal text, `%%`, `%s` and `%c`.
+  EOF and NUL both return zero.
+- All eight RV32M multiply/divide instructions are implemented; enable them with
+  `--arch rv32im`. See [LIMITATIONS.md](LIMITATIONS.md).

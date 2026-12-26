@@ -46,7 +46,7 @@ def pump_stdout(stream, log, response) -> None:
         log.flush()
         if line.startswith(b"https:"):
             if pending is not None:
-                # 响应正文与下一条调试信息之间由客体补了一个换行，不写入响应
+                # The guest adds a newline between the response body and the next debug line; drop it
                 if pending.endswith(b"\n"):
                     pending = pending[:-1]
                 response.write(pending)

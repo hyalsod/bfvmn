@@ -1,3 +1,10 @@
+//! Buffered input and output for `,` and `.`.
+//!
+//! Input is read on demand from a file or stdin; EOF yields 0 as required by
+//! Brainfuck semantics. Output is buffered (64 KiB) and flushed at exit or when
+//! the buffer fills. `OutBuf::is_stdout` records whether output is going to
+//! stdout or to an explicit `-o` file.
+
 use std::fs::File;
 use std::io::{self, Read, Write};
 

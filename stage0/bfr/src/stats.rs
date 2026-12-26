@@ -1,3 +1,9 @@
+//! Runtime statistics and their human-readable / JSON output.
+//!
+//! Counts include steps (original BF character weights), dispatched and
+//! optimized operations, folded operations, tape range and timing. The same
+//! struct is printed to stderr by `main.rs` unless `--quiet` is set.
+
 use std::io::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

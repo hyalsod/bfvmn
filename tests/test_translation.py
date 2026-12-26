@@ -29,7 +29,7 @@ class StreamingTranslationTest(unittest.TestCase):
 
         with patch.object(streamed, "_emit_item", wraps=streamed._emit_item) as emit:
             self.assertEqual(streamed.stream(src), len(expected))
-        self.assertLess(emit.call_count, buffered.n_ins - 12)  # 除去已融合的 12 条指令
+        self.assertLess(emit.call_count, buffered.n_ins - 12)  # exclude 12 fused instructions
         self.assertGreater(len(chunks), 1)
         self.assertEqual(b"".join(chunks), expected)
         self.assertEqual(streamed.segments, buffered.segments)
@@ -49,7 +49,7 @@ class TranslationTest(unittest.TestCase):
         cls.addClassCleanup(temp.cleanup)
         cls.work = Path(temp.name)
         cls.runner = cls.work / 'bfr.exe'
-        # bfr 依赖 stage0/lzma/，编译命令统一走 stage0/build.py
+        # bfr needs stage0/lzma/; build it through stage0/build.py.
         sys.path.insert(0, str(ROOT / 'stage0'))
         import build as bfbuild
         bfbuild.build(cls.runner, opt='-O2')

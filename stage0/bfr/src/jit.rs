@@ -1,8 +1,9 @@
-//! x86-64 JIT / AOT 后端。
+//! x86-64 JIT / AOT backend.
 //!
-//! 编译优化后的 IR 为位置无关的原生代码（仅使用相对跳转和通过上下文函数指针
-//! 的间接调用），因此代码字节可直接存入 `.bfr_cache` 供后续 AOT 运行。
-//! 不支持的特殊操作会让程序整体回退到优化解释器。
+//! Compiles optimized IR to position-independent native code (relative jumps and
+//! indirect calls through context function pointers only), so code bytes can be
+//! stored in `.bfr_cache` for later AOT runs. Unsupported ops make the whole
+//! program fall back to the optimizing interpreter. See `README.md`.
 
 use crate::cli::{Backend, Config};
 use crate::io::{InBuf, OutBuf};
@@ -139,7 +140,7 @@ struct Emitter {
 impl Emitter {
     fn new(nops: usize) -> Emitter {
         let mut labels = vec![None; nops + 1];
-        // 额外的局部标签由 new_label 添加
+        // Further local labels are appended by new_label.
         labels.push(None); // bail
         let bail = labels.len() - 1;
         Emitter {
@@ -199,10 +200,10 @@ impl Emitter {
         Some(self.code)
     }
 
-    // ---- 指令编码 ----
+    // ---- instruction encoding ----
     fn lea_rax_r13(&mut self, disp: i64) {
         if disp < i32::MIN as i64 || disp > i32::MAX as i64 {
-            // 超长偏移不应出现；由编译前检查拦截
+            // Out-of-range offsets are rejected by the pre-compile checks.
             return;
         }
         self.emit(&[0x49, 0x8d, 0x85]);
@@ -392,7 +393,7 @@ impl Emitter {
         self.bind(skip);
     }
 
-    /// 保证 r13 + off 地址在磁带有效范围内，并保持 rax = 该地址。
+    /// Ensure r13 + off is within the valid tape range and leave rax = that address.
     fn ensure_addr(&mut self, off: i64) {
         self.lea_rax_r13(off);
         let slow = self.new_label();
@@ -412,7 +413,7 @@ impl Emitter {
         self.bind(ok);
     }
 
-    /// 保证 [r13+lo, r13+hi] 范围有效；不保留 rax。
+    /// Ensure [r13+lo, r13+hi] is within the valid tape range; rax is not preserved.
     fn ensure_range(&mut self, lo: i64, hi: i64) {
         self.lea_rax_r13(lo);
         self.lea_rcx_r13(hi);
@@ -457,7 +458,7 @@ pub fn compile_program(prog: &Program, cfg: &Config) -> Option<Vec<u8>> {
             _ => return None,
         }
     }
-    // 限制原生代码体积，避免超长展开的程序产生过大的镜像并拖慢编译/执行。
+    // Cap native code size so long unrolled programs do not create oversized images.
     let mut est_bytes: u64 = 0;
     for op in &prog.ops {
         est_bytes += match op.tag {
@@ -473,7 +474,7 @@ pub fn compile_program(prog: &Program, cfg: &Config) -> Option<Vec<u8>> {
             return None;
         }
     }
-    // 检查所有偏移都适合 disp32
+    // Check that every offset fits in disp32.
     for op in &prog.ops {
         let base = op.a as i64;
         match op.tag {
@@ -591,7 +592,7 @@ pub fn compile_program(prog: &Program, cfg: &Config) -> Option<Vec<u8>> {
                 e.movzx_eax_r12_rax();
                 e.imul_edx_eax_imm(info.factor as i32);
                 e.and_edx_0xff();
-                // 用 r8 保存 n*iter_weight，保留 rdx=n 给目标单元使用
+                // Keep n*iter_weight in r8 so rdx=n stays available for the target cells.
                 e.emit(&[0x49, 0x89, 0xd0]); // mov r8, rdx
                 if info.iter_weight <= i32::MAX as u64 {
                     e.emit(&[0x4d, 0x69, 0xc0]);

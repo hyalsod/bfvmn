@@ -1,10 +1,11 @@
-/* float_arith.c —— 运行期 float / double 加减乘除。
+/* float_arith.c -- runtime float / double add, subtract, multiply, divide.
  *
- * volatile 操作数阻止常量折叠。当前 rv32i/ilp32 软浮点下 gcc 发出
- * __addsf3 / __subsf3 / __mulsf3 / __divsf3 及 __adddf3 等 libgcc 调用，
- * -nostdlib 链路在汇编阶段报「未定义的符号」；这是预期的能力边界。
+ * volatile operands prevent constant folding. Under the current rv32i/ilp32
+ * soft-float target, gcc emits libgcc calls such as __addsf3 / __subsf3 /
+ * __mulsf3 / __divsf3 and __adddf3, so the -nostdlib link reports
+ * "undefined symbol" at assembly time; this is the expected capability boundary.
  *
- * 若补齐软浮点运行时的期望输出（double 先低字后高字）：
+ * Expected output if soft-float runtime support is added (double low word first):
  *   40700000          1.5f + 2.25f
  *   bf400000          1.5f - 2.25f = -0.75f
  *   40580000          1.5f * 2.25f

@@ -1,7 +1,7 @@
-/* boundary_stack_deep.c —— 更大的栈帧更快撞上默认工作区边界。
- * sumto 每层有 16 个 int 的局部数组，栈帧约 80 字节。
- * 默认 256 字节工作区：默认深度 1 可输出计算结果；深度 2 起超出容量；
- * 用 --ram-bytes 1024 时深度 3 可运行。
+/* boundary_stack_deep.c - larger stack frames hit the default workspace limit sooner.
+ * sumto has a 16-int local array per frame (~80-byte frame).
+ * Default 256-byte workspace: depth 1 prints the result, depth 2+ overflows;
+ * depth 3 runs with --ram-bytes 1024.
  */
 #include "vm_stdio.h"
 

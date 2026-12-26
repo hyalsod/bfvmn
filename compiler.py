@@ -1,28 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""compiler.py —— 端到端 CLI：C 源码 → Brainfuck。
+"""End-to-end CLI: C source -> Brainfuck.
 
-## 流水线
+Pipeline:
 
-    C 源码  --(真实 gcc: riscv-none-elf-gcc -march=rv32i / rv32im)-->  .s
-    .s      --(stage2/rvasm.py)-->  平坦镜像 + 符号表
-    镜像    --(stage2/rv32i_to_s1.py)-->  stage1 程序
-    stage1  --(stage1/s1_to_bf.py)-->  标准 Brainfuck
-    标准 BF --(stage0/bfr)-->       真实执行
+    C source
+      -- gcc (riscv-none-elf-gcc, -march=rv32i|rv32im -mabi=ilp32 -O2 -S) -> .s
+      -- stage2/rvasm.py            -> flat RV32I image + symbol table JSON
+      -- stage2/rv32i_to_s1.py      -> stage1 program
+      -- stage1/s1_to_bf.py         -> standard Brainfuck
+      -- stage0/bfr                 -> execution
 
-## 用法
-
-    python compiler.py hello.c -o hello.bf
-    python compiler.py --run hello.c          # 编译并直接运行
-    python compiler.py --arch rv32im --run hello.c  # 启用 M 扩展
-    python compiler.py --keep hello.c         # 保留中间文件
-    python compiler.py --asm-heatmap hello.c  # 汇编级热力映射 + HTML 报告
-    python compiler.py --explain hello.c      # BF 编译解释 HTML（不运行）
-
-## 说明
-本编译器支持的 C 子集由 **gcc -O2 生成的 RV32I 指令**决定。
-`stage2/rv32i_to_s1.py` 实现了 RV32I 的算术/逻辑/移位/比较/分支/跳转/ecall。
-栈使用可配置大小的 RAM，镜像中的数据节按其属性映射到地址空间。
+The default output is a compressed `.bfc` file; `--no-compress` (or an output
+name ending in `.bf`) writes plain Brainfuck text. The supported C subset is
+determined by the RV32I instructions emitted by gcc -O2 and implemented in
+stage2/rv32i_to_s1.py. `--keep` preserves intermediate files for layer-by-layer
+verification, `--asm-heatmap` builds a region map and HTML heat report, and
+`--explain` writes an HTML explanation of the generated BF without running it.
+Progress and runtime statistics go to stderr; stdout is reserved for guest
+output. See README.md for options and report formats.
 """
 
 from __future__ import annotations
@@ -41,7 +37,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "stage1"))
 sys.path.insert(0, str(HERE / "stage2"))
 
-# GCC 工具链位置（本项目自带）
+# Bundled GCC toolchain location
 TC = HERE / "build" / "tc" / "x" / "xpack-riscv-none-elf-gcc-15.2.0-1" / "bin"
 
 
@@ -56,7 +52,7 @@ def ram_size(value: str) -> int:
 
 
 def find_gcc() -> Path:
-    """找到 riscv32 gcc。优先用项目自带的，其次查 PATH。"""
+    """Locate riscv32 gcc: prefer the bundled toolchain, then PATH."""
     cand = TC / "riscv-none-elf-gcc.exe"
     if cand.exists():
         return cand
@@ -142,7 +138,7 @@ def stage1_to_bf(s1_path: Path, bf_path: Path | None,
                  segments_out: list[tuple[int, int, str]] | None = None,
                  explain: bool = False,
                  details_out: list[dict] | None = None) -> str:
-    """stage1 → 标准 BF 文本。bf_path 为 None 时**不落盘**，只在内存里返回。"""
+    """stage1 -> plain BF text. When bf_path is None, return in memory without writing."""
     from s1_to_bf import Translator, LowerError
     src = s1_path.read_text(encoding="utf-8")
     tr = Translator(line_owners=line_owners, explain=explain)
@@ -162,12 +158,12 @@ def stage1_to_bfc(s1_path: Path, bfc_path: Path,
                   explain: bool = False,
                   details_out: list[dict] | None = None,
                   probe=None) -> tuple[int, int]:
-    """stage1 → BF 文本流 → .bfc：流式翻译 + 流式 LZMA 压缩。
+    """stage1 -> BF text stream -> .bfc with streaming translation and LZMA.
 
-    后台线程压缩上一块 BF 字节，Translator 同时生成下一块。
-    压缩输出收集在内存，最后一次性写盘。
-    返回 (原始 BF 字节数, .bfc 字节数)。
-    ``probe`` 非空时每个未压缩字节块先交给它（编译解释统计字符用）。
+    A background thread compresses the previous chunk while Translator builds
+    the next; compressed output stays in memory until the final write.
+    Returns (raw BF bytes, .bfc bytes). If ``probe`` is set, each uncompressed
+    chunk is passed to it first (used for explain statistics).
     """
     from s1_to_bf import Translator
     sys.path.insert(0, str(HERE / "stage0"))
@@ -200,10 +196,10 @@ def stage1_to_bfc(s1_path: Path, bfc_path: Path,
 
 
 def bf_text_to_bfc(code: str, bfc_path: Path) -> tuple[int, int]:
-    """把内存里的 BF 文本直接压成 .bfc（整份文本过一遍 LZMA，格式见 stage0/bfc.py）。
+    """Compress in-memory BF text to .bfc (whole text through LZMA; format in stage0/bfc.py).
 
-    bfr 直接执行 .bfc，所以压缩对使用者是透明的：体积更小，语义与步数
-    完全一致。返回 (原始字节数, 压缩后字节数)。
+    bfr runs .bfc directly, so compression is transparent: smaller size,
+    identical semantics and steps. Returns (raw bytes, compressed bytes).
     """
     sys.path.insert(0, str(HERE / "stage0"))
     import bfc
@@ -264,14 +260,9 @@ def main(argv: list[str]) -> int:
         sym_path = tmpdir / "prog.sym.json"
         s1_path = tmpdir / "prog.s1"
 
-        # 输出策略：**默认压缩**，只有显式 --no-compress（或 -o 明确要 .bf）
-        # 才产出未压缩的 BF 文本。
-        #
-        # 未压缩产物动辄几百 MB，几乎没有理由默认生成它；而 .bfc 体积小几百倍、
-        # bfr 直接能跑，语义与步数完全一致。所以把「大文件」变成需要主动
-        # 要求的例外，而不是默认行为。
-        #
-        # 关键：压缩路径下 BF 文本全程留在内存，绝不先落盘再读回来压。
+        # Output policy: compressed .bfc by default; uncompressed BF text only
+        # with explicit --no-compress (or -o ending in .bf).
+        # On the compressed path BF text stays in memory and is never written first.
         explicit_bf = (args.output is not None
                        and Path(args.output).suffix.lower() == ".bf")
         want_bfc = not args.no_compress and not explicit_bf
@@ -385,7 +376,7 @@ def main(argv: list[str]) -> int:
                 r = subprocess.run([*cmd, str(prog_path)])
                 return r.returncode
 
-            # ---- 汇编级代码热力图：确定性映射 + 运行采集 + HTML 报告 ----
+            # ---- ASM-level heatmap: deterministic mapping, execution counts, HTML report ----
             import asm_heatmap as AH
             map_entries, regions, rows = AH.build_mapping(
                 segments, raw, meta.get("instructions", []),

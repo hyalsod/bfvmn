@@ -1,7 +1,6 @@
-/* rv32m_mul.c —— 变量乘法示例：C 的 * 在 --arch rv32im 下生成 mul 指令。
- * rv32i 下 gcc 会调用 __mulsi3，本项目的 -nostdlib 链路会明确报错。
+/* rv32m_mul.c - variable multiply: C * emits mul under --arch rv32im.
+ * On rv32i gcc calls __mulsi3, which fails in the -nostdlib link.
  * Run: python compiler.py examples/rv32m_mul.c --entry main_ --arch rv32im --run
- * 输出乘法结果。
  */
 #include "vm_stdio.h"
 

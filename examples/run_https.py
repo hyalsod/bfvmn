@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
-"""配置 HTTPS 客体所需环境并一键运行。
+"""Configure the HTTPS guest environment and run it end to end.
 
-local  : 查找/下载 BearSSL、生成本地 CA 与服务器证书、把 RISC-V GCC 加入 PATH，
-         然后调用 examples/run_guest_https.py 完成本地 TLS 测试。
-public : 配置 BearSSL、解析 URL 并提取根证书，然后调用 build_linux_https.py 与 bfr
-         请求公网 HTTPS 站点。
-
-示例：
-    python examples/run_https.py local
-    python examples/run_https.py local --aot
-    python examples/run_https.py public https://www.bearssl.org/
+local  : locate/download BearSSL, generate local CA and server certs, add
+         RISC-V GCC to PATH, then run examples/run_guest_https.py.
+public : configure BearSSL, resolve URL and extract root cert, then build
+         with build_linux_https.py and fetch the HTTPS site.
+Usage: python examples/run_https.py local|public [options]; see README.md.
 """
 
 from __future__ import annotations
@@ -132,7 +128,7 @@ def find_runner() -> Path:
 
 
 def ensure_certs(directory: Path) -> tuple[Path, Path, Path]:
-    """生成或复用 run_guest_https.py 使用的本地 CA、服务器证书与私钥。"""
+    """Create or reuse the local CA, server certificate and key used by run_guest_https.py."""
     try:
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization

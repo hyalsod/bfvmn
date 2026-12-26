@@ -1,17 +1,18 @@
-/* md5_core.c —— MD5 压缩函数最小内核：只做一块压缩，不含 IO，用于观察
- * gcc 生成的指令与栈需求。运行无输出（入口 main_，返回值取 st[0] 低 8 位）。
+/* md5_core.c -- minimal MD5 compression function kernel: compresses only one
+ * block, no I/O, intended to inspect the instructions and stack usage generated
+ * by gcc. Produces no output (entry main_, return value is the low 8 bits of st[0]).
  */
 typedef unsigned int u32;
 
 static u32 rotl(u32 x, int n) { return (x << n) | (x >> (32 - n)); }
 
-/* MD5 的 4 个轮函数 */
+/* The four MD5 round functions */
 #define F(x,y,z) (((x) & (y)) | (~(x) & (z)))
 #define G(x,y,z) (((x) & (z)) | ((y) & ~(z)))
 #define H(x,y,z) ((x) ^ (y) ^ (z))
 #define I(x,y,z) ((y) ^ ((x) | ~(z)))
 
-/* 64 步的移位量表 */
+/* Shift amounts for the 64 steps */
 static const unsigned char S[64] = {
     7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
     5,9,14,20, 5,9,14,20, 5,9,14,20, 5,9,14,20,
@@ -19,7 +20,7 @@ static const unsigned char S[64] = {
     6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21
 };
 
-/* 只做 1 个 64 字节块的压缩，M 从参数传入（避免静态数组） */
+/* Compress a single 64-byte block; M is passed in to avoid a static array */
 void md5_block(u32 st[4], const u32 M[16]) {
     u32 a = st[0], b = st[1], c = st[2], d = st[3];
     int i;

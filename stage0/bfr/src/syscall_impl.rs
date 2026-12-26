@@ -1,5 +1,10 @@
-//! BFSC1/BFSC2 transport and host implementation of Linux RV32 syscalls.
-//! Rust port of `stage0/linux_syscalls.h` and `stage0/linux_sockets.h`.
+//! Host implementation of the Linux RV32 syscall transport (BFSC1/BFSC2).
+//!
+//! Frames arrive on the BF output stream (`0x1e` + `BFSC2 ...`), are parsed
+//! and dispatched here, and replies are written back to the BF input stream.
+//! The call list and wire format match `stage2/linux_syscalls.py`; see
+//! `../../SYSCALLS.md` for the protocol and supported calls. Buffer limits
+//! (`SC_MAX_DATA`, `SC_MAX_FDS`, ...) are defined at the top of this file.
 
 use crate::io::{InBuf, OutBuf};
 use crate::syscall::LinuxIo;
@@ -866,7 +871,7 @@ mod plat {
 
 }
 
-/// 映射宿主 errno 到 Linux errno。
+/// Map a host errno to a Linux errno.
 fn linux_errno(e: i32) -> i32 {
     let ep = |v: i32| e == v;
     if ep(libc::EPERM) {
@@ -922,7 +927,7 @@ fn linux_errno(e: i32) -> i32 {
     }
 }
 
-/// 将当前宿主 errno 转为负的 Linux errno。
+/// Convert the current host errno to a negative Linux errno.
 fn sc_err() -> i32 {
     -linux_errno(plat::errno())
 }
@@ -1093,7 +1098,7 @@ fn zero_find_data() -> WindowsFindData {
     unsafe { std::mem::zeroed() }
 }
 
-/// 解析相对路径；成功返回 0，失败返回负的 Linux errno。
+/// Resolve a relative path; returns 0 on success or a negative Linux errno on failure.
 fn sc_resolve_path(st: &State, dirfd: i32, path: &[u8], out: &mut Vec<u8>) -> i32 {
     let plen = path.len();
     let absolute = !path.is_empty()
@@ -3176,7 +3181,7 @@ mod socks {
             *native |= MSG_WAITALL;
             used |= 256;
         }
-        // Windows 未定义 MSG_NOSIGNAL：接受该标志但不传给宿主。
+        // Windows has no MSG_NOSIGNAL: accept the flag but do not pass it to the host.
         used |= flags & 16384;
         if flags == used {
             0
@@ -3517,8 +3522,8 @@ mod socks {
                 return sock_error();
             }
             rflags |= 32;
-            // Windows 在 WSAEMSGSIZE 时不会回填来源地址；用对端/本地地址补齐，
-            // 以保持与 C 宿主一致的 family 与 addrlen 语义。
+            // Windows does not fill in the source address on WSAEMSGSIZE; fill it
+            // from the peer/local address to keep the C host's family/addrlen semantics.
             if r.a5 != 0 {
                 let mut tmp = SockStorage::zero();
                 let mut tmplen: i32 = 128;

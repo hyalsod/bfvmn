@@ -1,3 +1,12 @@
+//! Entry point for the `bfr` Brainfuck runner.
+//!
+//! Flow: parse CLI (`cli.rs`) -> load `.bf`/`.bfc` (`loader.rs`, `parse.rs`) ->
+//! fold and optimize into `Program` (`optimizer.rs`) -> consult/update
+//! `.bfr_cache` (`cache.rs`) -> execute with the interpreter (`interp.rs`),
+//! JIT/AOT (`jit.rs`) or the heatmap trace backend (`heat.rs`) -> print
+//! statistics (`stats.rs`). Linux syscall transport lives in `syscall*.rs`.
+//! See `README.md` for options, cache format, heatmaps and exit codes.
+
 mod cache;
 mod cli;
 mod heat;
@@ -92,7 +101,7 @@ fn main() {
         || cfg.heat_data.is_some()
         || cfg.heat_region_map.is_some();
 
-    // 热力图模式必须保留原始指令映射，不能使用优化后的缓存。
+    // Heatmap mode needs the original instruction mapping, so it cannot use the optimized cache.
     if heat_on {
         let loaded = match load_program(&cfg.prog_path, cfg.fold) {
             Ok(l) => l,
@@ -266,7 +275,7 @@ fn main() {
         }
     };
     if stats.backend == "interp" && matches!(cfg.backend, Backend::Jit | Backend::Aot) {
-        // 原生后端不支持的程序自动回退到优化解释器。
+        // Programs unsupported by the native backend fall back to the optimizing interpreter.
         stats.backend = if cfg.backend == Backend::Jit { "jit" } else { "aot" };
     }
     finish(&cfg, &mut stats, load_seconds, parse_seconds, opt_seconds, t_all, &mut tape, &mut out, &mut input, &mut sys);

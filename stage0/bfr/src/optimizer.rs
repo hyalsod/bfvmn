@@ -1,3 +1,13 @@
+//! Optimization passes and loop classification.
+//!
+//! Input is the folded raw operation stream from `parse.rs`. Passes include
+//! lexical cleanup, dead-store elimination inside straight-line blocks,
+//! constant propagation, loop classification (Clear, Linear/Even, IfClear,
+//! Scan, Byte, Walk, Cache) and loop deduplication/caching. Output is the
+//! optimized `Program` IR consumed by the interpreter, JIT/AOT and trace
+//! backends. Every optimized op keeps the original command weight so step
+//! counts stay equal to the folded program. See `README.md` for the pass list.
+
 use crate::op::*;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -289,7 +299,7 @@ fn compact_raw(mut ops: Vec<RawOp>) -> Vec<RawOp> {
         map[r] = w as u32;
         let mut op = ops[r];
         if op.kind == RAW_NOP {
-            // 保留步数权重但去掉空操作，避免打断循环模式识别。
+            // Keep the step weight but drop the no-op so it does not break loop pattern matching.
             carry_w = carry_w.saturating_add(op.w);
             continue;
         }

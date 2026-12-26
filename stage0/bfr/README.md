@@ -1,8 +1,13 @@
 # bfr
 
-`bfr` 是 `stage0` 下的 Brainfuck 执行器，使用 Rust 2024 edition 实现，针对执行性能优化，支持传统解释器、x86-64 JIT 与 AOT 缓存后端。
+[简体中文](README.zh.md)
 
-## 构建与运行
+`bfr` is the stage0 Brainfuck executor, implemented in Rust (2024 edition). It
+reads plain `.bf` text or compressed `.bfc` files, folds and optimizes the
+program, and executes it with an optimizing interpreter, an x86-64 JIT or an AOT
+cache backend. It also provides heatmaps and the Linux RV32 syscall transport.
+
+## Build and run
 
 ```sh
 cd stage0/bfr
@@ -10,79 +15,179 @@ cargo build --release
 printf 'abc' | ./target/release/bfr ../../build/md5.bf
 ```
 
-`md5.bf` 输出 `900150983cd24fb0d6963f7d28e17f72`。首次运行会在源文件旁生成 `<program>.bfr_cache`，之后的运行直接加载缓存中的优化结果（`--no-cache` 可禁用缓存；使用 JIT/AOT 时缓存同时保存原生代码）。
+`md5.bf` prints `900150983cd24fb0d6963f7d28e17f72`. The first run writes
+`<program>.bfr_cache` next to the program; later runs load the optimized IR from
+the cache. `--no-cache` disables both reading and writing; JIT/AOT also stores
+native code in the cache when enabled.
 
-## 命令行
+## Command line
 
-`bfr [options] program.(bf|bfc) [input-file]`，常用选项：
+`bfr [options] program.(bf|bfc) [input-file]`
 
-- `--interp` / `--jit`(`--fast`) / `--aot` / `--backend NAME`：选择执行后端，默认 `auto`（优化解释器）。
-- `--no-fold`、`--no-opt`：关闭折叠或优化 pass。
-- `--no-cache`：不读取也不写入 `.bfr_cache`。
-- `--max-steps N`、`--max-tape N`、`--allow-negative`、`-i FILE`、`-o FILE`、`--dump-tape FILE`。
-- `--linux-syscalls`、`--trace-syscalls`：启用 BFSC1/BFSC2 Linux RV32 syscall 传输。
-- `--heatmap`、`--heatmap-code FILE`、`--heatmap-mem FILE`、`--heatmap-ptr FILE`、`--heatmap-width N`、`--heatmap-data FILE`、`--heatmap-region-map FILE`、`--heatmap-region-data FILE`。
-- `--stats-json`、`--quiet`、`--check`。
+| Option | Meaning |
+| --- | --- |
+| `--interp` | optimizing interpreter |
+| `--jit`, `--fast` | x86-64 JIT backend |
+| `--aot` | AOT backend (build or load native code from cache) |
+| `--backend auto\|interp\|jit\|aot` | select backend; default `auto` (optimizing interpreter) |
+| `--no-fold` | disable run-length folding (also disables optimizer passes) |
+| `--no-opt`, `--no-optimize` | skip optimizer passes |
+| `--no-cache` | do not read or write `.bfr_cache` |
+| `--max-steps N` | abort with exit code 3 after N steps (0 = unlimited) |
+| `--max-tape N` | tape span limit in bytes (default 67108864, 0 = unlimited) |
+| `--allow-negative` | allow the data pointer below address 0 |
+| `-i, --input FILE` | read `,` input from FILE |
+| `-o, --output FILE` | write program output to FILE |
+| `--dump-tape FILE` | write tape `[min..max]` as raw bytes at exit |
+| `--linux-syscalls` | enable Linux RV32 syscall transport (BFSC1/BFSC2) |
+| `--trace-syscalls` | trace syscall requests/replies on stderr (requires `--linux-syscalls`) |
+| `--heatmap` | enable code + memory + pointer heatmaps |
+| `--heatmap-code FILE` | code execution-count BMP |
+| `--heatmap-mem FILE` | memory access-count BMP |
+| `--heatmap-ptr FILE` | pointer-position BMP |
+| `--heatmap-width N` | cells per heatmap row |
+| `--heatmap-data FILE` | raw counts TSV |
+| `--heatmap-region-map FILE` | BF range → region map TSV |
+| `--heatmap-region-data FILE` | per-region counts TSV (with `--heatmap-region-map`) |
+| `--stats-json` | print statistics as JSON on stderr |
+| `--quiet` | suppress human-readable statistics |
+| `--check` | parse and validate only |
 
-退出码：`0` 正常（或 guest exit 状态），`1` 运行时/I/O/磁带错误，`2` 解析错误，`3` 超出 `--max-steps`。
+Exit codes: `0` normal (or guest exit status), `1` runtime/IO/tape error,
+`2` parse or corruption error, `3` `--max-steps` exceeded (or tape error with
+`--allow-negative`).
 
-## 运行流程
+## Pipeline
 
-1. **加载**：`loader.rs` 流式读取 `.bf`；`.bfc` 识别 `BFC\x04` 头并通过 `build.rs` 编译的 `stage0/lzma` 7-Zip LZMA SDK 解码器分块解码，边解码边送入解析器，校验解压长度。
-2. **解析/折叠**：`parse.rs` 流式解析，合并连续 `+/-` 与 `>/<` 游程，建立括号匹配；支持任意大文件且不整体驻留源文本。
-3. **优化**：`optimizer.rs` 生成优化 IR 与循环侧表（可通过 `--no-opt` 跳过）。
-4. **执行**：`interp.rs`、`jit.rs`、`heat.rs` 分别提供解释器、原生代码、追踪/热力图后端；`cache.rs` 负责 `.bfr_cache` 读写。
+1. **Load** (`loader.rs`): `.bf` is read in 1 MiB chunks. `.bfc` is detected by
+   the `BFC\x04` header and decoded with the 7-Zip LZMA SDK decoder in
+   `stage0/lzma/` (compiled by `build.rs`). Decoded 1 MiB chunks are fed to the
+   parser; the declared length and the LZMA end marker are verified. A corrupt
+   or truncated file is reported as corruption rather than a bracket error.
+2. **Parse/fold** (`parse.rs`): streaming parse, merges runs of `+/-` and `>/<`,
+   builds bracket matches. Supports arbitrarily large files without keeping the
+   source text in memory.
+3. **Optimize** (`optimizer.rs`): produces optimized IR and loop side tables
+   (`--no-opt` skips this). The optimized program keeps original command weights
+   so step counts stay identical to the folded program.
+4. **Execute**: `interp.rs`, `jit.rs` and `heat.rs` provide the interpreter,
+   native code and tracing/heatmap backends; `cache.rs` handles `.bfr_cache`.
 
-## 优化内容
+## Optimizations
 
-- **词法级**：游程折叠、相邻同向 `+/-` 与 `>/<` 合并抵消、权重转移。
-- **窥孔/死代码**：直线块内被覆盖的加法死存储消除、无操作压缩、常量传播；已知为零的循环直接跳过，已知非零的 `[` 消去条件判断。
-- **数据流/循环**：循环分类为 Clear、Linear/Even（闭式迭代次数与目标增量）、IfClear、Scan、Byte、Walk、通用 Cache；共享循环形状与结果缓存，记录输入/输出/步数用于后续命中。
-- **指针与内存**：偏移折叠（`ptr` 仅在必要时移动）、相对偏移访存、小初始磁带按需几何增长、`--max-tape`/负地址检查。
-- **步数口径**：优化操作保存原始命令权重，统计步数与原始折叠操作一致。
+- **Lexical**: run-length folding, merging/cancelling adjacent same-direction
+  `+/-` and `>/<`, weight transfer.
+- **Peephole / dead code**: dead-store elimination inside straight-line blocks
+  (an addition overwritten before any read), no-op removal, constant
+  propagation; loops known to be zero are skipped, `[` on a known nonzero cell
+  is removed.
+- **Dataflow / loops**: loops are classified as Clear, Linear/Even (closed-form
+  iteration count and target delta), IfClear, Scan, Byte, Walk or generic Cache.
+  Identical loop shapes share results, and loop caches record input/output/step
+  counts for later hits.
+- **Pointer and memory**: offset folding (`ptr` moves only when needed),
+  relative offset access, geometric tape growth, `--max-tape` / negative address
+  checks.
+- **Step counting**: optimized ops keep original command weights; reported steps
+  match the original folded operations.
 
-## 后端与缓存
+The folding is what makes large programs practical: the generated BF is much
+larger than the stage1 source, and a single folded operation can cover a whole
+run of `+ - > <` characters. Step counts remain comparable because folding does
+not change the weight of each character.
 
-- **解释器**（默认）：优化 IR 直接派发，热路径使用原始指针与循环闭式快路径；循环结果缓存降低重复循环派发。
-- **JIT**（`--jit`/`--fast`）：`jit.rs` 将支持的 IR（Add/Move/Out/In/Clear/Linear/IfClear/Set/JZ/JNZ/CacheJZ/CacheJNZ）编译为位置无关 x86-64 机器码，通过 `JitCtx` 函数指针调用 I/O 与磁带扩容辅助函数；不支持或超大的程序自动回退解释器（统计中 `jit_code_bytes=0`）。
-- **AOT**（`--aot`）：复用 JIT 代码生成，首次运行时编译原生代码并连同优化 IR 写入 `.bfr_cache`，后续运行直接加载执行，无需单独的编译或运行镜像命令。缓存以源文件 192-bit 哈希与折叠/优化选项校验，机器码仅含相对跳转和间接调用，可跨进程复用。
-- **缓存**：`cache.rs` 保存 `Program`（IR、循环侧表、解析统计）及可选原生代码，IR 与原生代码分别用 LZ4 块压缩存储（`md5.bf` 的缓存约 5.4 MB）；默认运行自动写入/读取优化结果，`--aot`/`--jit` 在需要时把原生代码写回缓存。
+## Backends and cache
 
-## 热力图
+- **Interpreter** (default): dispatches optimized IR directly. Hot paths use raw
+  pointers and closed-form loop fast paths; loop result caching reduces repeated
+  dispatch.
+- **JIT** (`--jit` / `--fast`): `jit.rs` compiles supported IR (`Add`, `Move`,
+  `Out`, `In`, `Clear`, `Linear`, `IfClear`, `Set`, `JZ`, `JNZ`, `CacheJZ`,
+  `CacheJNZ`, `Nop`) into position-independent x86-64 machine code. I/O and tape
+  growth go through function pointers in `JitCtx`. Programs with unsupported ops
+  (`Scan`, `Byte`, `Walk`) or excessive code size fall back to the interpreter
+  (`jit_code_bytes=0` in statistics).
+- **AOT** (`--aot`): reuses JIT code generation. On first run it compiles native
+  code and stores it with the optimized IR in `.bfr_cache`; later runs load and
+  execute it directly. Native code uses only relative jumps and indirect calls
+  through the context, so it can be reused across processes. No separate
+  compile/run-image step is needed.
+- **Cache** (`cache.rs`): magic `BFRCACHE`, version 5, 72-byte header holding
+  version, flags, a 128-bit content hash plus the 64-bit file length (192 bits
+  total), and uncompressed/compressed lengths of IR and native code. Both IR and
+  native code are stored with LZ4 block compression. Candidate paths are: next
+  to the source, the current directory, and on Windows
+  `%USERPROFILE%\AppData\LocalLow\bfr\cache\<hash[0]>.bfr_cache`. A mismatched
+  or corrupt cache is ignored and rebuilt.
 
-热力图模式（`--heatmap*`）不运行会改变指令映射的优化 pass，也不使用 JIT/AOT 快速路径，而是由 `heat.rs` 的追踪后端直接解释原始折叠操作：
+The cache is keyed by the source content hash and the fold/optimize flags, so
+changing either the program or the flags causes a rebuild instead of loading a
+stale result.
 
-- `code`：按原始 BF 字符展开每个折叠操作的执行次数。
-- `mem`：统计 `+ - . , [ ]` 对单元地址的访问次数。
-- `ptr`：统计每一步后的指针地址；折叠移动用差分数组做区间加。
-- Clear/Linear/Even 循环使用闭式展开统计，其余循环逐操作执行，保证与 `--no-fold` 结果逐位一致。
-- 输出 24 位自底向上 BMP（暖色对数渐变）、原始计数 TSV，以及按区间映射聚合的区域热力 TSV。
-- 未启用热力图时不分配任何统计数组、不在热路径增加分支。
+## Heatmaps
+
+Heatmap mode (`--heatmap*`) does not run optimizer passes that change the
+instruction mapping and does not use JIT/AOT fast paths. `heat.rs` interprets
+folded raw operations directly:
+
+- `code`: expands each folded operation to per-BF-character execution counts.
+- `mem`: counts accesses to each cell address from `+ - . , [ ]` (pointer moves
+  are not counted).
+- `ptr`: counts the pointer address after each step; folded moves use a
+  difference array for range addition, so long moves stay O(1).
+- Clear/Linear/Even loops are expanded in closed form; other loops run op by op,
+  so results match `--no-fold` byte for byte.
+- Outputs are 24-bit bottom-up BMP files (log-normalized warm color ramp), raw
+  count TSV (`#code`, `#memory`, `#pointer` sections) and region aggregation TSV.
+- Width defaults to `ceil(sqrt(cells))`; the last row is padded with black.
+- Region map: TSV lines `start<TAB>end<TAB>region` (`#` comments), half-open
+  ranges covering `[0, n_cmd)` exactly. Output starts with
+  `#region<TAB>id<TAB>exec` and ends with `#total`.
+- When no heatmap is enabled, no statistics arrays are allocated and no branch
+  is added to hot loops.
 
 ## Linux syscalls
 
-`--linux-syscalls` 启用标准 stdio 传输：BF 输出中 `0x1e` 开始 BFSC1（`BFSC1 nr a0 a2 a3 : payload`）或 BFSC2（`BFSC2 nr a0..a5 : blob[:blob]*`）帧，以 `\n` 结束；回复为 8 位十六进制返回值，BFSC2 成功时附带 `:hexdata`。`syscall.rs`/`syscall_impl.rs` 实现身份、时间、随机数、文件/目录、管道/dup/fcntl、stat/getdents64、退出以及 socket（socketpair、TCP/UDP、send/recv/msg、选项、shutdown 等）调用。`--trace-syscalls` 在 stderr 输出 `[bfr:syscall]` 跟踪；JIT/AOT 通过上下文中的辅助函数调用同一引擎。
+`--linux-syscalls` enables the stdio transport. BF output containing `0x1e`
+starts a BFSC2 frame (`BFSC2 nr a0..a5 : blob[:blob]*`) or BFSC1 frame
+(`BFSC1 nr a0 a2 a3 : payload`), terminated by `\n`. Replies are 8 hex digits,
+with `:hexdata` appended for successful BFSC2 calls that return data. The
+compiler emits BFSC2; the runner also accepts BFSC1 for manual protocol
+debugging and existing tests.
 
-## 关于 LLVM
+`syscall.rs` / `syscall_impl.rs` implement identity, time, random,
+file/directory, pipe/dup/fcntl, stat/getdents64, exit and socket calls
+(socketpair, TCP/UDP, send/recv/msg, options, shutdown). `--trace-syscalls`
+prints `[bfr:syscall]` lines on stderr even with `--quiet`. JIT/AOT call the
+same engine through context helpers. See [../../SYSCALLS.md](../../SYSCALLS.md)
+for the supported call list and protocol details.
 
-未将 LLVM 作为默认依赖：项目运行环境不保证存在 LLVM/clang/llc；且热力图要求保留原始 BF 指令到机器码的精确映射，LLVM 优化会合并/消除指令，需额外维护调试位置与计数插桩，成本高且易破坏统计一致性。当前采用自带的轻量 x86-64 代码生成器，生成位置无关、可缓存的原生代码，同时保留追踪后端作为热力图的精确路径。
+## About LLVM
 
-## 源码结构
+LLVM is not a default dependency. The build environment is not guaranteed to
+have LLVM/clang/llc, and heatmaps require preserving the exact mapping from
+original BF instructions to machine code; LLVM optimization merges or removes
+instructions, which would require extra debug-location and instrumentation work
+and could break heatmap consistency. The project uses its own lightweight
+x86-64 code generator, which produces position-independent cacheable native
+code while the tracing backend remains the exact path for heatmaps.
 
-| 文件 | 作用 |
+## Source layout
+
+| File | Purpose |
 | --- | --- |
-| `src/main.rs` | 命令行流程、缓存/后端调度、统计输出 |
-| `src/cli.rs` | 选项解析与校验 |
-| `src/loader.rs` | `.bf`/`.bfc` 流式加载与哈希 |
-| `src/parse.rs` | 流式解析、折叠、括号匹配 |
-| `src/op.rs` | 原始/优化 IR 与循环侧表定义 |
-| `src/optimizer.rs` | 优化 pass、循环分类、IR 发射 |
-| `src/interp.rs` | 优化解释器与循环结果缓存 |
-| `src/jit.rs` | x86-64 JIT/AOT 编译与执行 |
-| `src/cache.rs` | `.bfr_cache` 序列化与校验 |
-| `src/heat.rs` | 热力图统计、追踪执行、BMP/TSV 输出 |
-| `src/syscall.rs` | Linux syscall 对外接口 |
-| `src/syscall_impl.rs` | BFSC1/BFSC2 与 host syscall 实现 |
-| `src/tape.rs` | 可增长双向磁带 |
-| `src/io.rs` | 输入输出缓冲 |
-| `src/stats.rs` | 运行统计与人类/JSON 输出 |
+| `src/main.rs` | CLI flow, cache/backend dispatch, statistics output |
+| `src/cli.rs` | option parsing and validation |
+| `src/loader.rs` | `.bf`/`.bfc` loading and file hash |
+| `src/parse.rs` | streaming parse, folding, bracket matching |
+| `src/op.rs` | raw/optimized IR and loop side-table definitions |
+| `src/optimizer.rs` | optimization passes, loop classification, IR emission |
+| `src/interp.rs` | optimizing interpreter and loop result cache |
+| `src/jit.rs` | x86-64 JIT/AOT code generation and execution |
+| `src/cache.rs` | `.bfr_cache` serialization and validation |
+| `src/heat.rs` | heatmap statistics, tracing execution, BMP/TSV output |
+| `src/syscall.rs` | Linux syscall interface |
+| `src/syscall_impl.rs` | BFSC1/BFSC2 transport and host syscall implementation |
+| `src/tape.rs` | growable bidirectional tape |
+| `src/io.rs` | input/output buffers |
+| `src/stats.rs` | run statistics and human/JSON output |

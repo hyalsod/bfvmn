@@ -1,36 +1,41 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stage1/s1_to_bf.py —— 把 stage1（三磁带 32 位 BF）翻译成标准 Brainfuck（stage0）。
+"""stage1/s1_to_bf.py — translate stage1 (three-tape 32-bit BF) into standard Brainfuck (stage0).
 
-## 核心洞察：stage1 的指针是**编译期常量**
+## Key insight: stage1 pointers are **compile-time constants**
 
-stage1 可用 `>N`/`<N` 移一格，或 `>N#k`/`<N#k` 移 k 格；`[N`/`]N` 必须配对、循环进出时指针相同。
-因此**每条 stage1 指令执行时，三条磁带的指针 P1/P2/P3 都是编译期可算出的常量**。
-于是整份翻译是**纯静态**的：每条指令作用在哪个单元的哪个字节，编译期完全已知。
-`>N` / `<N` 只是编译期记账，**不生成任何 BF 代码**。
+stage1 can move one slot with `>N`/`<N`, or k slots with `>N#k`/`<N#k`; `[N`/`]N` must
+be paired and leave the pointer unchanged on loop entry and exit. Therefore **at every
+stage1 instruction the three tape pointers P1/P2/P3 are compile-time constants**.
+The whole translation is thus **purely static**: which cell and which byte each
+instruction touches is fully known at compile time. `>N` / `<N` only update compile-time
+bookkeeping and **emit no BF code**.
 
-## 表示：4 × 8bit 字节通道
+## Representation: 4 × 8bit byte lanes
 
-每个 32 位 cell 存成 4 个 BF cell（小端），每格一个字节。理由见
-`../REPRESENTATION.md`：BF 的 cell 本身就是 8 位，当字节用才省。
+Each 32-bit cell is stored as four BF cells (little-endian), one byte per cell. The
+rationale is in `../REPRESENTATION.md`: a BF cell is itself 8 bits, so treating it as a
+byte is what makes this representation compact.
 
-## 已实现 / 未实现的指令
+## Implemented / unimplemented instructions
 
-已实现（都有差分测试）：
-    `+N -N >N <N [N ]N .N ,N zN`        基础
-    `kN#v aN#v qN#v bN#v rN#v`          置常量 / 加常量 / 减常量
-    `AN#v ON#v XN#v`                    与/或/异或常量
-    `~N`                                取反
-    `LN#v JN#v GN#v HN#v IN#v`          与常量比较、移位
-    `q r & | ^ * u d e s t c w`         邻接或绝对下标，另有邻接交换 x
-    `uN#v dN#v eN#v DN#v EN#v`          无符号高位乘法、除法和取余
+Implemented (all covered by differential tests):
+    `+N -N >N <N [N ]N .N ,N zN`        basic
+    `kN#v aN#v qN#v bN#v rN#v`          set constant / add constant / subtract constant
+    `AN#v ON#v XN#v`                    AND/OR/XOR with constant
+    `~N`                                bitwise NOT
+    `LN#v JN#v GN#v HN#v IN#v`          compare with constant, shifts
+    `q r & | ^ * u d e s t c w`         adjacent or absolute index, plus adjacent swap x
+    `uN#v dN#v eN#v DN#v EN#v`          unsigned high multiply, divide, remainder
 
-未实现（显式报错，不会静默生成错码）：
-    `M`（立即数乘法）、
-    `pN=j PN=j`（字节通道指令）、`g h i n`（一元操作）
+Unimplemented (raise an explicit error instead of silently emitting wrong code):
+    `M` (multiply by immediate),
+    `pN=j PN=j` (byte-lane instructions), `g h i n` (unary operations)
 
-未实现的原因是**工作量**而非不可能：这些都需要在字节通道下逐位展开，
-本实现优先保证「已实现部分绝对正确 + 与位置无关」。
+They are unimplemented because of **effort**, not impossibility: each would need to be
+expanded bit by bit over the byte lanes. This implementation prioritizes "the implemented
+part is absolutely correct + position-independent". See `../LOWERING.md` for the layout
+and coverage of the lowering, and `SPEC.md` for the source language semantics.
 """
 
 from __future__ import annotations
@@ -53,39 +58,41 @@ class LowerError(Exception):
 
 
 class Gen(WordOpsMixin, RuntimeOpsMixin, ByteBF):
-    """带通用 32 位运算（运行时操作数）的 BF 生成器。"""
+    """BF generator with general 32-bit operations (runtime operands)."""
 
 
-# 槽内 scratch 分配（bytebf 提供 36 格：S[0..35]）
+# Scratch allocation within a slot (bytebf provides 36 cells: S[0..35])
 #
-# ⚠ 约束：`w_add_const` 需要连续 10 格（T[0..9]）；`byte_bitop` 需要 26 格；
-# `w_*` 系列宏内部会清空传给它的每个格。所以：
-#   - 立即数加法用 S[0..9]
-#   - 通用运算用 S[2..27]（26 格）
-#   - 循环标志固定在 S[29]，每次使用前重新计算
-#   - 乘法/比较用 S[0..31] 作临时区，S[32..35] 存放结果
-T_ADD = list(range(10))          # S[0..9]  → w_add_const（需连续 10 格）
-T_GEN = list(range(2, 28))       # S[2..27] → byte_bitop / w_bitop（26 格）
-T_OUT = 28                       # 通用位运算的输出格（必须在 T_GEN 之外）
-T_FLAG = 29                      # 循环标志（固定地址，嵌套循环互不干扰）
-T_SPARE = [30, 31]               # 零散备用
+# Constraint: `w_add_const` needs 10 contiguous cells (T[0..9]); `byte_bitop` needs 26
+# cells; the `w_*` macro family clears every cell passed to it. Therefore:
+#   - immediate addition uses S[0..9]
+#   - general operations use S[2..27] (26 cells)
+#   - the loop flag is fixed at S[29] and recomputed before each use
+#   - multiply/compare use S[0..31] as scratch and S[32..35] to hold the result
+T_ADD = list(range(10))          # S[0..9]  -> w_add_const (needs 10 contiguous cells)
+T_GEN = list(range(2, 28))       # S[2..27] -> byte_bitop / w_bitop (26 cells)
+T_OUT = 28                       # output cell for general bit operations (must be outside T_GEN)
+T_FLAG = 29                      # loop flag (fixed address so nested loops do not interfere)
+T_SPARE = [30, 31]               # spare cells
 
 
 class Translator:
     def __init__(self, sink=None, line_owners=None, explain=False):
-        self.b = Gen(sink=sink)         # sink 非空时流式输出 BF 字节块
-        self.P = [0, 0, 0]            # 三条磁带的当前指针（编译期常量）
+        self.b = Gen(sink=sink)         # when sink is not None, stream BF byte chunks to it
+        self.P = [0, 0, 0]            # current pointer of each of the three tapes (compile-time constant)
         self.n_ins = 0
         self.stats: dict[str, int] = {}
         self._loop_depth = 0
-        # 代码热力映射（可选）：line_owners[stage1 行号-1] 是归属标签。
-        # 记录每条 stage1 指令生成的 BF 字节区间 [start, end)，相邻同归属合并。
+        # Code heat map (optional): line_owners[stage1 line number - 1] is the owner label.
+        # Record the BF byte range [start, end) generated by each stage1 instruction,
+        # merging adjacent ranges with the same owner.
         self.line_owners = line_owners
         self._record = line_owners is not None
         self._walk_max = 0
         self.segments: list[tuple[int, int, str]] = []
-        # 编译解释（可选）：与 segments 一一对应的明细（stage1 操作构成、
-        # 源码行范围和 BF 片段预览）。只有 explain=True 时才采集。
+        # Compilation explanation (optional): details corresponding one-to-one with
+        # segments (stage1 op composition, source line range, and BF snippet preview).
+        # Collected only when explain=True.
         self.explain = bool(explain)
         self.details: list[dict] = []
 
@@ -94,7 +101,7 @@ class Translator:
     CACHE_ENTRIES = 4096
 
 
-    # ---------------- 地址 ----------------
+    # ---------------- addresses ----------------
     def W(self, tape: int) -> list[int]:
         return bytes_of(self.P[tape], tape)
 
@@ -105,17 +112,18 @@ class Translator:
     def _tick(self, name: str) -> None:
         self.stats[name] = self.stats.get(name, 0) + 1
 
-    # ---------------- 位提取 / 位操作 ----------------
+    # ---------------- bit extraction / bit manipulation ----------------
     def _extract_bit(self, src: int, i: int, S: list[int]) -> int:
-        """返回一个格地址，其值为 src 的第 i 位（0/1）。src 保持。
+        """Return a cell address whose value is bit i of src (0/1). src is preserved.
 
-        ## 原理
+        ## Principle
         `bit_i = 1  ⟺  (src mod 2^(i+1)) >= 2^i`
 
-        `mod 2^(i+1)` 用「反复减 2^(i+1)」实现（2 的幂，最多 256/2^(i+1) 次，
-        是常数）。再 `ge_const` 与 `2^i` 比较。
+        `mod 2^(i+1)` is implemented by repeated subtraction of 2^(i+1) (a power of
+        two, at most 256/2^(i+1) iterations, a constant). Then `ge_const` compares
+        with `2^i`.
 
-        代价 O(256)，与运行时值和磁带位置都无关。
+        Cost is O(256), independent of both the runtime value and the tape position.
         """
         per = 1 << (i + 1)
         half = 1 << i
@@ -141,10 +149,10 @@ class Translator:
         return out
 
     def _set_bit(self, a: int, i: int, S: list[int]) -> None:
-        """把 a 的第 i 位置 1（不变则不动）。"""
+        """Set bit i of a to 1 (no-op if it is already set)."""
         w = 1 << i
         f = self._extract_bit(a, i, S)
-        # 若 f == 0 则 a += w
+        # if f == 0 then a += w
         inv = S[18]
         self.b.clear(inv)
         self.b.ncopy(f, inv, S[13])
@@ -161,24 +169,24 @@ class Translator:
         self.b.clear(f)
 
     def _flip_bit(self, a: int, i: int, S: list[int]) -> None:
-        """翻转 a 的第 i 位。"""
+        """Flip bit i of a."""
         w = 1 << i
         f = self._extract_bit(a, i, S)
-        # f==1 → a -= w ; f==0 → a += w
+        # f==1 -> a -= w ; f==0 -> a += w
         inv = S[18]
         self.b.clear(inv)
         self.b.ncopy(f, inv, S[13])
         self.b.setv(S[13], 1)
         self.b.at(inv).raw("[")
         self.b.dec(inv)
-        self.b.clear(S[13])              # f==1 → 归零分支标志
+        self.b.clear(S[13])              # f==1 -> zero out the branch flag
         self.b.at(inv).raw("]")
-        # f==1 分支：a -= w
+        # f==1 branch: a -= w
         self.b.at(f).raw("[")
         self.b.dec(f)
         self.b.add(a, (-w) & 0xFF)
         self.b.at(f).raw("]")
-        # f==0 分支：a += w
+        # f==0 branch: a += w
         self.b.at(S[13]).raw("[")
         self.b.dec(S[13])
         self.b.add(a, w)
@@ -186,31 +194,32 @@ class Translator:
         self.b.clear(f)
         self.b.clear(inv)
 
-    # ---------------- 判定 ----------------
+    # ---------------- tests / flags ----------------
     def _emit_flag(self, w: list[int], S: list[int]) -> int:
-        """在**固定地址** S[T_FLAG] 上算出「w 非零」标志并返回该地址。
+        """Compute the "w is nonzero" flag at the **fixed address** S[T_FLAG] and return that address.
 
-        BF 的 `[` 与 `]` 必须作用在**同一个 cell** 上，因此这里用固定的
-        S[T_FLAG]；`[` 和 `]` 两端各自重新计算同一个位置即可。
+        BF `[` and `]` must act on the **same cell**, so a fixed address S[T_FLAG] is
+        used; both the `[` and `]` ends simply recompute the same position.
 
-        ⚠ 关键：`]` 端的标志必须在**循环体执行完之后**重新计算，
-        它反映的是 `w` 的当前值 —— 这正是 BF `]` 的语义（非零则跳回）。
+        Key: the flag at the `]` end must be recomputed **after the loop body has run**,
+        because it reflects the current value of `w` — which is exactly BF `]`
+        semantics (jump back if nonzero).
         """
         flag = S[T_FLAG]
         self.b.nonzero_flag(w, flag, S[16], S[18])
         return flag
 
     def _emit_loop_entry(self, w: list[int], S: list[int]) -> None:
-        """生成 `w[` —— 用 w 的「非零」标志驱动。"""
+        """Emit `w[` — driven by the "w is nonzero" flag."""
         flag = self._emit_flag(w, S)
         self.b.loop(flag)
 
     def _emit_loop_exit(self, w: list[int], S: list[int]) -> None:
-        """生成 `]` —— 与 `[` 使用**同一固定地址**的标志。"""
+        """Emit `]` — using the **same fixed-address** flag as `[`."""
         flag = self._emit_flag(w, S)
         self.b.endloop(flag)
 
-    # ---------------- 立即数族 ----------------
+    # ---------------- immediate family ----------------
     def _emit_imm(self, op: str, it: Ins, W: list[int],
                   S: list[int]) -> None:
         v = int(it.arg) & MASK32
@@ -218,7 +227,8 @@ class Translator:
             self.b.w_set_const(W, v)
             self._tick("set")
         elif op in "dDeEu":
-            # 立即数放在下一个槽的私有暂存区，与运算工作区分开。
+            # The immediate is placed in the next slot's private scratch area,
+            # separate from the operation scratch.
             operand = [scratch(self.P[it.tape] + 1, i) for i in range(8, 12)]
             self.b.w_set_const(operand, v)
             self._mul_div(op.lower(), W, operand, S, it.tape)
@@ -302,13 +312,14 @@ class Translator:
 
     def _emit_abs(self, op: str, it: Ins, W: list[int],
                   S: list[int]) -> None:
-        """`@k` 绝对下标形态（SPEC §2）。
+        """`@k` absolute-index form (SPEC §2).
 
-        `opN@k`：操作数 O 取磁带 N 的第 k 个单元（编译期常量下标）。
-        与邻接形态的区别：**O 不被清零**，因此可以反复使用同一个源单元 ——
-        这正是上层「寄存器机器」需要的（`add x1, x1, x2` 里 x2 必须保持）。
+        `opN@k`: operand O is cell k of tape N (a compile-time constant index).
+        Difference from the adjacent form: **O is not cleared**, so the same source
+        cell can be reused — which is exactly what the upper-level "register machine"
+        needs (`add x1, x1, x2` requires x2 to stay intact).
 
-        支持的双操作数：`q r & | ^ c w * s t`
+        Supported binary operations: `q r & | ^ c w * s t`
         """
         k = it.arg
         if op in "fF":
@@ -316,16 +327,16 @@ class Translator:
             return
         O = bytes_of(k, it.tape)
         GT = [S[i] for i in T_GEN]
-        if op == "c":                       # C = O（整格复制）
-            # W[0] 是当前磁头的**字节地址**，反算成 cell 号
+        if op == "c":                       # C = O (full-cell copy)
+            # W[0] is the **byte address** of the current head; convert back to a cell number
             self._cell_copy(self.P[it.tape], k, S, it.tape)
             self._tick("copy@")
-        elif op == "w":                     # O = C（整格复制）
+        elif op == "w":                     # O = C (full-cell copy)
             self._cell_copy(k, self.P[it.tape], S, it.tape)
             self._tick("write@")
-        elif op == "q":                     # C += O（O 保持）
+        elif op == "q":                     # C += O (O preserved)
             self.b.w_add_var(W, O, GT, keep_src=True); self._tick("add@")
-        elif op == "r":                     # C -= O（O 保持）
+        elif op == "r":                     # C -= O (O preserved)
             TMP = S[32:36]
             self.b.w_copy(TMP, O, S[31])
             for j in range(4):
@@ -335,7 +346,8 @@ class Translator:
             self._tick("sub@")
         elif op in "&|^":
             kind = {"&": "and", "|": "or", "^": "xor"}[op]
-            # w_bitop 保留源字。直接读 O，避免源副本与字节输出 S[T_OUT] 重叠。
+            # w_bitop preserves the source word. Read O directly to avoid overlapping
+            # the source copy with the byte output S[T_OUT].
             self.b.w_bitop(W, O, kind, GT, S[T_OUT])
             self._tick(kind + "@")
         elif op in "due":
@@ -407,7 +419,7 @@ class Translator:
 
     def _mul_div(self, op: str, W: list[int], O: list[int], S: list[int],
                  tape: int) -> None:
-        # 两个槽的私有暂存格；不占用任何 stage1 数据单元。
+        # Private scratch cells for the two slots; uses no stage1 data cell.
         temps = S + [scratch(self.P[tape] + 1, i) for i in range(6)]
         if op == "u":
             self.b.w_mul_hi_var(W, O, W, temps)
@@ -415,18 +427,22 @@ class Translator:
             self.b.w_divmod_var(W, O, W, temps, remainder=(op == "e"))
 
     def _mul_or_cmp(self, op: str, W: list[int], O: list[int], S: list[int]) -> None:
-        """乘法与比较都保留输入，独立计算结果后再写回，允许 W 与 O 同址。"""
-        # 乘法用满前 32 格。循环回边会重新计算标志，因此可以借用 S[T_FLAG]。
+        """Both multiply and compare preserve their inputs and write back after computing
+        the result separately, allowing W and O to alias."""
+        # Multiply uses all of the first 32 cells. The loop back edge recomputes the
+        # flag, so S[T_FLAG] can be borrowed.
         temps, result = S[:32], S[32:36]
         if op == "*":
-            # ncopy 要求临时格初值为零，循环条件等宏可能留下非零标志。
+            # ncopy requires temporary cells to start at zero; loop-condition macros
+            # may leave nonzero flags behind.
             for cell in temps:
                 self.b.clear(cell)
             self.b.w_mul_var(W, O, result, temps)
         elif W == O:
             self.b.w_set_const(result, 0)
         else:
-            # 最高字节加 128（模 256）即翻转符号位，将有符号序映射为无符号序。
+            # Adding 128 (mod 256) to the top byte flips the sign bit, mapping signed
+            # order onto unsigned order.
             if op == "s":
                 self.b.add(W[3], 128)
                 self.b.add(O[3], 128)
@@ -439,25 +455,29 @@ class Translator:
 
     def _cell_copy(self, dst: int, src: int, S: list[int],
                    tape: int = 0) -> None:
-        """dst = src（整格 4 字节复制，src 保持）。
+        """dst = src (full-cell 4-byte copy, src preserved).
 
-        ## 参数是 **cell 号**（不是字节地址）
-        `bytes_of(cell, tape)` 会把它换算成 BF 磁带的 4 个字节地址。
+        ## Parameters are **cell numbers** (not byte addresses)
+        `bytes_of(cell, tape)` converts them into the four byte addresses on the BF
+        tape.
 
-        ## 为什么必须逐字节
-        stage1 的一个单元在 BF 里占 4 个字节。`ByteBF.ncopy` 是**字节级**
-        原语，直接传 cell 号只会复制最低字节 —— 实测 `w1@11` 把
-        `0xf7537e82` 写成 `0x82`，高 3 字节全丢。
+        ## Why it must be byte by byte
+        One stage1 cell occupies four BF bytes. `ByteBF.ncopy` is a **byte-level**
+        primitive, so passing a cell number directly would copy only the lowest byte —
+        in practice `w1@11` wrote `0xf7537e82` as `0x82`, dropping the upper three
+        bytes.
 
-        ## 为什么每字节「先清零再复制」而不是先清全部
-        两种写法的移动次数相同；但"逐字节清+复制"的访存局部性更好
-        （清 0 和复制落在同一格附近），实测生成的 BF 更小。
+        ## Why "clear then copy" per byte instead of clearing everything first
+        Both variants perform the same number of moves; however, clearing and copying
+        byte by byte has better memory locality (clearing to 0 and copying stay near
+        the same cell), and in practice produces smaller BF.
         """
         if dst == src:
             return
         db = bytes_of(dst, tape)
         sb = bytes_of(src, tape)
-        # 把恢复源数据的临时格放在源旁边，避免第二次跨磁带往返。
+        # Put the temporary cell used to restore the source data next to the source,
+        # avoiding a second cross-tape round trip.
         t = scratch(src, 31)
         self.b.clear(t)
         for j in range(NBYTES):
@@ -466,28 +486,30 @@ class Translator:
         self.b.clear(t)
 
     def _word_temps(self, S: list[int]) -> list[int]:
-        """给 w_* 系列宏用的临时格表（S[2..19] 共 18 个）。
+        """Temporary cell list for the w_* macros (S[2..19], 18 cells).
 
-        为什么跳过 S[0]、S[1]：`w_add_const` 等宏内部会用 T[0..9]，
-        而 `_emit_flag` 用 S[15]；这里取 S[2..17] 避开两者。
+        Why skip S[0] and S[1]: macros such as `w_add_const` use T[0..9] internally,
+        and `_emit_flag` uses S[15]; taking S[2..19] here avoids both.
         """
         return S[2:20]
 
     def _byte_not(self, a: int, S: list[int]) -> None:
-        """a = 255 - a。"""
+        """a = 255 - a."""
         tmp = S[12]
         self.b.clear(tmp)
         self.b.ncopy(a, tmp, S[13])      # tmp = a
         self.b.setv(a, 255)
-        self.b.b_sub(a, tmp)             # a = 255 - a（tmp 被消耗）
+        self.b.b_sub(a, tmp)             # a = 255 - a (tmp is consumed)
         self.b.clear(S[13])
 
     def _cmp_const(self, W: list[int], v: int, S: list[int],
                    signed: bool) -> None:
-        """w = (w < v) ? 1 : 0（与常量比较）。结果写进 w 的低字节，其余清 0。
+        """w = (w < v) ? 1 : 0 (compare with a constant). The result goes into the low
+        byte of w; the remaining bytes are cleared to 0.
 
-        有符号比较用补码性质转化为无符号：翻转两个数的最高位后，
-        补码大小关系与无符号大小关系一致。
+        Signed comparison is converted to unsigned via two's-complement properties:
+        after flipping the top bit of both numbers, two's-complement ordering matches
+        unsigned ordering.
         """
         if signed:
             self.b.add(W[3], 128)
@@ -495,18 +517,19 @@ class Translator:
         self._cmp_u_const(W, v, S)
 
     def _cmp_u_const(self, W: list[int], v: int, S: list[int]) -> None:
-        """w = (w < v) ? 1 : 0，无符号。
+        """w = (w < v) ? 1 : 0, unsigned.
 
-        从最高字节向最低字节扫描，维护：
-            lt = 已确定 w < v
-            eq = 此前所有高位字节都相等
+        Scan from the highest byte down to the lowest, maintaining:
+            lt = already determined that w < v
+            eq = all higher bytes so far are equal
 
-        对每个字节 j：
+        For each byte j:
             if eq:
                 lt |= (w[j] < vb)
                 eq  = (w[j] == vb)
 
-        用 `ge_const` 判定大小，按字节减去常量并判零来检验相等。
+        Use `ge_const` to test ordering, and test equality by subtracting the constant
+        byte and checking for zero.
         """
         eq, lt = S[15], S[16]
         g, lt_w, ge_w = S[17], S[18], S[19]
@@ -514,7 +537,7 @@ class Translator:
         self.b.clear(lt)
         for j in range(3, -1, -1):
             vb = (v >> (8 * j)) & 0xFF
-            # g = eq 的一次性副本（eq 保持）
+            # g = one-shot copy of eq (eq is preserved)
             self.b.clear(g)
             self.b.ncopy(eq, g, S[13])
             self.b.at(g).raw("[")
@@ -531,7 +554,7 @@ class Translator:
                 self.b.clear(ge_w)
             self.b.at(g).raw("]")
             self.b.clear(g)
-        # 结果写进 W
+        # write the result into W
         for j in range(4):
             self.b.clear(W[j])
         self.b.at(lt).raw("[")
@@ -542,7 +565,7 @@ class Translator:
         self.b.clear(lt)
 
     def _lt_c(self, a: int, k: int, out: int, S: list[int]) -> None:
-        """out = (a < k) ? 1 : 0，k 常量。a 保持。O(256)。"""
+        """out = (a < k) ? 1 : 0 with constant k. a is preserved. O(256)."""
         self.b.ge_const(a, k, out, [S[10], S[11], S[12], S[13]])
         inv = S[14]
         self.b.clear(inv)
@@ -553,7 +576,7 @@ class Translator:
         self.b.clear(out)
         self.b.at(inv).raw("]")
 
-    # ---------------- 主翻译 ----------------
+    # ---------------- main translation ----------------
     def translate_ins(self, it: Ins) -> None:
         op, t = it.op, it.tape
         self.n_ins += 1
@@ -614,23 +637,23 @@ class Translator:
             self.b.endloop(W[0]); self._loop_depth -= 1
             self._tick("endloop-byte")
         elif op in "qr&|^*duestcwx":
-            # 双操作数指令：操作数 O 在 P+1
+            # binary operation: operand O is at P+1
             O = bytes_of(self.P[t] + 1, t)
             self._emit_binop(op, it, W, O, S)
         else:
             raise LowerError(
                 f"第 {it.pos} 行：指令 {op}{t+1} 尚未实现")
 
-    # ---------------- 双操作数（运行时） ----------------
+    # ---------------- binary operations (runtime) ----------------
     def _emit_binop(self, op: str, it: Ins, W: list[int], O: list[int],
                     S: list[int]) -> None:
-        """`C = C op O`（O 在 P+1）。
+        """`C = C op O` (O at P+1).
 
-        语义严格按 `stage1/SPEC.md`：
+        Semantics follow `stage1/SPEC.md` strictly:
             q +=   r -=   & and   | or   ^ xor
             * mul  u mulhu  d divu e remu  s slt  t sltu
-            c copy（C=O，O 保持）   w write（O=C，C 保持）   x swap
-        除 `c`/`w`/`x` 外，`O` 在运算后**被清零**。
+            c copy (C=O, O preserved)   w write (O=C, C preserved)   x swap
+        Except for `c`/`w`/`x`, `O` is **cleared** after the operation.
         """
         GT = [S[i] for i in T_GEN]
         if op == "c":
@@ -649,7 +672,7 @@ class Translator:
         if op == "q":
             self.b.w_add_var(W, O, GT, keep_src=False); self._tick("add")
         elif op == "r":
-            # C - O = C + (~O) + 1
+            # C - O = C + (~O) + 1 (two's-complement subtraction)
             self.b.not_word(O, S[0], S[1]) if hasattr(self.b, "not_word") else None
             for j in range(4):
                 self._byte_not(O[j], S)
@@ -701,7 +724,8 @@ class Translator:
 
     def _record_detail(self, start: int, end: int, owner: str,
                        items: list[Ins], head: str) -> None:
-        """记录与 BF 片段对应的单个 stage1 翻译项明细（相邻同归属合并）。"""
+        """Record the detail of a single stage1 translation item corresponding to a BF
+        snippet (adjacent items with the same owner are merged)."""
         if end <= start:
             return
         ops: dict[str, int] = {}
@@ -783,8 +807,10 @@ class Translator:
                 eq_value = 0
 
             if cache_fragments and it.op not in "><Y":
-                # BF 位移取决于指令使用的槽位和当前磁头。命中时重放
-                # 完全相同的字节，宏内部访问过的最高地址已经计入 max_addr。
+                # The BF displacement depends on the slot used by the instruction and
+                # on the current head. On a hit, replay the exact same bytes; the
+                # highest address touched inside the macro is already accounted for in
+                # max_addr.
                 key = (it.op, it.form, it.arg, it.tape, self.P[it.tape],
                        self.b.pos, eq_value)
                 cached = fragments.get(key)
@@ -822,12 +848,13 @@ class Translator:
         self.b.max_addr = max(self.b.max_addr, self._walk_max)
 
     def run(self, src: str) -> str:
-        """返回完整 BF 文本（一次性路径，测试与 --no-compress 使用）。"""
+        """Return the full BF text (one-shot path, used by tests and --no-compress)."""
         self._translate(src)
         return self.b.code()
 
     def stream(self, src: str) -> int:
-        """流式翻译：BF 字节块直接交给构造时的 sink，返回总字节数。"""
+        """Streaming translation: BF byte chunks go directly to the sink given at
+        construction; returns the total byte count."""
         self._translate(src, cache_fragments=self.b._stream)
         self.b.flush()
         return self.b.n_cmds

@@ -1,40 +1,48 @@
-# 示例程序
+# Examples
 
-所有命令均在项目根目录运行；示例使用 [`vm_stdio.h`](vm_stdio.h) 的字节输入
-输出，需要项目自带的 RISC-V GCC 工具链。除 `md5.c`（入口 `_start`）外，其余
-示例入口都是 `main_`。可省略 `--entry` 自动查找，也可显式写成 `--entry main_`。
+[简体中文](README.zh.md)
 
-默认输出 `.bfc` 压缩产物使用 Python 标准库 `lzma`（7-Zip LZMA 算法），无需
-安装第三方模块；不想压缩时可在命令中追加 `--no-compress` 生成未压缩 `.bf`
-（体积大几十到上百倍）。
+Run all commands from the repository root. Examples use the byte I/O in
+[`vm_stdio.h`](vm_stdio.h) and the bundled RISC-V GCC toolchain. Except for
+`md5.c` (entry `_start`), entries are `main_`; `--entry` may be omitted because
+the compiler searches `_start`, `main`, `main_` in that order.
 
-命名约定：
+Output defaults to compressed `.bfc` using Python's standard `lzma` module.
+Append `--no-compress` to produce plain `.bf`.
 
-| 前缀 | 含义 |
+The examples are grouped by what they demonstrate. Most print a short expected
+result; a few intentionally fail under the default configuration to show a
+boundary (missing M extension, runtime soft-float, or RAM capacity). Those cases
+are marked as expected failures, with the command that makes them pass when one
+exists.
+
+| Prefix | Meaning |
 | --- | --- |
-| `memory_*` | 内存模型示例：全局变量、链表指针、跨字访问、大栈缓冲区 |
-| `rv32m_*` | RV32M 乘除 / 64 位乘法示例，需 `--arch rv32im` |
-| `check_*` | 能力自检：运行成功并打印计算结果或格式化结果 |
-| `float_*` | 浮点示例：IEEE 754 位布局与编译期常量折叠可运行；运行期软浮点运算明确报错 |
-| `boundary_*` | 容量边界：默认配置下越界是预期行为，放宽参数后可通过 |
-| `md5*` | 真实程序与 MD5 压缩内核 |
-| `linux_*` | Linux RV32 系统调用示例（需 `--linux-syscalls`） |
+| `memory_*` | memory model: globals, linked list, cross-word access, large stack buffer |
+| `rv32m_*` | RV32M multiply/divide and 64-bit multiply, requires `--arch rv32im` |
+| `check_*` | capability checks printing computed or formatted results |
+| `float_*` | IEEE 754 layout and compile-time constant folding; runtime soft-float fails explicitly |
+| `boundary_*` | capacity boundaries: out-of-range by default, works with larger limits |
+| `md5*` | real program and MD5 compression core |
+| `linux_*` | Linux RV32 syscall examples, require `--linux-syscalls` |
 
-## 内存模型（`memory_*`）
+## Memory model (`memory_*`)
 
-### memory_globals.c —— 可写全局变量
+### memory_globals.c
 
-`.data` 初始化数组保存库存，`.bss` 零初始化数组记录销量。输入 `A` 到 `D`
-选择商品；其他输入或 EOF 选择 `B`。
+Writable globals: an initialized `.data` array holds stock, a zero-initialized
+`.bss` array counts sales. Input `A`–`D` selects an item; other input or EOF
+selects `B`.
 
 ```powershell
 'B' | python compiler.py examples/memory_globals.c --entry main_ --run
 # item B, remaining 3, sold 1
 ```
 
-### memory_list.c —— 链表与指针
+### memory_list.c
 
-从固定节点池构造链表，沿指针遍历，再原地反转。最多读取四个字符。
+Builds a linked list from a fixed node pool, traverses pointers, then reverses
+it in place. Reads up to four characters.
 
 ```powershell
 'abcd' | python compiler.py examples/memory_list.c --entry main_ --run
@@ -42,10 +50,11 @@
 # reversed: abcd
 ```
 
-### memory_bytes.c —— 跨 32 位字边界的字节缓冲区
+### memory_bytes.c
 
-输入 `0` 到 `3` 选择偏移（默认 `1`），以小端序读写四字节值；偏移 `1` 到 `3`
-会跨越 32 位字边界，使用字节指针保证 C 访问对齐合法。
+Selects byte offset `0`–`3` (default `1`) and reads/writes a 4-byte value in
+little-endian order. Offsets `1`–`3` cross a 32-bit word boundary; byte pointers
+keep C accesses aligned.
 
 ```powershell
 '3' | python compiler.py examples/memory_bytes.c --entry main_ --run
@@ -53,28 +62,28 @@
 # after:  0x1234aa78
 ```
 
-### memory_workspace.c —— 大栈缓冲区
+### memory_workspace.c
 
-使用 512 字节的局部缓冲区保存输入，把其中的小写字母转成大写后输出。默认
-256 字节工作区装不下，编译时需设置 `--ram-bytes 2048`。
+Uses a 512-byte local buffer to read input and upper-cases it. The default
+256-byte workspace is too small; pass `--ram-bytes 2048`.
 
 ```powershell
 'Hello, VM' | python compiler.py examples/memory_workspace.c --entry main_ --ram-bytes 2048 --run
 # upper: HELLO, VM
 ```
 
-RAM 越大会生成越庞大的 Brainfuck 并增加编译时间。
+Larger RAM produces larger Brainfuck output and longer compile time.
 
-## RV32M 乘除与 64 位乘法（`rv32m_*`）
+## RV32M (`rv32m_*`)
 
-以下示例必须带 `--arch rv32im`。不带时 `rv32i` 下 gcc 会调用
-`__mulsi3` / `__divsi3` / `__muldi3` 等 libgcc 辅助函数，本项目的 `-nostdlib`
-链路会明确报错而不是静默生成错码——这也是区分 rv32i / rv32im 的边界示例。
+These require `--arch rv32im`. Under `rv32i`, GCC calls libgcc helpers such as
+`__mulsi3` / `__divsi3` / `__muldi3`; the `-nostdlib` link reports undefined
+symbols instead of generating wrong code.
 
-### rv32m_extension.c —— 全部 M 指令与除零定义
+### rv32m_extension.c
 
-内联汇编直接使用 `div/divu/rem/remu/mulh/mulhsu/mulhu`，展示有符号/无符号
-除法、取余、三种高位乘法以及除零结果：
+Inline assembly uses `div/divu/rem/remu/mulh/mulhsu/mulhu` directly, showing
+signed/unsigned division, remainder, three high multiplies and division by zero:
 
 ```powershell
 python compiler.py examples/rv32m_extension.c --entry main_ --arch rv32im --run
@@ -89,9 +98,9 @@ python compiler.py examples/rv32m_extension.c --entry main_ --arch rv32im --run
 # rem(7, 0)        = 0x00000007
 ```
 
-### rv32m_gcd.c —— 商、余数与最大公约数
+### rv32m_gcd.c
 
-用 C 的 `/` 和 `%` 计算两个十进制输入数的商、余数和最大公约数。
+Computes quotient, remainder and GCD of two decimal inputs with C `/` and `%`.
 
 ```powershell
 '84 30' | python compiler.py examples/rv32m_gcd.c --entry main_ --arch rv32im --run
@@ -100,52 +109,52 @@ python compiler.py examples/rv32m_extension.c --entry main_ --arch rv32im --run
 # gcd: 6
 ```
 
-### rv32m_div.c / rv32m_mul.c —— 变量除法与乘法
+### rv32m_div.c / rv32m_mul.c
 
 ```powershell
 python compiler.py examples/rv32m_div.c --entry main_ --arch rv32im --run
 python compiler.py examples/rv32m_mul.c --entry main_ --arch rv32im --run
 ```
 
-输出分别为 `42 / 6 = 7, 43 % 6 = 1` 和 `6 * 7 = 42`。
+Output: `42 / 6 = 7, 43 % 6 = 1` and `6 * 7 = 42`. Without `--arch rv32im`
+both fail at assembly time due to missing libgcc helpers.
 
-不带 `--arch rv32im` 时二者都会在汇编阶段明确报错（缺少 libgcc 辅助函数）。
+### rv32m_wide_mul.c
 
-### rv32m_wide_mul.c —— 64 位变量乘法
-
-`long long` 变量乘法在 RV32M 下由 GCC 展开为 M 指令序列，不依赖 libgcc。
+`long long` variable multiply is expanded by GCC into M instructions without
+libgcc:
 
 ```powershell
 python compiler.py examples/rv32m_wide_mul.c --entry main_ --arch rv32im --run
 # 100000 * 100000 = 0x00000002540be400
 ```
 
-## 能力自检（`check_*`）
+## Capability checks (`check_*`)
 
-### check_core.c —— 数组 / 结构体 / switch / 函数指针
+### check_core.c — arrays, structs, switch, function pointers
 
 ```powershell
 python compiler.py examples/check_core.c --entry main_ --run
 # sum=36 pick=17 apply=10 pair=42 total=105
 ```
 
-### check_globals.c —— `.data` / `.bss` 可写全局
+### check_globals.c — writable `.data` / `.bss` globals
 
 ```powershell
 python compiler.py examples/check_globals.c --entry main_ --run
 # init=42 zero=0 write=99 static=7
 ```
 
-### check_input.c —— 输入边界与回显大写
+### check_input.c — input boundary and echo
 
 ```powershell
 'abc' | python compiler.py examples/check_input.c --entry main_ --run
 # ABC
 ```
 
-### check_printf_basic.c —— 精简 printf 基础格式
+### check_printf_basic.c — minimal printf
 
-支持普通文本、`%s`、`%c`、`%%`：
+Supports literal text, `%s`, `%c`, `%%`:
 
 ```powershell
 python compiler.py examples/check_printf_basic.c --entry main_ --run
@@ -155,9 +164,10 @@ python compiler.py examples/check_printf_basic.c --entry main_ --run
 # D%E
 ```
 
-### check_printf_format.c —— 精简 printf 格式边界
+### check_printf_format.c — printf format boundary
 
-`%d` 不受支持：已写出的前缀字面量保留，遇到 `%d` 时 `printf` 返回 `-1`。
+`%d` is unsupported: the prefix already written is kept, then `printf` returns
+`-1`.
 
 ```powershell
 python compiler.py examples/check_printf_format.c --entry main_ --run
@@ -166,7 +176,7 @@ python compiler.py examples/check_printf_format.c --entry main_ --run
 # r2pos=1
 ```
 
-### check_longlong.c —— 64 位加法与小常数乘法
+### check_longlong.c — 64-bit add and small constant multiply
 
 ```powershell
 python compiler.py examples/check_longlong.c --entry main_ --run
@@ -174,31 +184,36 @@ python compiler.py examples/check_longlong.c --entry main_ --run
 # mul=0x0000000300000015
 ```
 
-### check_recursion.c —— 递归 `fib(10)`
+### check_recursion.c — recursive `fib(10)`
 
-生成约 106 MB BF 文本（压缩后约 1.3 MB），运行约 562 亿步，本机约 2–3 秒：
+This is the heaviest of the small examples: the generated BF is large and the
+run takes billions of steps, so it is a good check that the runner's folding and
+optimization are working. Use `--max-steps` if you only want to verify that
+compilation succeeds.
 
 ```powershell
 python compiler.py examples/check_recursion.c --entry main_ --run
 # fib(10)=55
 ```
 
-## 浮点（`float_*`）
+## Floating point (`float_*`)
 
-RV32I / ILP32 是软浮点目标，当前链路 `-nostdlib`，不链接 libgcc 的软浮点运行时：
+RV32I / ILP32 is soft-float and the `-nostdlib` link does not include libgcc's
+soft-float runtime:
 
-- 编译期常量表达式（算术、比较、转换、`Inf`/`NaN` 等）由 gcc -O2 按 IEEE 754
-  直接折叠，只用到整数指令，可以端到端运行。
-- 运行期 `float` / `double` 运算会生成 `__addsf3` / `__nesf2` / `__floatsisf`
-  等 libgcc 辅助函数调用，汇编阶段明确报「未定义的符号」并附 libgcc 提示——
-  与 `rv32i` 下使用 RV32M 乘除属于同类边界。
-- `vm_stdio.h` 的精简 `printf` 不支持 `%f`；浮点示例统一用十六进制打印位模式
-  （double 按小端序先低字后高字）。
+- Compile-time constant expressions (arithmetic, comparison, conversion, `Inf`,
+  `NaN`) are folded by GCC `-O2` according to IEEE 754 and use only integer
+  instructions; they run end-to-end.
+- Runtime `float` / `double` operations call libgcc helpers (`__addsf3`,
+  `__nesf2`, `__floatsisf`, ...); assembly fails with an undefined-symbol error
+  and a libgcc hint.
+- `vm_stdio.h` printf has no `%f`; float examples print bit patterns in hex
+  (double low word first, little-endian).
 
-### float_fold.c —— 编译期折叠的浮点运算
+### float_fold.c — compile-time folded floating point
 
-常量 float / double 的加减乘除、`Inf` / `NaN`、double 位模式、`(int)` 转换与比较；
-运行时不触发任何软浮点调用：
+Constant float/double arithmetic, `Inf`/`NaN`, double bit patterns, `(int)`
+conversion and comparison; no runtime soft-float calls:
 
 ```powershell
 python compiler.py examples/float_fold.c --entry main_ --run
@@ -218,125 +233,135 @@ python compiler.py examples/float_fold.c --entry main_ --run
 # cmp=111
 ```
 
-### float_bits.c —— IEEE 754 位布局与内存读写
+### float_bits.c — IEEE 754 layout and memory access
 
-`float` / `double` 的正负零、次正规数、最大有限值、`Inf` / `NaN`、`.data`
-浮点常量，以及 `volatile` 变量的真实访存和运行期取负（只翻转符号位，无需 libgcc）：
+`float`/`double` positive/negative zero, subnormals, max finite, `Inf`/`NaN`,
+`.data` float constants, `volatile` real memory access and runtime negation
+(sign-bit flip only, no libgcc):
 
 ```powershell
 python compiler.py examples/float_bits.c --entry main_ --run
-# 3fc00000 ... 00000000 bff80000（共 22 行，完整期望见源码注释）
+# 22 lines of hex bit patterns; full expected output is in the source comments
 ```
 
-### float_arith.c / float_compare.c / float_convert.c —— 运行期软浮点边界
+### float_arith.c / float_compare.c / float_convert.c — runtime soft-float boundary
 
-三者都用 `volatile` 操作数强制运行期求值，因此分别在汇编阶段失败（预期行为）：
+All three use `volatile` operands to force runtime evaluation and fail at
+assembly time (expected):
 
 ```powershell
 python compiler.py examples/float_arith.c --entry main_ --run
-# 未定义的符号: __addsf3（另有 __subsf3 / __mulsf3 / __divsf3 / __adddf3 等）
+# undefined symbol: __addsf3 (also __subsf3 / __mulsf3 / __divsf3 / __adddf3 ...)
 
 python compiler.py examples/float_compare.c --entry main_ --run
-# 未定义的符号: __nesf2（另有 __eqsf2 / __ltsf2 / __lesf2 / __gtsf2 / __gesf2 等）
+# undefined symbol: __nesf2 (also __eqsf2 / __ltsf2 / __lesf2 / __gtsf2 / __gesf2 ...)
 
 python compiler.py examples/float_convert.c --entry main_ --run
-# 未定义的符号: __floatsisf（另有 __fixsfsi / __extendsfdf2 / __truncdfsf2 等）
+# undefined symbol: __floatsisf (also __fixsfsi / __extendsfdf2 / __truncdfsf2 ...)
 ```
 
-每个文件头部都记录了「若补齐软浮点运行时」的完整期望输出，便于将来接入后直接验收。
+Each file header records the expected output if a soft-float runtime is added.
 
-## 容量边界（`boundary_*`）
+## Capacity boundaries (`boundary_*`)
 
-### boundary_bigarray.c —— 工作区容量
+These examples demonstrate what happens when a program exceeds the configured
+RAM. A statically known access outside the mapped range is rejected by the
+stage2 compiler; a runtime access that reaches unmapped memory reads zero or is
+ignored, so recursion can silently produce a wrong result or run until
+`--max-steps` stops it. Increase `--ram-bytes` when the program needs more
+stack or workspace.
 
-100 个 `int` 的局部数组占 400 字节。默认 256 字节工作区下编译器会在 stage2
-静态报错（这是预期行为，不会静默生成错码）；放宽到 1024 字节后可运行：
+### boundary_bigarray.c — workspace capacity
+
+A local array of 100 `int` occupies 400 bytes. With the default 256-byte
+workspace the stage2 compiler reports a static error; `--ram-bytes 1024` makes
+it run:
 
 ```powershell
 python compiler.py examples/boundary_bigarray.c --entry main_ --run
-# 预期失败：LowerError: 写地址 ... 不在可访问的映射中
+# expected failure: LowerError: write address ... not in accessible mapping
 
 python compiler.py examples/boundary_bigarray.c --entry main_ --ram-bytes 1024 --run
 # array_count=100 sum=4950
 ```
 
-### boundary_stack.c —— 递归栈深度
+### boundary_stack.c — recursion depth
 
-栈帧约 32 字节。默认 256 字节工作区下深度 1..4 可输出深度和；深度 5 起
-会超出栈容量破坏运行状态，此时请限制步数或增大 RAM：
+Each frame is about 32 bytes. With the default 256-byte workspace, depths 1–4
+print the depth sum; depth 5+ overflows the stack. Limit steps or enlarge RAM:
 
 ```powershell
 '4' | python compiler.py examples/boundary_stack.c --entry main_ --run
 # depth=4 sum=10 expected=10
 
-# 超出容量时的安全观察方式（被 --max-steps 中止，退出码 3）：
+# safe observation of overflow (aborted by --max-steps, exit code 3):
 '6' | python compiler.py examples/boundary_stack.c --entry main_ --max-steps 1000000000 --run
 ```
 
-### boundary_stack_deep.c —— 大栈帧边界
+### boundary_stack_deep.c — larger stack frames
 
-每层 `sumto` 栈帧约 80 字节。默认 256 字节工作区下深度 1 可输出深度和，
-深度 2 起越界；用 `--ram-bytes 1024` 时深度 3 可运行：
+Each `sumto` frame is about 80 bytes. With the default workspace depth 1 works
+and depth 2 overflows; with `--ram-bytes 1024` depth 3 works:
 
 ```powershell
 python compiler.py examples/boundary_stack_deep.c --entry main_ --run
-# depth=1 sum=1 expected=1（无输入默认深度 1）
+# depth=1 sum=1 expected=1 (default depth 1 without input)
 
 '3' | python compiler.py examples/boundary_stack_deep.c --entry main_ --ram-bytes 1024 --run
 # depth=3 sum=6 expected=6
 ```
 
-## 真实程序与 MD5 内核（`md5*`）
+## Real program and MD5 core (`md5*`)
 
-### md5.c —— 完整 MD5
+### md5.c — full MD5
 
-入口为 `_start`（默认入口，不需要 `--entry main_`），输入一行并输出小写十六进制
-摘要：
+Entry is `_start` (the default entry, no `--entry` needed). Reads one line and
+prints the lowercase hex digest:
 
 ```powershell
 'abc' | python compiler.py examples/md5.c --run
 # 900150983cd24fb0d6963f7d28e17f72
 ```
 
-压缩后 `.bfc` 约 161 KB，对应 BF 文本约 76 MB、输入 `abc` 约 558 亿步。
+### md5_core.c — MD5 compression function core
 
-### md5_core.c —— MD5 压缩函数内核
-
-只包含单块压缩函数、不做 IO，用于观察 gcc 生成的指令与栈需求；运行无输出。
+Only the single-block compression function, no I/O, useful for inspecting GCC
+output and stack needs; no output at runtime.
 
 ```powershell
 python compiler.py examples/md5_core.c --entry main_ --run
 ```
 
-## Linux 系统调用（`linux_*`，需 `--linux-syscalls`）
+## Linux syscalls (`linux_*`, require `--linux-syscalls`)
 
-以下示例使用 [linux_syscall.h](linux_syscall.h) 的原始 Linux RV32 系统调用
-包装，并在宿主运行器 `--linux-syscalls` 模式下执行。支持范围与协议见
-[SYSCALLS.md](../SYSCALLS.md)。
+These use the raw Linux RV32 wrappers in [linux_syscall.h](linux_syscall.h) and
+run with the host runner in `--linux-syscalls` mode. Supported calls and
+protocol are documented in [SYSCALLS.md](../SYSCALLS.md).
 
-### linux_files.c —— 文件写入后读回
+### linux_files.c — write then read back
 
-在当前工作目录创建/覆盖 `bfvmn_syscall_example.txt`，写入一行文字再读回 stdout：
+Creates/overwrites `bfvmn_syscall_example.txt` in the current directory, writes
+a line and reads it to stdout:
 
 ```powershell
 python compiler.py examples/linux_files.c --entry main_ --linux-syscalls --run
 # Hello from Linux syscalls on Brainfuck!
 ```
 
-### linux_echo.c —— 标准输入回显
+### linux_echo.c — stdin echo
 
 ```powershell
 echo hello | python compiler.py examples/linux_echo.c --entry main_ --linux-syscalls --run
 # hello
 ```
 
-### linux_fs.c —— 文件、stat、定位、截断、链接与目录切换
+### linux_fs.c — files, stat, positioning, truncation, links and chdir
 
-在 `./bfvmn_fs_demo` 中演示 `getcwd`、`mkdirat`、`chdir`、`openat`、`write`、
-`fstat`、`llseek`、`pread64`/`pwrite64`、`ftruncate`、`fsync`、`fchmod`、
-`newfstatat`、`faccessat`/`faccessat2`、`fchmodat`/`fchmodat2`、`linkat`、
-`renameat`/`renameat2(RENAME_NOREPLACE)`、`symlinkat`/`readlinkat`
-（宿主不支持时打印 unsupported 并继续）、`fchdir`，最后清理所有创建的文件：
+Demonstrates `getcwd`, `mkdirat`, `chdir`, `openat`, `write`, `fstat`, `llseek`,
+`pread64`/`pwrite64`, `ftruncate`, `fsync`, `fchmod`, `newfstatat`,
+`faccessat`/`faccessat2`, `fchmodat`/`fchmodat2`, `linkat`,
+`renameat`/`renameat2(RENAME_NOREPLACE)`, `symlinkat`/`readlinkat` (prints
+unsupported if the host rejects it), `fchdir`, then cleans up all files:
 
 ```powershell
 python compiler.py examples/linux_fs.c --entry main_ --linux-syscalls --run
@@ -348,15 +373,16 @@ python compiler.py examples/linux_fs.c --entry main_ --linux-syscalls --run
 # fchmod: ret=0x00000000 requested_mode=0600
 # stat+access: size=0x00000005 read=1
 # link+rename: moved=moved.bin size=0x00000005
-# symlink+readlink: target=data.bin      （Windows 无权限时可能是 unsupported on host）
+# symlink+readlink: target=data.bin      (may be unsupported on Windows)
 # fchdir: cwd=C:/Data/code/project/bfvmn_fs_demo
 # cleanup: removed=bfvmn_fs_demo
 ```
 
-### linux_dir.c —— 目录枚举
+### linux_dir.c — directory enumeration
 
-在 `./bfvmn_dir_demo` 中创建文件与子目录，用 `getdents64` 枚举并解析
-`linux_dirent64`，再演示 `fchdir`、`unlinkat`（含 `AT_REMOVEDIR`）与清理：
+Creates files and a subdirectory in `./bfvmn_dir_demo`, enumerates with
+`getdents64` and parses `linux_dirent64`, then demonstrates `fchdir`,
+`unlinkat` (including `AT_REMOVEDIR`) and cleanup:
 
 ```powershell
 python compiler.py examples/linux_dir.c --entry main_ --linux-syscalls --run
@@ -366,10 +392,11 @@ python compiler.py examples/linux_dir.c --entry main_ --linux-syscalls --run
 # cleanup: removed=bfvmn_dir_demo
 ```
 
-### linux_pipe.c —— 管道与描述符复制
+### linux_pipe.c — pipes and descriptor duplication
 
-演示 `pipe2`、`dup`、`dup3` 把 fd 1 重定向到 `bfvmn_pipe_out.txt` 后再恢复、
-`fcntl` 的 `F_GETFD`/`F_SETFD`/`F_GETFL` 以及 `fsync`/`fdatasync`：
+Demonstrates `pipe2`, `dup`, `dup3` redirecting fd 1 to
+`bfvmn_pipe_out.txt` and restoring it, `fcntl` `F_GETFD`/`F_SETFD`/`F_GETFL`,
+`fsync`/`fdatasync`:
 
 ```powershell
 python compiler.py examples/linux_pipe.c --entry main_ --linux-syscalls --run
@@ -380,12 +407,12 @@ python compiler.py examples/linux_pipe.c --entry main_ --linux-syscalls --run
 # pipe+dup+fcntl: sync_ret=0x00000000 removed=bfvmn_pipe_out.txt
 ```
 
-### linux_sysinfo.c —— 身份、时间、随机数与杂项
+### linux_sysinfo.c — identity, time, random and misc
 
-演示 `uname`、`getpid`/`getppid`/`getuid`/`geteuid`/`getgid`/`getegid`/`gettid`、
-`set_tid_address`、`clock_gettime`（实时/单调）、`clock_getres`、`gettimeofday`、
-`nanosleep`、`getrandom`、`umask`、`ioctl`（返回 `-ENOTTY`）、`sched_yield` 与
-`exit_group`：
+Demonstrates `uname`, `getpid`/`getppid`/`getuid`/`geteuid`/`getgid`/`getegid`/
+`gettid`, `set_tid_address`, `clock_gettime` (realtime/monotonic),
+`clock_getres`, `gettimeofday`, `nanosleep`, `getrandom`, `umask`, `ioctl`
+(returns `-ENOTTY`), `sched_yield` and `exit_group`:
 
 ```powershell
 python compiler.py examples/linux_sysinfo.c --entry main_ --linux-syscalls --run
@@ -400,12 +427,12 @@ python compiler.py examples/linux_sysinfo.c --entry main_ --linux-syscalls --run
 # sched_yield: ret=0x00000000
 ```
 
-### linux_socketpair.c / linux_tcp.c / linux_udp.c / linux_message.c —— Socket
+### linux_socketpair.c / linux_tcp.c / linux_udp.c / linux_message.c — sockets
 
-本地流演示 `socketpair`、`read`、`write`、`shutdown`；TCP 示例在回环地址上依次
-执行 `bind`、`listen`、`connect`、`accept4` 和收发；UDP 示例查询端口和来源地址。
-消息示例使用两个 `iovec` 演示 `sendmsg` 的合并与 `recvmsg` 的分散写入。
-示例自动选择空闲端口，可直接运行：
+Local stream: `socketpair`, `read`, `write`, `shutdown`. TCP: loopback `bind`,
+`listen`, `connect`, `accept4` and transfer. UDP: query port and source address.
+Message: two `iovec` entries with `sendmsg` and `recvmsg`. Examples choose a free
+port automatically:
 
 ```powershell
 python compiler.py examples/linux_socketpair.c --entry main_ --linux-syscalls --run
@@ -414,33 +441,38 @@ python compiler.py examples/linux_udp.c --entry main_ --linux-syscalls --run
 python compiler.py examples/linux_message.c --entry main_ --linux-syscalls --run
 ```
 
-输出示例为 `socketpair: received=ping eof_after_shutdown=1`、
-`tcp: port=xxxxx payload=ping family=inet`、
-`udp: port=xxxxx payload=data source_family=inet` 和
-`message: first=ab second=cdef total=6`。
+Expected outputs: `socketpair: received=ping eof_after_shutdown=1`,
+`tcp: port=xxxxx payload=ping family=inet`,
+`udp: port=xxxxx payload=data source_family=inet`,
+`message: first=ab second=cdef total=6`.
 
-每次传输最多 4096 字节；消息最多包含 16 个 `iovec`，不支持辅助控制数据。
-Windows 上本地 socket 对通过回环连接模拟。详见 [SYSCALLS.md](../SYSCALLS.md)。
+Each transfer is at most 4096 bytes; messages contain up to 16 `iovec` entries
+and no ancillary control data. On Windows local socket pairs use loopback
+connections. See [SYSCALLS.md](../SYSCALLS.md).
 
-### linux_http.c —— 本地 HTTP 服务
+### linux_http.c — local HTTP server
 
-监听 `127.0.0.1:8080`，逐个接受请求并返回 UTF-8 HTML：`<h1>Hello World！</h1>`。
-每个响应后关闭连接；按 Ctrl+C 停止服务。
+Listens on `127.0.0.1:8080`, accepts requests and returns UTF-8 HTML
+`<h1>Hello World！</h1>`. Closes each connection after the response; Ctrl+C
+stops the server.
 
 ```powershell
 python compiler.py examples/linux_http.c --entry main_ --linux-syscalls --run
 ```
 
-浏览器访问 [http://127.0.0.1:8080/](http://127.0.0.1:8080/)。
+Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/).
 
-### linux_https.c —— 在 Brainfuck 客体中发起 HTTPS GET
+### linux_https.c — HTTPS GET inside the Brainfuck guest
 
-构建脚本把 BearSSL 和客户端链接为 RV32IM，然后沿项目的 stage1 后端生成 `.bfc`。
-客体通过现有 Linux RV32 `socket`、`connect`、`sendto` 和 `read` 调用访问 TCP，
-并使用宿主提供的系统时间和随机字节。TLS 握手、证书链和域名校验、HTTP 请求和响应处理均在客体执行。
+`build_linux_https.py` links BearSSL and the client as RV32IM, then lowers them
+through the stage1 backend into `.bfc`. The guest uses Linux RV32 `socket`,
+`connect`, `sendto` and `read` for TCP and host time/random bytes. TLS
+handshake, certificate chain and hostname verification, HTTP request and
+response handling all run in the guest.
 
-准备 BearSSL 0.6 源码、目标 IPv4 地址及对应的 DER 根证书。构建时填写 DNS 名称，
-程序用它发送 SNI、验证证书及设置 HTTP `Host`。这是编译时指定目标的 HTTP/1.0 GET 客户端。
+Prepare BearSSL 0.6 source, the target IPv4 address and the DER root
+certificate. The build embeds the DNS name for SNI, verification and the HTTP
+`Host` header. This is an HTTP/1.0 GET client with a compile-time target.
 
 ```powershell
 python stage0/build.py
@@ -451,43 +483,59 @@ python examples/build_linux_https.py path/to/bearssl-0.6 www.bearssl.org $addres
 .\build\bfr.exe --linux-syscalls --quiet build/https.bfc
 ```
 
-可用 `--port` 和 `--path` 指定端口和请求路径。输出包含状态行、响应头和二进制正文。
-响应通过 `Content-Length` 或 TLS 的认证关闭定界。HTTP 重定向作为响应返回。
-示例运行耗时主要取决于客体执行 TLS 所需的运算。
-建议使用当前源码构建 runner，较大的 `.bfc` 会分块解压并解析。
-不要在客体里给这类连接设置很短的真实时间 socket 超时：Brainfuck 中的证书验证和
-密钥交换可能需要数分钟，过短的 `SO_RCVTIMEO` 会在协议本身仍然正确时中断握手。
+`--port` and `--path` change the port and request path. Output includes status
+line, response headers and binary body. The body ends by `Content-Length` or
+authenticated TLS close. HTTP redirects are returned as responses. Runtime is
+dominated by TLS arithmetic in the guest.
 
-本地端到端测试使用 Python `cryptography` 临时签发证书。将 `BFVMN_BEARSSL` 设为
-BearSSL 源码路径后运行 `python tests/test_linux_https.py`。
+Do not set a short real-time socket timeout in the guest: certificate
+verification and key exchange in Brainfuck can take minutes, and a short
+`SO_RCVTIMEO` interrupts a correct handshake.
 
-`examples/run_guest_https.py` 启动本地 TLS 1.2 测试服务器、运行客体并核对完整响应。
-客户端通过 stdout 报告信任锚、证书链、RSA/ECDSA 验签、EC 点乘、连接、TLS 握手、
-请求发送和响应完成等阶段；每个耗时密码运算只在开始和结束各输出一行，避免逐轮输出
-拖慢客体。失败时还会打印 BearSSL 错误码，运行脚本会把这些调试行加 `guest:` 前缀显示。
-构建时可用 `--rsa-progress N` 控制 RSA 验签内部进度：每完成 N 个 RSA 指数窗口输出
-一行，默认 `1` 为每个窗口都输出；设为 `0` 则只保留验签开始/结束。该选项只适用于使用
-BearSSL 默认 i15 RSA 实现的构建，会增加相应输出开销。
-使用本地已经准备好的 BearSSL 源码和测试证书可一键重建并运行：
+Local end-to-end tests use Python `cryptography` to issue temporary
+certificates. Set `BFVMN_BEARSSL` to the BearSSL source path and run
+`python tests/test_linux_https.py`.
+
+`examples/run_guest_https.py` starts a local TLS 1.2 test server, runs the guest
+and checks the full response. The client reports stages on stdout (trust
+anchor, certificate chain, RSA/ECDSA verification, EC multiplication,
+connection, TLS handshake, request sent, response complete); expensive
+cryptographic operations print only start/end lines. Failures also print
+BearSSL error codes, and the runner prefixes debug lines with `guest:`. The
+build option `--rsa-progress N` prints one line per N RSA exponent windows
+(default `1`; `0` prints only start/end). It only applies to builds using
+BearSSL's default i15 RSA implementation and adds output overhead.
+
+Rebuild and run with local BearSSL source and test certificates:
 
 ```powershell
 python examples/run_guest_https.py --rebuild
 ```
 
-运行已有的成功产物而不重建：
+Run an existing artifact without rebuilding:
 
 ```powershell
 python examples/run_guest_https.py
 ```
 
-### https_client.c —— 原生 TCP socket 客户端
+`run_guest_https.py` accepts `--aot` (bfr AOT backend) and
+`--trace-syscalls`/`--no-trace-syscalls` (default on). `examples/run_https.py`
+wraps local and public requests:
 
-这是独立的原生示例。客户端解析域名后调用 `socket` 和 `connect`，通过 `send` 和
-`recv` 给 BearSSL 提供 TCP 字节流。BearSSL 在进程内完成 TLS 1.2、SNI 和证书验证。
-BF 运行器及其系统调用协议无需改动。
+```powershell
+python examples/run_https.py local --aot
+python examples/run_https.py public https://www.bearssl.org/ --print-body
+```
 
-下载并解包 [BearSSL 0.6 源码](https://bearssl.org/bearssl-0.6.tar.gz)，准备目标网站
-信任链对应的 DER 根证书。在 Windows 的 Visual Studio 开发者 PowerShell 里运行：
+### https_client.c — native TCP socket client
+
+Standalone native example. The client resolves the hostname, calls `socket` and
+`connect`, and provides a TCP byte stream to BearSSL through `send`/`recv`.
+BearSSL performs TLS 1.2, SNI and certificate verification in-process. The BF
+runner and syscall protocol need no changes.
+
+Download and unpack [BearSSL 0.6](https://bearssl.org/bearssl-0.6.tar.gz) and
+prepare the DER root certificate. In a Visual Studio developer PowerShell:
 
 ```powershell
 $env:BFVMN_CC = 'cl'
@@ -496,23 +544,24 @@ Invoke-WebRequest https://letsencrypt.org/certs/isrgrootx1.der -OutFile build/is
 .\build\https_client.exe www.bearssl.org / build/isrgrootx1.der
 ```
 
-Linux 上用 GCC 运行同一构建命令，生成 `build/https_client`。参数依次为域名、以 `/`
-开头的请求路径、DER 根证书文件和可选端口，端口默认 443。若手上是 PEM 根证书，可用
-`openssl x509 -in root.pem -outform DER -out root.der` 转换。
+On Linux, the same build command with GCC produces `build/https_client`.
+Arguments are hostname, request path starting with `/`, DER root certificate and
+optional port (default 443). Convert a PEM root with
+`openssl x509 -in root.pem -outform DER -out root.der`.
 
-客户端发送 HTTP/1.0 GET，将响应状态行、头部和二进制正文写入 stdout。HTTP 重定向
-通过原始状态码和 `Location` 返回。客户端根据 `Content-Length` 或经过 TLS 认证的关闭
-确认正文读取完毕。证书验证失败、响应截断或传输失败均返回非零退出码。
+The client sends HTTP/1.0 GET and writes the status line, headers and binary
+body to stdout. Redirects are returned as the raw status code and `Location`.
+Body completion is determined by `Content-Length` or authenticated TLS close.
+Certificate verification failure, truncated response or transport failure
+returns a non-zero exit code.
 
-## 公共头文件
+## Common headers
 
-Linux 系统调用示例见上面的 `linux_*.c`；编译方法、支持范围与协议见
-[SYSCALLS.md](../SYSCALLS.md)。
-
-`linux_syscall.h` 提供 Linux RV32 系统调用的 C 包装、结构体（`linux_stat64`、
-`linux_dirent64`、`linux_utsname`、`linux_timespec` 等）与常量；`linux_demo.h`
-是示例使用的极简输出/校验辅助头文件。
-
-`vm_stdio.h` 提供精简的字节输入输出：`vm_getbyte()` / `vm_putbyte()` 通过
-`ecall` 实现，`printf()` 支持普通文本、`%%`、`%s`、`%c`（不支持数值格式化）。
-使用 `--linux-syscalls` 编译时，头文件自动改用 Linux `read` / `write`。
+- [linux_syscall.h](linux_syscall.h): C wrappers for Linux RV32 syscalls,
+  structures (`linux_stat64`, `linux_dirent64`, `linux_utsname`,
+  `linux_timespec`, socket types) and constants.
+- [linux_demo.h](linux_demo.h): minimal output/assertion helpers without 64-bit
+  division.
+- [vm_stdio.h](vm_stdio.h): `vm_getbyte()` / `vm_putbyte()` through `ecall`,
+  and `printf()` supporting literal text, `%%`, `%s`, `%c`. With
+  `--linux-syscalls`, it uses Linux `read`/`write` instead.

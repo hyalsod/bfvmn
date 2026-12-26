@@ -1,4 +1,4 @@
-"""RV32 数组、栈帧和子字访存对拍。运行 python tests/test_array.py。"""
+"""Differential tests for RV32 arrays, stack frames and sub-word memory access."""
 import sys
 import subprocess
 import tempfile

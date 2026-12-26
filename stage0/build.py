@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stage0/build.py —— 编译 bfr 的唯一入口。
+"""Sole entry point for building bfr.
 
-bfr 是 stage0/bfr 下的 Rust 工程（优化解释器 + JIT/AOT 后端），由 cargo 构建。
-本脚本把产物复制到 build/bfr.exe，供测试、compiler.py 与手工运行复用。
+bfr is the Rust project under stage0/bfr (optimizing interpreter, x86-64 JIT
+and AOT cache backends). Its build.rs compiles the bundled 7-Zip LZMA decoder
+(stage0/lzma/LzmaDec.c) and links it into the binary, so this script is the
+only place that needs to know how to build the runner; tests, compiler.py and
+manual runs all use the resulting `build/bfr.exe` (or `build/bfr` on Unix).
 
-用法：
-    python stage0/build.py                 # 编到 build/bfr.exe
-    python stage0/build.py -o path/to.exe  # 指到别处
+The script runs `cargo build --release` (or debug for `-O0`), copies the
+artifact to build/ by default, and supports an explicit output path. It also
+rebuilds when the source tree or LZMA sources changed.
+
+Usage:
+    python stage0/build.py                 # build to build/bfr.exe
+    python stage0/build.py -o path/to/exe  # copy elsewhere
+    python stage0/build.py -O0             # debug build
 """
 
 from __future__ import annotations
@@ -45,7 +53,7 @@ def _source_files() -> list[Path]:
 
 
 def needs_rebuild(out: Path = DEFAULT_OUT, opt: str = DEFAULT_OPT) -> bool:
-    """out 不存在、或比任一源文件旧，就需要重建。"""
+    """Rebuild if out is missing or older than any source file."""
     if not out.exists():
         return True
     t = out.stat().st_mtime
@@ -53,7 +61,7 @@ def needs_rebuild(out: Path = DEFAULT_OUT, opt: str = DEFAULT_OPT) -> bool:
 
 
 def build(out: Path = DEFAULT_OUT, opt: str = DEFAULT_OPT, *, stdout=None) -> Path:
-    """调用 cargo 构建并返回产物路径；失败抛 CalledProcessError。"""
+    """Run cargo build and return the artifact path; raises CalledProcessError on failure."""
     subprocess.run(_cargo_argv(opt), cwd=BFR_DIR, check=True, stdout=stdout)
     exe = "bfr.exe" if os.name == "nt" else "bfr"
     built = BFR_DIR / "target" / _profile(opt) / exe
@@ -64,7 +72,7 @@ def build(out: Path = DEFAULT_OUT, opt: str = DEFAULT_OPT, *, stdout=None) -> Pa
 
 
 def ensure(out: Path = DEFAULT_OUT, opt: str = DEFAULT_OPT) -> Path:
-    """需要时才编译；返回产物路径。"""
+    """Build only when needed; return the artifact path."""
     if needs_rebuild(out, opt):
         return build(out, opt)
     return out

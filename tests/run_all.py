@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tests/run_all.py —— 一键跑全部测试。
+"""Run every test file under tests/ and summarize results.
 
-用法：
+Usage:
     python tests/run_all.py
 
-会依次运行 tests/ 下所有 case 文件，并汇总结果。任何一项失败则退出码非 0。
+Exits non-zero if any test file fails.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ def main() -> int:
         r = subprocess.run([sys.executable, str(c)], capture_output=True,
                            text=True, encoding="utf-8", errors="replace")
         out = (r.stdout or "") + (r.stderr or "")
-        # test_e2e.py 用 [PASS]/[FAIL] 格式，单独统计
+        # test_e2e.py reports [PASS]/[FAIL] lines, counted separately.
         if "PASS]" in out:
             np = out.count("[PASS]")
             nf = out.count("[FAIL]")

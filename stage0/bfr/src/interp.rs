@@ -1,3 +1,13 @@
+//! Optimizing interpreter for the optimized IR.
+//!
+//! The main dispatch loop runs `Program` ops with raw tape pointers. Hot paths
+//! handle `Add`/`Move`/`Out`/`In`/`Clear` directly and use closed-form
+//! execution for classified loops (Linear/Even, Clear, IfClear, Scan, Byte,
+//! Walk, Cache), falling back to an exact step-by-step body execution when
+//! flags, step budget or tape range prevent the fast path. Loop result caches
+//! store input/output/step counts for repeated loop shapes. Statistics and
+//! syscall state are updated through the shared context types.
+
 use crate::cli::Config;
 use crate::io::{InBuf, OutBuf};
 use crate::op::*;

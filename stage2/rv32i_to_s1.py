@@ -1,45 +1,54 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""stage2/rv32i_to_s1.py —— 把 RV32I 平坦镜像编译成 stage1 程序。
+"""stage2/rv32i_to_s1.py -- compile a flat RV32I image into a stage1 program.
 
-## 输入
-`stage2/rvasm.py` 产出的平坦二进制镜像（RV32I 机器码，小端）+ 符号表 JSON。
+## Inputs
+A flat binary image (RV32I machine code, little-endian) produced by
+`stage2/rvasm.py`, plus its symbol table JSON and section metadata.
 
-## 输出
-一个 stage1 程序，可被 `stage1/s1_to_bf.py` 编译成标准 Brainfuck。
+## Output
+A stage1 program that `stage1/s1_to_bf.py` can compile into standard
+Brainfuck.  See DESIGN.md for the stage split, LOWERING.md for the
+stage1 -> stage0 mapping, stage2/README_rvasm.md for the assembler and
+SYSCALLS.md for the Linux RV32 syscall convention.
 
-## 内存布局（stage1 tape1 / tape2）
+## Memory layout (stage1 tape1 / tape2)
 
-    tape1 cell 0..31      x0..x31（RV32I 通用寄存器；x0 恒 0，不参与写）
-    tape1 cell 32..35     临时 t0
-    tape1 cell 36..39     临时 t1
-    tape1 cell 40..43     临时 t2
+    tape1 cell 0..31      x0..x31 (RV32I general registers; x0 is always 0 and never written)
+    tape1 cell 32..35     scratch t0
+    tape1 cell 36..39     scratch t1
+    tape1 cell 40..43     scratch t2
     tape1 cell 44..47     PC
-    tape1 cell 48..51     下一块号（分派用）
-    tape1 cell 52         RUN（运行标志）
-    tape1 cell 56         退出码
-    tape1 cell 104..119   动态访存服务的参数与临时单元
-    tape1 cell 120+k      RAM[4k .. 4k+3]（一个字，小端字节序）
+    tape1 cell 48..51     next block id (for dispatch)
+    tape1 cell 52         RUN (run flag)
+    tape1 cell 56         exit code
+    tape1 cell 104..119   dynamic memory-service arguments and temporaries
+    tape1 cell 120+k      RAM[4k .. 4k+3] (one word, little-endian byte order)
 
-## 控制流
+## Control flow
 
-RV32I 是任意 CFG，而 stage1 只有循环、没有 goto。做法：
+RV32I is an arbitrary CFG while stage1 only has loops, no goto.  Approach:
 
-1. 按**跳转目标**把镜像切成基本块。
-2. 每个块编成一段 stage1 代码，以「块号 == 本块」为守卫：
+1. Split the image into basic blocks at **jump targets**.
+2. Compile each block into a stage1 fragment guarded by "block id == this block":
         _dispatch_flag = (next_block == k)
-        _dispatch_flag[ ... 执行本块体 ... ]
-   各块依次检查，可以复用同一个守卫单元。
-3. `RUN` 循环按块号顺序检查各块，再检查共享服务。每个块将后继写入 `NEXT`。
-   间接跳转通过共享服务将目标地址换成块号。`halt` 最终会把 `RUN` 清零。
+        _dispatch_flag[ ... execute this block body ... ]
+   Blocks are tested in turn and can reuse the same guard cell.
+3. The `RUN` loop tests each block in block-id order, then the shared services.
+   Each block writes its successor into `NEXT`.  Indirect jumps translate the
+   target address into a block id through a shared service.  `halt` eventually
+   clears `RUN`.
 
-每轮外层循环检查一次每个守卫，每个守卫与一个常量块号比较。
+Each outer iteration checks every guard once; each guard compares against a
+constant block id.
 
-## 为什么直接编译而不是写解释器
+## Why compile directly instead of writing an interpreter
 
-在 stage1 里写 RV32I 解释器，每条指令都要「按 PC 读指令字 + 译码 + 分派」，
-成本约 100+ 条 stage1 指令。直接编译后每条 RV32I 指令只剩真实工作量，且
-译码在**生成器（Python）**里完成 —— 用宿主机整数运算，零运行时开销。
+An RV32I interpreter written in stage1 would have to "read the instruction
+word at PC + decode + dispatch" for every instruction, costing roughly 100+
+stage1 instructions per RV32I instruction.  Compiling directly leaves only the
+real work per instruction, and decoding happens in the **generator (Python)**
+using host integer arithmetic, with zero runtime overhead.
 """
 
 from __future__ import annotations
@@ -107,10 +116,10 @@ def decode(word: int) -> dict:
 
 
 # =========================================================================== #
-# 展开式 RAM（load/store 的实现基础）
+# Expanded RAM (the basis for implementing load/store)
 # =========================================================================== #
 class FlatRAM:
-    """可写的连续栈和工作区；每个字对应一个 stage1 单元。"""
+    """Writable contiguous stack and workspace; each word maps to one stage1 cell."""
 
     def __init__(self, base_cell: int, nwords: int, indexed: bool = False):
         self.base_cell = base_cell
@@ -121,21 +130,24 @@ class FlatRAM:
         return self.base_cell + word_index
 
 # =========================================================================== #
-# stage1 代码发射器
+# stage1 code emitter
 # =========================================================================== #
 class Emit:
-    """生成 stage1 文本，精确跟踪三条磁带的指针位置。
+    """Generate stage1 text while tracking the head position on all three tapes.
 
-    stage1 的 `>N`/`<N`（可附带格数）是相对移动，但**指针位置在编译期已知**（循环必须平衡），
-    所以这里维护 `pos[3]`，`at(tape, cell)` 生成最少的相对移动。
+    stage1's `>N`/`<N` (optionally with a cell count) are relative moves, but
+    the **head position is known at compile time** (loops must be balanced), so
+    this emitter maintains `pos[3]` and `at(tape, cell)` emits the minimal
+    relative move.
 
-    所有指令都设计成**结束时指针位置确定**，因此跟踪永远精确。
+    Every instruction is designed to end with a deterministic head position,
+    so the tracking stays exact.
     """
 
     def __init__(self):
         self.lines: list[str] = []
-        # 与 lines 一一对应的归属标签（代码热力图映射用）：
-        # `insn:0x...` / `guard:0x...` / `init` / `dispatch` / `mem:load` ...
+        # Owner tags corresponding one-to-one with `lines` (used for the code
+        # heatmap): `insn:0x...` / `guard:0x...` / `init` / `dispatch` / `mem:load` ...
         self.owners: list[str] = []
         self.owner = "init"
         self.pos = [0, 0, 0]
@@ -148,9 +160,9 @@ class Emit:
         self.lines.append(s)
         self.owners.append(self.owner)
 
-    # ---------- 基础 ----------
+    # ---------- basics ----------
     def at(self, tape: int, cell: int) -> None:
-        """把磁带 tape 的指针移到 cell。"""
+        """Move the head of `tape` to `cell`."""
         assert cell >= 0
         d = cell - self.pos[tape]
         t = tape + 1
@@ -171,10 +183,10 @@ class Emit:
         return "\n".join(x for x in self.lines if x)
 
     def owner_lines(self) -> list[str]:
-        """返回与 :meth:`code` 的每个非空行一一对应的归属标签。"""
+        """Return owner tags matching each non-empty line of :meth:`code` one-to-one."""
         return [o for x, o in zip(self.lines, self.owners) if x]
 
-    # ---------- 寄存器 / 单元 ----------
+    # ---------- registers / cells ----------
     REG = 0          # x0..x31
     T0 = 32
     T1 = 36
@@ -185,17 +197,17 @@ class Emit:
     EXIT = 56
     GUARD = 60
     T3 = 76
-    INDEX = 79         # 与条件格相邻，减少展开访存时的磁头移动
+    INDEX = 79         # Adjacent to the condition cell to reduce head movement during expanded memory access
     T4 = 80
     T5 = 84
     T6 = 88
     T7 = 92
     T8 = 96
     MEM_INDEX = 97     # The next stage1 cell is the indexed word operand.
-    DVAL = 68          # 共享间接跳转服务的目标地址
-    MATCHFLAG = 100    # 共享间接跳转服务的比较格（不复用 GUARD）
+    DVAL = 68          # Target address for the shared indirect-jump service
+    MATCHFLAG = 100    # Comparison cell for the shared indirect-jump service (does not reuse GUARD)
 
-    # 动态访存服务的状态在整个服务调用期间保持有效。
+    # Dynamic memory-service state remains valid throughout a service call.
     MEM_ADDR = 104
     MEM_VALUE = 105
     MEM_COUNT = 106
@@ -209,13 +221,13 @@ class Emit:
 
     @staticmethod
     def reg(i: int) -> int:
-        return Emit.REG + i          # 每个寄存器占一个 stage1 cell（32 位）
+        return Emit.REG + i          # Each register occupies one stage1 cell (32 bits)
 
     @staticmethod
     def ram(i: int) -> int:
         return i
 
-    # ---------- 常用操作 ----------
+    # ---------- common operations ----------
     def zero(self, cell: int, tape: int = 0) -> None:
         self.at(tape, cell)
         self.raw(f"z{tape+1}")
@@ -226,22 +238,22 @@ class Emit:
 
     def copy(self, dst: int, src: int, tape: int = 0,
              sp: int | None = None) -> None:
-        """dst = src（src 保持）。结束时磁头**留在 dst**。"""
+        """dst = src (src preserved). The head **stays on dst** when done."""
         self.at(tape, dst)
         self.raw(f"c{tape+1}@{src}")
 
     def write(self, dst: int, src: int) -> None:
-        """dst = src，stage1 磁头留在 src，省去中间代码里的定位指令。"""
+        """dst = src; the stage1 head stays on src, avoiding positioning instructions in the middle of the code."""
         self.at(0, src)
         self.raw(f"w1@{dst}")
 
     def add_to(self, dst: int, src: int, tape: int = 0) -> None:
-        """dst += src（src 保持）。"""
+        """dst += src (src preserved)."""
         self.at(tape, dst)
         self.raw(f"q{tape+1}@{src}")
 
     def sub_from(self, dst: int, src: int, tape: int = 0) -> None:
-        """dst -= src（src 保持）。"""
+        """dst -= src (src preserved)."""
         self.at(tape, dst)
         self.raw(f"r{tape+1}@{src}")
 
@@ -258,7 +270,7 @@ class Emit:
         self.raw(f"^{tape+1}@{src}")
 
     def addi(self, cell: int, v: int, tape: int = 0) -> None:
-        """cell += v（常量）。v==0 时也仍然定位磁头，保持后续操作位置正确。"""
+        """cell += v (constant). Even when v==0 the head is still positioned so later operations stay correct."""
         self.at(tape, cell)
         if v:
             self.raw(f"a{tape+1}#0x{v & MASK32:08x}")
@@ -304,16 +316,19 @@ class Emit:
         self.raw("}1")
 
 
-    # ---------- 展开式间接寻址（load/store 的基础） ----------
-    # stage1 没有运行时指针，但我们可以**把 RAM 的每个槽位都当成静态单元**，
-    # 然后对「运行时下标」逐个槽位做相等比较，命中就条件读写。
-    # 代价 O(槽位数)，但槽位数是编译期常量，所以是常数。
+    # ---------- expanded indirect addressing (basis for load/store) ----------
+    # stage1 has no runtime pointers, but we can **treat every RAM slot as a
+    # static cell**, then compare the runtime index against each slot in turn
+    # and conditionally read/write the matching slot.
+    # Cost is O(number of slots), but the slot count is a compile-time constant,
+    # so it is constant.
     def eq_const(self, src: int, k: int, out: int, scratch: int) -> None:
-        """out = (src == k) ? 1 : 0。src 保持。k 是编译期常量。
+        """out = (src == k) ? 1 : 0.  src is preserved; k is a compile-time constant.
 
-        实现：out = src ^ k ; out = (out == 0)
-        ⚠ 每一步都必须显式 at()：stage1 的 X/L 只作用于**当前磁头**所指单元，
-        依赖上一条指令留下的位置会在多次调用后失步。
+        Implementation: out = src ^ k ; out = (out == 0).
+        Warning: every step must call at() explicitly -- stage1's X/L act only
+        on the cell under the **current head**, and relying on the previous
+        instruction's position drifts out of sync after repeated calls.
         """
         self.copy(out, src)
         if k:
@@ -323,39 +338,41 @@ class Emit:
         self.raw("L1#0x00000001")        # out = (out < 1) = (out == 0)
 
     def if_assign(self, dst: int, src: int, cond: int, scratch: int) -> None:
-        """若 cond 非零则 dst = src（cond、src 保持）。
+        """If cond is non-zero then dst = src (cond and src are preserved).
 
-        ## 关键：循环条件格必须用独立格
-        `scratch = cond` 然后 `scratch[ scratch- dst=src ]` —— 循环体只碰 dst，
-        不碰 scratch，所以 `]` 能正常退出。若把 cond 本身当循环条件、
-        又在循环体里改它，就会死循环（本项目实测踩过）。
+        ## Key point: the loop-condition cell must be a separate cell
+        `scratch = cond` then `scratch[ scratch- dst=src ]` -- the loop body
+        only touches dst, not scratch, so `]` exits normally.  If cond itself
+        were used as the loop condition and modified in the body, it would loop
+        forever (observed in practice in this project).
         """
         self.copy(scratch, cond)
         self.loop_open(scratch)
-        self.raw("-1")                   # 清零（只执行一次）
+        self.raw("-1")                   # clear (executed only once)
         self.copy(dst, src)
         self.loop_close(scratch)
 
     def if_assign_const(self, dst: int, k: int, cond: int,
                         scratch: int) -> None:
-        """若 cond 非零则 dst = k（常量）。"""
+        """If cond is non-zero then dst = k (constant)."""
         self.copy(scratch, cond)
         self.loop_open(scratch)
         self.raw("-1")
         self.setc(dst, k)
         self.loop_close(scratch)
 
-    # ---------- 判定助手 ----------
+    # ---------- predicate helpers ----------
     def is_zero(self, dst: int, src: int, tape: int = 0) -> None:
-        """dst = (src == 0) ? 1 : 0。src 保持。"""
+        """dst = (src == 0) ? 1 : 0.  src is preserved."""
         self.copy(dst, src, tape)
         self.at(tape, dst)
         self.raw(f"L{tape+1}#0x00000001")     # C = (C < 1) = iszero
 
     def is_nonzero(self, dst: int, src: int, tape: int = 0) -> None:
-        """dst = (src != 0) ? 1 : 0。src 保持。
+        """dst = (src != 0) ? 1 : 0.  src is preserved.
 
-        先求 iszero（1/0），再与 1 异或即得 1-iszero —— 对 0/1 值成立。
+        Compute iszero (1/0) first, then XOR with 1 to get 1-iszero -- valid
+        for 0/1 values.
         """
         self.is_zero(dst, src, tape)
         self.at(tape, dst)
@@ -363,22 +380,23 @@ class Emit:
 
     def if_cell(self, cond: int, body, then_label: str | None = None,
                 tape: int = 0) -> None:
-        """`cond` 非零时执行 body()。
+        """Execute body() when `cond` is non-zero.
 
-        `cond` 是 stage1 单元（32 位）。因为 `[N` 在 cell 为 0 时跳过，
-        直接 `[N`/`]N` 即可 —— 但**循环体必须把 cond 清零**，否则死循环。
-        所以先用 is_nonzero 归一化成 0/1，再在循环体开头把它清零。
+        `cond` is a stage1 cell (32 bits).  Since `[N` skips when the cell is
+        0, plain `[N`/`]N` would suffice -- but **the loop body must clear cond**
+        or it loops forever.  So first normalize to 0/1 with is_nonzero, then
+        clear it at the start of the loop body.
         """
-        f = self.T2                      # 专用标志单元
+        f = self.T2                      # dedicated flag cell
         self.e.is_nonzero(f, cond, tape)
         self.loop_open(f, tape)
-        self.raw(f"-{tape+1}")           # 清零（只跑一次）
+        self.raw(f"-{tape+1}")           # clear (runs only once)
         body()
         self.loop_close(f, tape)
 
     def if_else_cell(self, cond: int, then_body, else_body,
                      tape: int = 0) -> None:
-        """cond 非零走 then_body，否则走 else_body。"""
+        """Run then_body when cond is non-zero, otherwise else_body."""
         f, nf = self.T1, self.T2
         self.e.is_nonzero(f, cond, tape)
         self.e.is_zero(nf, cond, tape)
@@ -392,40 +410,45 @@ class Emit:
         self.loop_close(nf, tape)
 
 # =========================================================================== #
-# RV32I → stage1 编译器
+# RV32I -> stage1 compiler
 # =========================================================================== #
 class RV32Compiler(LinuxSyscallsMixin):
-    """把 RV32I 镜像编译成 stage1 程序。
+    """Compile a RV32I image into a stage1 program.
 
-    ## 结构
-    整个程序是：
+    ## Structure
+    The whole program is:
 
         RUN = 1
-        RUN[  RUN-                 # 外层分发循环（RUN 被 halt 清零后退出）
-              <块 0 守卫>
-              <块 1 守卫>
+        RUN[  RUN-                 # outer dispatch loop (exits when halt clears RUN)
+              <guard for block 0>
+              <guard for block 1>
               ...
         ]
 
-    每个块的守卫是：
-        flag = (NEXT == 块号)
-        flag[ flag-   <块体>   ]
+    Each block guard is:
+        flag = (NEXT == block id)
+        flag[ flag-   <block body>   ]
 
-    块体末尾把 NEXT 设成后继块号。因为每个块体结束时 NEXT 已经更新，
-    外层循环下一轮就会进入正确的块。
+    At the end of a block body NEXT is set to the successor block id.  Since
+    NEXT is already updated when each body ends, the next outer iteration
+    enters the right block.
 
-    ## 为什么「守卫」用 == 比较而不是二分树
-    块数量对真实程序是几十到几百。逐块比较是 O(块数)，但每个块只做一次
-    「相等判定」（代价 O(1) 的窗口比较），实测比二分树的代码量小得多，
-    而且避免了平衡树的复杂生成逻辑。对正确性优先的目标，这个选择更稳。
+    ## Why guards use == comparisons instead of a binary tree
+    Real programs have tens to hundreds of blocks.  Comparing block by block is
+    O(number of blocks), but each block performs only one equality test (an O(1)
+    window comparison); in practice this emits far less code than a binary tree
+    and avoids the complex balanced-tree generation logic.  For a
+    correctness-first goal this choice is more robust.
     """
 
-    #: 默认栈和工作区的起始地址；镜像与此区间重叠时自动后移。
+    #: Default start address of the stack and workspace; moves automatically if
+    #: the image overlaps this range.
     RAM_BASE = 0x10000
-    #: 模拟 RAM 的字数（每个字一个 stage1 单元）。栈从顶部向下增长，
-    #: gcc 的栈帧常用 `sw ra,60(sp)` 这类正偏移，所以需要足够空间。
+    #: Number of words in simulated RAM (one stage1 cell per word).  The stack
+    #: grows downward from the top, and gcc stack frames commonly use positive
+    #: offsets such as `sw ra,60(sp)`, so enough space is needed.
     RAM_WORDS = 64
-    #: RAM 槽在 stage1 tape1 上的起始 cell（紧跟标量单元区之后）
+    #: Starting cell of the RAM slots on stage1 tape1 (right after the scalar cells)
     RAM_CELL_BASE = 120
     INDIRECT_SERVICE_OFFSET = 4  # Reserved IDs below this belong to memory and Linux services.
     DISPATCH_LIMIT = 64
@@ -443,7 +466,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         self.base = base
         self.entry = entry
         self.words: dict[int, int] = {}
-        # 指令和数据共享 RV32 地址空间，只有可执行节参与指令解码。
+        # Instructions and data share the RV32 address space; only executable sections are decoded as instructions.
         self.memory_values: dict[int, int] = {}
         self.read_masks: dict[int, int] = {}
         self.write_masks: dict[int, int] = {}
@@ -487,9 +510,9 @@ class RV32Compiler(LinuxSyscallsMixin):
             raise LowerError(f"入口地址 0x{entry:08x} 不在可执行指令中")
         self.e = Emit()
         self.block_ids: dict[int, int] = {}
-        self.blocks: list[tuple[int, list[int]]] = []   # (起始地址, 指令地址列表)
+        self.blocks: list[tuple[int, list[int]]] = []   # (start address, list of instruction addresses)
         self.warnings: list[str] = []
-        # 每个 RAM 字占一个 stage1 单元
+        # Each RAM word occupies one stage1 cell
         if ram_bytes is None:
             ram_bytes = self.RAM_WORDS * 4
         if ram_bytes < 64 or ram_bytes % 4:
@@ -509,7 +532,7 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.memory_values[addr] = 0
             self.read_masks[addr] = MASK32
             self.write_masks[addr] = MASK32
-        # 可写镜像节使用独立的单元，地址仍是汇编器给出的地址。
+        # Writable image sections use separate cells; addresses remain the ones the assembler gave.
         for i, addr in enumerate(sorted(a for a in self.write_masks
                                         if a not in self.memory_cells)):
             self.memory_cells[addr] = self.ram.cell(self.ram.nwords + i)
@@ -530,14 +553,15 @@ class RV32Compiler(LinuxSyscallsMixin):
                                    if w not in exec_words}
         self.syscall_memory_values = {w: v for w, v in self.memory_values.items()
                                       if w not in exec_words}
-        # 栈指针初始值：RAM **顶部**（栈向下增长，但 gcc 的帧内偏移是正的
-        # `xx(sp)`，所以 sp 应指向一块"向下留出空间"的顶部位置）。
-        # 留出 64 字节给最外层帧
+        # Initial stack pointer: the **top** of RAM (the stack grows downward,
+        # but gcc's in-frame offsets are positive `xx(sp)`, so sp should point
+        # to a top position that leaves space below).
+        # Leave 64 bytes for the outermost frame.
         self.sp_init = (self.ram_base + ram_bytes - 64) & ~15
 
-    # ---------------- 基本块划分 ----------------
+    # ---------------- basic block partitioning ----------------
     def build_blocks(self, extra_leaders: set[int] | None = None) -> None:
-        """按跳转目标切分基本块。"""
+        """Split the image into basic blocks at jump targets."""
         addrs = sorted(self.words)
         self.blocks = []
         self.block_ids = {}
@@ -557,7 +581,7 @@ class RV32Compiler(LinuxSyscallsMixin):
             elif k in ("jalr",):
                 if a + 4 in self.words:
                     leaders.add(a + 4)
-        # entry 也是 leader
+        # entry is also a leader
         if self.entry in self.words:
             leaders.add(self.entry)
         cur: list[int] = []
@@ -578,10 +602,11 @@ class RV32Compiler(LinuxSyscallsMixin):
     def block_of(self, addr: int) -> int | None:
         return self.block_ids.get(addr)
 
-    # ---------------- 生成 ----------------
+    # ---------------- generation ----------------
     def gen(self) -> str:
-        # 动态访存会调用共享服务。服务返回前不能执行下一条指令，
-        # 因此在这些指令后切块；重新传播直到所有动态访问都位于块尾。
+        # Dynamic memory accesses call a shared service.  No instruction may run
+        # until the service returns, so split blocks after these instructions;
+        # re-propagate until every dynamic access is at the end of a block.
         extra_leaders: set[int] = set()
         while True:
             self.build_blocks(extra_leaders)
@@ -604,18 +629,21 @@ class RV32Compiler(LinuxSyscallsMixin):
         self.has_indirect_jump = False
         e = self.e
         e.set_owner("init")
-        # 初始化
-        e.setc(e.reg(0), 0)                  # x0 恒为 0（RV32I 规定）
-        # x1(ra) = 哨兵地址：main 的 `ret` 会跳到这里 ⇒ 不匹配任何块 ⇒ halt。
+        # initialization
+        e.setc(e.reg(0), 0)                  # x0 is always 0 (RV32I rule)
+        # x1(ra) = sentinel address: main's `ret` jumps here => matches no block
+        # => halt.
         #
-        # ## 为什么需要哨兵
-        # gcc 对 `return fib(10)` 生成 `tail fib`（`auipc`+`jalr`），不设 ra。
-        # 于是 fib 的 `ret`（`jalr x0,0(ra)`）用的是 main 的 ra。若 ra 初值为 0，
-        # 而 fib 恰好被链接在地址 0x0，`ret` 就会**跳回 fib 重新执行** ——
-        # 实测表现为无限循环（x10 先正确变成 55，随后被下一次调用覆盖）。
-        # 用一个不可能等于任何块起始地址的值做哨兵即可。
+        # ## Why a sentinel is needed
+        # For `return fib(10)` gcc emits `tail fib` (`auipc`+`jalr`) without
+        # setting ra.  fib's `ret` (`jalr x0,0(ra)`) therefore uses main's ra.
+        # If ra started at 0 and fib happened to be linked at address 0x0, `ret`
+        # would **jump back into fib and re-execute** -- observed in practice as
+        # an infinite loop (x10 first becomes 55, then is overwritten by the next
+        # call).  Using a value that can never equal any block start address as
+        # the sentinel fixes this.
         e.setc(e.reg(1), 0xFFFFFFFC)
-        # 栈指针 x2 指向模拟 RAM 末尾（向下增长）
+        # Stack pointer x2 points to the end of simulated RAM (grows downward)
         e.setc(e.reg(2), self.sp_init)
         if self.ram.indexed:
             run = bytearray()
@@ -639,7 +667,7 @@ class RV32Compiler(LinuxSyscallsMixin):
                     e.setc(cell, self.memory_values[addr])
         e.setc(e.RUN, 1)
         e.setc(e.NEXT, self.block_of(self.entry) or 0)
-        # 外层分发循环：RUN 被 halt 清零后自然退出
+        # Outer dispatch loop: exits naturally once halt clears RUN
         e.set_owner("dispatch")
         e.loop_open(e.RUN)
         if len(self.blocks) < self.DISPATCH_LIMIT:
@@ -693,7 +721,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         return numbers
 
     def gen_block_guard(self, bid: int) -> None:
-        """NEXT == bid 时执行一次块体。"""
+        """Execute the block body once when NEXT == bid."""
         e = self.e
         start = self.blocks[bid][0]
         owner = f"guard:0x{start:08x}"
@@ -704,22 +732,25 @@ class RV32Compiler(LinuxSyscallsMixin):
         self.gen_block_body(bid)
         e.set_owner(owner)
         e.flag_close(e.GUARD)
-        # 每个守卫结束都要把磁头拉回 RUN 的位置：外层 `[1 … ]1` 要求两端
-        # 在同一 cell；块体内部移动过，不归位就会让下一轮从错误位置开始。
+        # Every guard must pull the head back to RUN: the outer `[1 ... ]1`
+        # requires both ends on the same cell; the body moved the head, so
+        # without returning it the next iteration would start at the wrong cell.
         e.at(0, e.RUN)
 
     def gen_block_body(self, bid: int) -> None:
-        """生成块体。
+        """Generate a block body.
 
-        ## 末尾必须设置 NEXT
-        如果块的最后一条指令是 `jal`/`jalr`/分支，它已经设好了 NEXT。
-        否则（顺序直落）必须显式把 NEXT 设为**顺序块**，否则外层分发循环
-        会永远重复执行同一个块 —— 实测就是这样死循环的。
+        ## NEXT must be set at the end
+        If the block's last instruction is `jal`/`jalr`/branch it has already
+        set NEXT.  Otherwise (sequential fall-through) NEXT must be explicitly
+        set to the **next block**, or the outer dispatch loop would repeat the
+        same block forever -- this is exactly how the dead loop was observed.
 
-        ## 块落出镜像末尾 = 程序结束
-        必须把 `RUN` 清零来退出最外层分发循环。注意 `clear_cell(RUN)` 会
-        自己定位磁头，但紧接着的 `at(0, RUN)` 不能撤掉 —— 早期版本在
-        `z1` 之后又发射了 8 个 `>1`，把清零作用到了别的格上。
+        ## A block falling off the end of the image = program end
+        `RUN` must be cleared to leave the outer dispatch loop.  Note that
+        `clear_cell(RUN)` positions the head itself, but the following
+        `at(0, RUN)` must not be removed -- an earlier version emitted 8 more
+        `>1` after `z1`, applying the clear to other cells.
         """
         start, addrs = self.blocks[bid]
         for idx, a in enumerate(addrs):
@@ -754,12 +785,14 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.halt()
 
 
-    # ---------------- 栈偏移常量传播 ----------------
+    # ---------------- stack-offset constant propagation ----------------
     def scan_sp_consts(self) -> None:
-        """沿直接控制流传播 sp/s0。来自不同栈帧的值若有冲突，就退回动态寻址。
+        """Propagate sp/s0 along direct control flow.  If values from different
+        stack frames conflict, fall back to dynamic addressing.
 
-        states 中缺失的块尚未到达，None 表示已到达但值未知。调用返回时寄存器
-        可能被动态恢复，因此对返回点不假设任何已知值。
+        Blocks missing from `states` have not been reached yet; `None` means
+        reached but the value is unknown.  A callee may restore registers
+        dynamically, so no known value is assumed at return points.
         """
         states = {}
         pending = []
@@ -803,8 +836,10 @@ class RV32Compiler(LinuxSyscallsMixin):
                 if target is not None:
                     merge(target, state)
                 elif not (d['rd'] == 0 and d['rs1'] == 1 and d['imm'] == 0):
-                    # 函数指针等间接跳转可能进入任意块。不能沿用仅从
-                    # 直接边推导出的栈地址；标准 ret 的返回点由调用边处理。
+                    # Indirect jumps such as function pointers may enter any
+                    # block.  Do not reuse stack addresses derived only from
+                    # direct edges; a standard ret's return point is handled by
+                    # the call edges.
                     if not unknown_indirect:
                         unknown_indirect = True
                         for start, _ in self.blocks:
@@ -816,7 +851,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         self.blk_ent_sp = {i: states.get(i, (None, None))[0] for i in range(len(self.blocks))}
 
     def _static_jalr_target(self, addrs: list[int], idx: int) -> int | None:
-        """若 idx 处的 jalr 目标可由前一条 auipc 静态确定，返回目标地址。"""
+        """Return the target address if the jalr at idx has a static target determinable from the preceding auipc."""
         if idx <= 0 or idx >= len(addrs):
             return None
         d = decode(self.words[addrs[idx]])
@@ -830,16 +865,16 @@ class RV32Compiler(LinuxSyscallsMixin):
         return None
 
     def mem_addr_const(self, bid: int, idx_in_block: int) -> int | None:
-        """块 bid 内第 idx_in_block 条指令处的绝对字节地址（若 sp 已知）。"""
+        """Absolute byte address of instruction idx_in_block in block bid (if sp is known)."""
         return self._mem_consts.get(self.blocks[bid][1][idx_in_block])
 
-    # ---------------- 单条指令 ----------------
+    # ---------------- single instruction ----------------
     def set_reg(self, rd: int, value_cell: int) -> None:
-        """rd = value_cell（x0 丢弃）。"""
+        """rd = value_cell (x0 discards the write)."""
         if rd == 0:
             return
         self.e.copy(self.e.reg(rd), value_cell)
-        # copy() 结束时磁头在 reg(rd)；显式归位，保证后续 addi 等作用在同一格
+        # copy() ends with the head on reg(rd); reposition explicitly so later addi etc. act on the same cell
         self.e.at(0, self.e.reg(rd))
 
     def set_reg_const(self, rd: int, v: int) -> None:
@@ -889,15 +924,16 @@ class RV32Compiler(LinuxSyscallsMixin):
                     self.set_reg_const(rd, (addr + 4) & MASK32)
                 self.set_next(target)
                 return
-            # jalr rd, imm(rs1)：target = (x[rs1] + imm) & ~1
-            # ⚠ 先算目标（用 rs1 的当前值），再写 rd —— 因为 rd 可能就是 rs1。
+            # jalr rd, imm(rs1): target = (x[rs1] + imm) & ~1
+            # Warning: compute the target first (using rs1's current value), then
+            # write rd -- because rd may be the same register as rs1.
             e.copy(e.T0, e.reg(rs1))
             if imm:
                 e.addi(e.T0, imm)
             e.at(0, e.T0)
-            e.raw("A1#0xfffffffe")       # target &= ~1（RV32I 规定）
+            e.raw("A1#0xfffffffe")       # target &= ~1 (RV32I rule)
             if rd:
-                self.set_reg_const(rd, (addr + 4) & MASK32)   # 返回地址
+                self.set_reg_const(rd, (addr + 4) & MASK32)   # return address
             self.set_next_dynamic(e.T0)
         elif k == "system":
             self.gen_system(d)
@@ -909,7 +945,7 @@ class RV32Compiler(LinuxSyscallsMixin):
                              f"（kind={k}）")
 
     def halt(self) -> None:
-        """结束程序；Linux 模式经 exit(a0) 返回状态。"""
+        """End the program; in Linux mode return status via exit(a0)."""
         if self.linux_syscalls:
             # Returning from the entry point has the same status as exit(a0).
             self.e.setc(self.e.reg(17), 93)
@@ -919,20 +955,20 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.e.raw("z1")
 
     def set_next(self, target_addr: int) -> None:
-        """NEXT = 目标地址所属块号。"""
+        """NEXT = block id containing the target address."""
         bid = self.block_of(target_addr)
         if bid is None:
             raise LowerError(f"跳转目标 0x{target_addr:08x} 不在镜像内")
         self.e.setc(self.e.NEXT, bid)
 
     def set_next_dynamic(self, cell: int) -> None:
-        """将已经算好的目标地址交给共享间接跳转服务。"""
+        """Hand an already computed target address to the shared indirect-jump service."""
         self.has_indirect_jump = True
         self.e.copy(self.e.DVAL, cell)
         self.e.setc(self.e.NEXT, len(self.blocks) + self.INDIRECT_SERVICE_OFFSET)
 
     def gen_indirect_service_guard(self) -> None:
-        """把运行时的代码地址（含地址 0）换算为块号，未匹配则退出。"""
+        """Translate a runtime code address (including address 0) into a block id; exit if unmatched."""
         e = self.e
         service = len(self.blocks) + self.INDIRECT_SERVICE_OFFSET
         e.eq_const(e.NEXT, service, e.GUARD, e.T5)
@@ -1021,7 +1057,7 @@ class RV32Compiler(LinuxSyscallsMixin):
             raise LowerError(f"0x{addr:08x}: 未实现的 OP-IMM f3={f3}")
 
     def gen_slti(self, d: dict, signed: bool) -> None:
-        """SLTI / SLTIU：rd = (rs1 < imm) ? 1 : 0。"""
+        """SLTI / SLTIU: rd = (rs1 < imm) ? 1 : 0."""
         e = self.e
         rd, rs1, imm = d["rd"], d["rs1"], d["imm"]
         if rd == 0:
@@ -1037,25 +1073,27 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.at(0, e.reg(rd))
         e.raw("c1@%d" % e.T0)
 
-    # ---------------- OP（寄存器-寄存器） ----------------
+    # ---------------- OP (register-register) ----------------
     def gen_op_reg(self, d: dict, addr: int) -> None:
-        """寄存器-寄存器运算。
+        """Register-register operations.
 
-        ## ⚠ 寄存器别名（本项目踩过的关键 bug）
-        `rd` 可能与 `rs2` 是同一个寄存器，例如 `add x6, x10, x6`。
-        若先写 `rd = rs1` 再对 `rd` 做 `+= rs2`，此时 `rs2` 已被覆盖，
-        结果变成 `rs1 + rs1` —— 实测 MD5 在第一条 `add` 就错成 `x6 = 2`。
+        ## Warning: register aliasing (a critical bug hit in this project)
+        `rd` may be the same register as `rs2`, e.g. `add x6, x10, x6`.
+        If we write `rd = rs1` first and then do `rd += rs2`, `rs2` has already
+        been overwritten, so the result becomes `rs1 + rs1` -- observed as MD5
+        going wrong on its very first `add`, with `x6 = 2`.
 
-        正确做法：**先把 rs2 复制到临时格**，再写 rd，最后用临时格运算。
+        Correct approach: **copy rs2 to a scratch cell first**, then write rd,
+        and finally operate using the scratch cell.
         """
         e = self.e
         rd, rs1, rs2, f3, f7 = d["rd"], d["rs1"], d["rs2"], d["f3"], d["f7"]
         if rd == 0:
             return
-        if f7 == 1:                                   # M 扩展
+        if f7 == 1:                                   # M extension
             self.gen_m_op(rd, rs1, rs2, f3)
         elif f3 == 0 and f7 == 0x20:                  # SUB
-            e.copy(e.T7, e.reg(rs2))                  # 先保存 rs2（防别名）
+            e.copy(e.T7, e.reg(rs2))                  # save rs2 first (prevent aliasing)
             self.set_reg(rd, e.reg(rs1))
             self.e.sub_from(e.reg(rd), e.T7)
             e.zero(e.T7)
@@ -1079,9 +1117,9 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.set_reg(rd, e.reg(rs1))
             self.e.and_to(e.reg(rd), e.T7)
             e.zero(e.T7)
-        elif f3 == 2:                                 # SLT（有符号）
+        elif f3 == 2:                                 # SLT (signed)
             self.gen_slt_var(d, signed=True)
-        elif f3 == 3:                                 # SLTU（无符号）
+        elif f3 == 3:                                 # SLTU (unsigned)
             self.gen_slt_var(d, signed=False)
         elif f3 == 1:                                 # SLL
             self.gen_shift_var(d, left=True, arith=False)
@@ -1091,7 +1129,7 @@ class RV32Compiler(LinuxSyscallsMixin):
             raise LowerError(f"0x{addr:08x}: 未实现的 OP f3={f3}")
 
     def gen_m_op(self, rd: int, rs1: int, rs2: int, f3: int) -> None:
-        """RV32M；先保存两个源，再写回 rd，支持所有寄存器别名。"""
+        """RV32M; save both sources first, then write back to rd, supporting every register alias pattern."""
         e = self.e
         a, b, result = e.T0, e.T1, e.T2
         sa, sb, flag, nonzero, adjust = e.T3, e.T4, e.T5, e.T6, e.T8
@@ -1163,7 +1201,7 @@ class RV32Compiler(LinuxSyscallsMixin):
     _STORE_WIDTH = {0: 1, 1: 2, 2: 4}
 
     def _check_static_access(self, addr: int, width: int, store: bool) -> None:
-        """静态地址的每个字节都必须属于相应的映射。"""
+        """Every byte of a static address must belong to the corresponding mapping."""
         masks = self.write_masks if store else self.read_masks
         for i in range(width):
             a = (addr + i) & MASK32
@@ -1172,14 +1210,14 @@ class RV32Compiler(LinuxSyscallsMixin):
                 raise LowerError(f"{op}地址 0x{a:08x} 不在可访问的映射中")
 
     def _static_word(self, dst: int, addr: int) -> None:
-        """读取已知地址处的对齐字。"""
+        """Read the aligned word at a known address."""
         if addr in self.memory_cells:
             self.e.copy(dst, self.memory_cells[addr])
         else:
             self.e.setc(dst, self.rom.get(addr, 0))
 
     def gen_load(self, d: dict, const_addr: int | None = None) -> None:
-        """已知地址的快速路径；运行时地址由共享访存服务处理。"""
+        """Fast path for known addresses; runtime addresses are handled by the shared memory service."""
         if const_addr is None:
             raise LowerError("动态读取必须通过访存服务")
         f3, rd = d["f3"], d["rd"]
@@ -1217,7 +1255,7 @@ class RV32Compiler(LinuxSyscallsMixin):
                 e.raw(f"A1#0x{(1 << (count * 8)) - 1:08x}")
             if done:
                 e.shl(part, done * 8)
-            e.add_to(res, part)  # 两部分占据不同字节
+            e.add_to(res, part)  # the two parts occupy disjoint bytes
             done += count
         if f3 == 0:
             self._sign_extend(res, 0x80, 0xffffff00)
@@ -1227,7 +1265,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.zero(res)
 
     def _sign_extend(self, cell: int, sign_bit: int, mask: int) -> None:
-        """若符号位为 1，则填充高位。"""
+        """If the sign bit is 1, fill the high bits."""
         e = self.e
         c = e.T4
         e.copy(c, cell)
@@ -1238,12 +1276,12 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.loop_open(c)
         e.raw("-1")
         e.at(0, cell)
-        e.raw(f"a1#0x{mask:08x}")  # 高位原本为零
+        e.raw(f"a1#0x{mask:08x}")  # high bits were originally zero
         e.loop_close(c)
         e.zero(c)
 
     def gen_store(self, d: dict, const_addr: int | None = None) -> None:
-        """已知地址的写入；支持跨字的字节、半字和字。"""
+        """Store to a known address; supports byte, halfword and word accesses that span words."""
         if const_addr is None:
             raise LowerError("动态写入必须通过访存服务")
         f3 = d["f3"]
@@ -1274,13 +1312,13 @@ class RV32Compiler(LinuxSyscallsMixin):
                 e.copy(old, cell)
                 e.at(0, old)
                 e.raw(f"A1#0x{(~mask) & MASK32:08x}")
-                e.add_to(part, old)  # 掩码保证两部分不重叠
+                e.add_to(part, old)  # the mask guarantees the two parts do not overlap
                 e.write(cell, part)
             done += count
         e.zero(value)
 
     def gen_mem_call(self, d: dict, fallthrough: int) -> None:
-        """保存访存参数并转到共享服务，完成后恢复到下一块。"""
+        """Save memory-access arguments and jump to the shared service; resume at the next block afterwards."""
         e = self.e
         store = d["kind"] == "store"
         widths = self._STORE_WIDTH if store else self._LOAD_WIDTH
@@ -1303,10 +1341,12 @@ class RV32Compiler(LinuxSyscallsMixin):
     def _select_mapped_word(self, store: bool, writable_only: bool = False,
                             check: str | None = None,
                             syscall_data: bool = False) -> None:
-        """按 MEM_ADDR 的字地址选择映射；未映射读取为零，写入无效。
+        """Select a mapping by the word address of MEM_ADDR; unmapped reads yield
+        zero and writes have no effect.
 
-        选择树在运行时按地址分支，代码只生成一次。每个叶子仍检查
-        完整字地址，避免地址空洞与其他映射发生别名。
+        The selection tree branches on the address at runtime and is generated
+        only once.  Each leaf still checks the full word address so address holes
+        do not alias other mappings.
         """
         e = self.e
         e.copy(e.INDEX, e.MEM_ADDR)
@@ -1428,7 +1468,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         emit_ranges(0, len(ranges))
 
     def _shift_mem_lanes(self, cells: tuple[int, ...], left: bool) -> None:
-        """按地址低两位选择固定的字节移位。"""
+        """Select a fixed byte shift according to the low two address bits."""
         e = self.e
         e.copy(e.T8, e.MEM_ADDR)
         e.at(0, e.T8)
@@ -1461,7 +1501,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.at(0, e.RUN)
 
     def _gen_mem_read_service(self) -> None:
-        """从高地址向低地址逐字节组装，跨字访问也使用同一条路径。"""
+        """Assemble byte by byte from high address to low address; accesses spanning words use the same path."""
         e = self.e
         e.zero(e.MEM_VALUE)
         if self.ram.indexed:
@@ -1513,7 +1553,7 @@ class RV32Compiler(LinuxSyscallsMixin):
             e.zero(e.T4)
             self._sign_extend(e.MEM_VALUE, bit, mask)
             e.loop_close(e.T4)
-        # x0 不写入；目的寄存器由调用点提供。
+        # x0 is never written; the destination register is supplied by the call site.
         for rd in range(1, 32):
             e.eq_const(e.MEM_RD, rd, e.T4, e.T5)
             e.loop_open(e.T4)
@@ -1522,7 +1562,7 @@ class RV32Compiler(LinuxSyscallsMixin):
             e.loop_close(e.T4)
 
     def _gen_mem_write_service(self) -> None:
-        """从低地址向高地址写入低字节，保留每个字的其余位。"""
+        """Write low bytes from low address to high address, preserving the other bits of each word."""
         e = self.e
         e.loop_open(e.MEM_COUNT)
         self._select_mapped_word(False, writable_only=True)
@@ -1540,37 +1580,38 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.addi(e.MEM_COUNT, -1)
         e.loop_close(e.MEM_COUNT)
 
-    # ---------------- 分支 ----------------
+    # ---------------- branches ----------------
     def gen_branch(self, d: dict, addr: int) -> None:
-        """条件分支：满足则 NEXT = 目标块，否则 NEXT = 顺序块。
+        """Conditional branch: if taken NEXT = target block, otherwise NEXT = fall-through block.
 
-        ## 关键：比较结果必须写到「已定位好磁头」的单元
-        stage1 的 `s`/`t` 和 `L`/`X` 都是**对当前磁头所指单元**操作，
-        所以每次使用前必须显式 `at()` 定位，不能依赖上一条指令留下的位置。
+        ## Key point: the comparison result must go to a cell whose head is positioned
+        stage1's `s`/`t` and `L`/`X` all act on **the cell under the current
+        head**, so `at()` must be called explicitly before each use; do not rely
+        on the position left by the previous instruction.
         """
         e = self.e
         f3, rs1, rs2, imm = d["f3"], d["rs1"], d["rs2"], d["imm"]
         taken = addr + imm
         fall = addr + 4
-        self.set_next(fall)                     # 默认直落
+        self.set_next(fall)                     # default fall-through
         cond = e.T1
         if f3 in (0, 1):                        # BEQ / BNE
-            # T0 = x[rs1] - x[rs2]（注意 copy 之后磁头在 T0，但要显式确认）
+            # T0 = x[rs1] - x[rs2] (copy leaves the head on T0, but confirm explicitly)
             e.copy(e.T0, e.reg(rs1))
-            e.at(0, e.T0)                       # ⚠ 必须显式定位
+            e.at(0, e.T0)                       # Warning: must position explicitly
             e.raw(f"r1@{e.reg(rs2)}")
             # cond = (T0 == 0)
-            e.at(0, cond)                       # ⚠ 必须显式定位到 cond
+            e.at(0, cond)                       # Warning: position explicitly on cond again
             e.raw(f"c1@{e.T0}")
-            e.at(0, cond)                       # ⚠ 再次定位到 cond 再判
+            e.at(0, cond)                       # Warning: position on cond again before testing
             e.raw("L1#0x00000001")
-            if f3 == 1:                         # BNE：取反
+            if f3 == 1:                         # BNE: invert
                 e.at(0, cond)
                 e.raw("X1#0x00000001")
         elif f3 in (4, 5, 6, 7):                # BLT / BGE / BLTU / BGEU
             signed = f3 in (4, 5)
             self.cmp_reg_into(cond, rs1, rs2, signed=signed)
-            if f3 in (5, 7):                    # BGE / BGEU：取反
+            if f3 in (5, 7):                    # BGE / BGEU: invert
                 self.invert_flag(cond)
         else:
             raise LowerError(f"0x{addr:08x}: 条件分支 f3={f3} 尚未实现")
@@ -1580,13 +1621,14 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.loop_close(cond)
 
     def cmp_reg_into(self, dst: int, rs1: int, rs2: int, signed: bool) -> None:
-        """dst = (x[rs1] < x[rs2]) ? 1 : 0（运行时 32 位）。
+        """dst = (x[rs1] < x[rs2]) ? 1 : 0 (runtime, 32-bit).
 
-        stage1 的 `s` / `t` 指令语义是 `C = (C < O) ? 1 : 0`，其中 O 由
-        `@k` 绝对下标给出，且 **O 保持**。所以：
-            把 rs1 复制到 dst，再把磁头定位到 dst，执行 `s@rs2`
-        ⚠ 必须显式 `at(dst)`：`copy()` 内部会移动磁头，不重新定位就会
-        在错误的 cell 上执行比较（实测比较结果写到了 cell 0）。
+        stage1's `s` / `t` instructions mean `C = (C < O) ? 1 : 0`, where O is
+        given by the `@k` absolute index and **O is preserved**.  So:
+            copy rs1 into dst, position the head on dst, execute `s@rs2`
+        Warning: `at(dst)` is mandatory -- `copy()` moves the head internally,
+        and without repositioning the comparison runs on the wrong cell
+        (observed: the comparison result was written to cell 0).
         """
         e = self.e
         e.copy(dst, e.reg(rs1))
@@ -1594,17 +1636,17 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.raw(("s" if signed else "t") + f"1@{e.reg(rs2)}")
 
     def invert_flag(self, cell: int) -> None:
-        """cell = 1 - cell（仅用于 0/1 值）。"""
+        """cell = 1 - cell (only for 0/1 values)."""
         self.e.at(0, cell)
         self.e.raw("X1#0x00000001")
 
     # ---------------- SYSTEM ----------------
     def gen_system(self, d: dict) -> None:
-        """ecall：a7 选择服务（1=exit，2=输出字节 a0，3=输入字节到 a0）。"""
+        """ecall: a7 selects the service (1=exit, 2=output byte a0, 3=input byte into a0)."""
         e = self.e
         word = d["word"]
         if word & 0x7F == OP_SYSTEM and (word >> 20) & 0xFFF == 0:
-            # ecall：按 a7 分派
+            # ecall: dispatch on a7
             for svc, body in ((1, self.svc_exit), (2, self.svc_putc),
                               (3, self.svc_getc)):
                 e.copy(e.T0, e.reg(17))
@@ -1622,7 +1664,7 @@ class RV32Compiler(LinuxSyscallsMixin):
     def svc_exit(self) -> None:
         e = self.e
         e.copy(e.EXIT, e.reg(10))
-        e.at(0, e.RUN); e.raw("z1")     # RUN = 0 → 外层循环退出
+        e.at(0, e.RUN); e.raw("z1")     # RUN = 0 -> outer loop exits
 
     def svc_putc(self) -> None:
         e = self.e

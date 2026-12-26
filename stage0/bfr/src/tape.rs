@@ -1,3 +1,13 @@
+//! Growable bidirectional tape.
+//!
+//! The buffer starts at 64 KiB (or `max_tape` if smaller) and grows
+//! geometrically when the pointer moves outside the current window.
+//! `max_cap` enforces `--max-tape` (0 = unlimited); negative addresses are
+//! rejected unless `--allow-negative` is set. In negative-address mode the
+//! origin sits at `base_off = cap / 2`, so both directions can grow; on grow
+//! the buffer is re-centered and `grow_for_range` returns the index shift the
+//! caller must add to existing indices.
+
 use std::fs::File;
 use std::io::Write;
 
