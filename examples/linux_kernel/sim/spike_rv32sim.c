@@ -9,11 +9,17 @@
  *   - a0 = 0, a1 = DTB_ADDR, a2 = 0, entry 0x80000000 in M-mode
  *
  * BF build (without SPIKE_HOST):
- *   The guest image is read from the BF input stream as ASCII hex:
- *   8 hex digits with the kernel length in little-endian byte order, then
- *   the kernel bytes, then the DTB bytes until EOF (vm_getbyte returns 0).
- *   UART THR writes call vm_putbyte(); no other console output is emitted.
- *   The simulation stops after MAX_GUEST_STEPS instructions and main_ returns.
+ *   Without --linux-syscalls, the guest image is read from the BF input
+ *   stream as ASCII hex: 8 hex digits with the kernel length in
+ *   little-endian byte order, then the kernel bytes, then the DTB bytes
+ *   until EOF (vm_getbyte returns 0).
+ *   With --linux-syscalls (BFVMN_LINUX_SYSCALLS), kernel and DTB are read
+ *   directly from SPIKE_KERNEL_PATH and SPIKE_DTB_PATH with openat/read;
+ *   the default paths are relative to the repository root.
+ *   Load and guest progress lines are written through vm_putbyte() (or
+ *   Linux write(1)), prefixed with "spike: ".
+ *   UART THR writes call vm_putbyte().  The simulation stops after
+ *   MAX_GUEST_STEPS instructions and main_ returns.
  *
  * Host build (-DSPIKE_HOST):
  *   gcc -O2 -DSPIKE_HOST spike_rv32sim.c -o spike_rv32sim_host
@@ -55,10 +61,87 @@ static void vm_putbyte(int byte) {
 #include "../../vm_stdio.h"
 #endif
 
+#ifndef SPIKE_KERNEL_PATH
+#define SPIKE_KERNEL_PATH "examples/linux_kernel/build/phase0/vmlinux.sim.bin"
+#endif
+#ifndef SPIKE_DTB_PATH
+#define SPIKE_DTB_PATH "examples/linux_kernel/build/phase0/virt4m.dtb"
+#endif
+
+#ifdef SPIKE_HOST
+#define SPIKE_PROGRESS_STEPS 10000000u
+#else
+#define SPIKE_PROGRESS_STEPS 10000u
+#endif
+
 #define RAM_BASE 0x80000000u
 #define RAM_SIZE (4u * 1024u * 1024u)
 #define DTB_ADDR (RAM_BASE + RAM_SIZE - 0x200000u)
 #define MAX_GUEST_STEPS 120000000u
+
+/* ---- progress logging ---- */
+
+static char spike_log_buf[256];
+static unsigned int spike_log_len;
+
+static void spike_log_reset(void) {
+    spike_log_len = 0u;
+}
+
+static void spike_log_char(int c) {
+    if (spike_log_len + 1u < (unsigned int)sizeof(spike_log_buf))
+        spike_log_buf[spike_log_len++] = (char)c;
+}
+
+static void spike_log_str(const char *s) {
+    while (*s)
+        spike_log_char(*s++);
+}
+
+static void spike_log_dec(unsigned int value) {
+    static const unsigned int powers[] = {
+        1000000000u, 100000000u, 10000000u, 1000000u,
+        100000u, 10000u, 1000u, 100u, 10u, 1u
+    };
+    int i;
+    int started = 0;
+    for (i = 0; i < 10; ++i) {
+        unsigned int digit = 0u;
+        while (value >= powers[i]) {
+            value -= powers[i];
+            ++digit;
+        }
+        if (digit || started || i == 9) {
+            spike_log_char('0' + (int)digit);
+            started = 1;
+        }
+    }
+}
+
+static void spike_log_hex32(unsigned int value) {
+    static const char hex[] = "0123456789abcdef";
+    int shift;
+    for (shift = 28; shift >= 0; shift -= 4)
+        spike_log_char(hex[(value >> shift) & 15u]);
+}
+
+static void spike_log_flush(void) {
+    spike_log_char('\n');
+#ifdef SPIKE_HOST
+    spike_log_buf[spike_log_len] = '\0';
+    fputs(spike_log_buf, stderr);
+    fflush(stderr);
+#elif defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+    linux_write(1, spike_log_buf, spike_log_len);
+#else
+    {
+        unsigned int i;
+        for (i = 0u; i < spike_log_len; i++)
+            vm_putbyte((unsigned char)spike_log_buf[i]);
+    }
+#endif
+    spike_log_len = 0u;
+}
 
 #define CLINT_BASE 0x02000000u
 #define CLINT_SIZE 0x00010000u
@@ -1128,6 +1211,7 @@ static void reset_cpu(void) {
 
 static unsigned int run_guest(unsigned int max_steps) {
     unsigned int steps = 0;
+    unsigned int next_progress = SPIKE_PROGRESS_STEPS;
     while (steps < max_steps) {
         unsigned int pending;
         unsigned int cause;
@@ -1167,6 +1251,20 @@ static unsigned int run_guest(unsigned int max_steps) {
         if (mtime_lo == 0u)
             mtime_hi++;
         steps++;
+        if (steps >= next_progress) {
+            spike_log_reset();
+            spike_log_str("spike: guest steps=");
+            spike_log_dec(steps);
+            spike_log_str(" pc=");
+            spike_log_hex32(pc);
+            spike_log_str(" priv=");
+            spike_log_dec(priv);
+            spike_log_str(" mtime=");
+            spike_log_hex32(mtime_hi);
+            spike_log_hex32(mtime_lo);
+            spike_log_flush();
+            next_progress += SPIKE_PROGRESS_STEPS;
+        }
     }
     return steps;
 }
@@ -1206,31 +1304,64 @@ static unsigned int load_hex_stream(void) {
     int b3;
     unsigned int klen;
     unsigned int off;
+    unsigned int dtb_off;
+    unsigned int dtb_bytes;
+    unsigned int next_report;
     int b;
+
+    spike_log_reset();
+    spike_log_str("spike: loading hex input");
+    spike_log_flush();
 
     c0 = read_hex_byte();
     c1 = read_hex_byte();
     c2 = read_hex_byte();
     c3 = read_hex_byte();
-    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0)
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
+        spike_log_reset();
+        spike_log_str("spike: hex input header missing");
+        spike_log_flush();
         return 0;
+    }
     klen = (unsigned int)c0 | ((unsigned int)c1 << 8) |
            ((unsigned int)c2 << 16) | ((unsigned int)c3 << 24);
     if (klen > RAM_SIZE)
         klen = RAM_SIZE;
+    spike_log_reset();
+    spike_log_str("spike: kernel bytes=");
+    spike_log_dec(klen);
+    spike_log_flush();
 
     off = 0u;
+    next_report = 65536u;
     while (off + 4u <= klen) {
         b0 = read_hex_byte();
         b1 = read_hex_byte();
         b2 = read_hex_byte();
         b3 = read_hex_byte();
-        if (b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0)
+        if (b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0) {
+            spike_log_reset();
+            spike_log_str("spike: hex input truncated at ");
+            spike_log_dec(off);
+            spike_log_str(" bytes");
+            spike_log_flush();
             return klen;
+        }
         guest_ram[off >> 2] = (unsigned int)b0 |
             ((unsigned int)b1 << 8) | ((unsigned int)b2 << 16) |
             ((unsigned int)b3 << 24);
         off += 4u;
+        if (off >= next_report && off < klen) {
+            spike_log_reset();
+            spike_log_str("spike: kernel ");
+            spike_log_dec(off);
+            spike_log_str(" / ");
+            spike_log_dec(klen);
+            spike_log_str(" bytes");
+            spike_log_flush();
+            while (next_report <= off)
+                next_report += 65536u;
+        }
     }
     while (off < klen) {
         b = read_hex_byte();
@@ -1239,8 +1370,15 @@ static unsigned int load_hex_stream(void) {
         ram_write8(off, (unsigned int)b);
         off++;
     }
+    spike_log_reset();
+    spike_log_str("spike: kernel loaded ");
+    spike_log_dec(off);
+    spike_log_str(" bytes");
+    spike_log_flush();
 
-    off = DTB_ADDR - RAM_BASE;
+    dtb_off = DTB_ADDR - RAM_BASE;
+    off = dtb_off;
+    next_report = dtb_off + 65536u;
     while (off + 4u <= RAM_SIZE) {
         b0 = read_hex_byte();
         if (b0 < 0)
@@ -1248,12 +1386,14 @@ static unsigned int load_hex_stream(void) {
         b1 = read_hex_byte();
         if (b1 < 0) {
             ram_write8(off, (unsigned int)b0);
+            off++;
             break;
         }
         b2 = read_hex_byte();
         if (b2 < 0) {
             ram_write8(off, (unsigned int)b0);
             ram_write8(off + 1u, (unsigned int)b1);
+            off += 2u;
             break;
         }
         b3 = read_hex_byte();
@@ -1261,12 +1401,22 @@ static unsigned int load_hex_stream(void) {
             ram_write8(off, (unsigned int)b0);
             ram_write8(off + 1u, (unsigned int)b1);
             ram_write8(off + 2u, (unsigned int)b2);
+            off += 3u;
             break;
         }
         guest_ram[off >> 2] = (unsigned int)b0 |
             ((unsigned int)b1 << 8) | ((unsigned int)b2 << 16) |
             ((unsigned int)b3 << 24);
         off += 4u;
+        if (off >= next_report) {
+            spike_log_reset();
+            spike_log_str("spike: dtb ");
+            spike_log_dec(off - dtb_off);
+            spike_log_str(" bytes");
+            spike_log_flush();
+            while (next_report <= off)
+                next_report += 65536u;
+        }
     }
     while (off < RAM_SIZE) {
         b = read_hex_byte();
@@ -1275,8 +1425,75 @@ static unsigned int load_hex_stream(void) {
         ram_write8(off, (unsigned int)b);
         off++;
     }
+    dtb_bytes = off - dtb_off;
+    spike_log_reset();
+    spike_log_str("spike: dtb loaded ");
+    spike_log_dec(dtb_bytes);
+    spike_log_str(" bytes");
+    spike_log_flush();
     return klen;
 }
+
+#if !defined(SPIKE_HOST) && defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+/* Load a file directly into guest_ram using Linux openat/read/close.
+ * Each read is capped at 4096 bytes by the BFSC2 transport. */
+static unsigned int load_file_syscalls(const char *path, unsigned int off,
+                                       unsigned int maxlen) {
+    long fd;
+    unsigned int total = 0u;
+    unsigned int next_report = 65536u;
+
+    spike_log_reset();
+    spike_log_str("spike: open ");
+    spike_log_str(path);
+    spike_log_flush();
+    fd = linux_openat(LINUX_AT_FDCWD, path, LINUX_O_RDONLY, 0);
+    if (fd < 0) {
+        spike_log_reset();
+        spike_log_str("spike: open failed errno=");
+        spike_log_dec((unsigned int)(-fd));
+        spike_log_str(" path=");
+        spike_log_str(path);
+        spike_log_flush();
+        return 0u;
+    }
+    while (total < maxlen) {
+        unsigned int want = maxlen - total;
+        long n;
+        if (want > 4096u)
+            want = 4096u;
+        n = linux_read((int)fd, (unsigned char *)guest_ram + off + total, want);
+        if (n < 0) {
+            spike_log_reset();
+            spike_log_str("spike: read failed errno=");
+            spike_log_dec((unsigned int)(-n));
+            spike_log_flush();
+            linux_close((int)fd);
+            return 0u;
+        }
+        if (n == 0)
+            break;
+        total += (unsigned int)n;
+        if (total >= next_report && total < maxlen) {
+            spike_log_reset();
+            spike_log_str("spike: loaded ");
+            spike_log_dec(total);
+            spike_log_str(" bytes");
+            spike_log_flush();
+            while (next_report <= total)
+                next_report += 65536u;
+        }
+    }
+    linux_close((int)fd);
+    spike_log_reset();
+    spike_log_str("spike: loaded ");
+    spike_log_dec(total);
+    spike_log_str(" bytes from ");
+    spike_log_str(path);
+    spike_log_flush();
+    return total;
+}
+#endif
 
 #ifdef SPIKE_HOST
 static unsigned int host_load_file(const char *path, unsigned int off,
@@ -1289,6 +1506,12 @@ static unsigned int host_load_file(const char *path, unsigned int off,
     }
     n = (unsigned int)fread((unsigned char *)guest_ram + off, 1, maxlen, f);
     fclose(f);
+    spike_log_reset();
+    spike_log_str("spike: loaded ");
+    spike_log_dec(n);
+    spike_log_str(" bytes from ");
+    spike_log_str(path);
+    spike_log_flush();
     return n;
 }
 
@@ -1322,6 +1545,10 @@ int main(int argc, char **argv) {
                 argv[0], argv[0]);
         return 2;
     }
+    spike_log_reset();
+    spike_log_str("spike: starting guest max_steps=");
+    spike_log_dec(max_steps);
+    spike_log_flush();
     steps = run_guest(max_steps);
     fprintf(stderr,
             "[spike_rv32sim] stopped after %u instructions, pc=%08x priv=%u "
@@ -1331,8 +1558,43 @@ int main(int argc, char **argv) {
 }
 #else
 void main_(void) {
+    unsigned int steps;
     reset_cpu();
+#if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+    spike_log_reset();
+    spike_log_str("spike: loading kernel via Linux syscalls");
+    spike_log_flush();
+    if (!load_file_syscalls(SPIKE_KERNEL_PATH, 0u, DTB_ADDR - RAM_BASE)) {
+        spike_log_reset();
+        spike_log_str("spike: kernel load failed");
+        spike_log_flush();
+        linux_exit(1);
+    }
+    if (!load_file_syscalls(SPIKE_DTB_PATH, DTB_ADDR - RAM_BASE,
+                            RAM_SIZE - (DTB_ADDR - RAM_BASE))) {
+        spike_log_reset();
+        spike_log_str("spike: dtb load failed");
+        spike_log_flush();
+        linux_exit(1);
+    }
+#else
     load_hex_stream();
-    run_guest(MAX_GUEST_STEPS);
+#endif
+    spike_log_reset();
+    spike_log_str("spike: starting guest max_steps=");
+    spike_log_dec(MAX_GUEST_STEPS);
+    spike_log_flush();
+    steps = run_guest(MAX_GUEST_STEPS);
+    spike_log_reset();
+    spike_log_str("spike: stopped steps=");
+    spike_log_dec(steps);
+    spike_log_str(" pc=");
+    spike_log_hex32(pc);
+    spike_log_str(" priv=");
+    spike_log_dec(priv);
+    spike_log_str(" mtime=");
+    spike_log_hex32(mtime_hi);
+    spike_log_hex32(mtime_lo);
+    spike_log_flush();
 }
 #endif
