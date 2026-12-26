@@ -906,13 +906,13 @@ class LinuxSyscallsMixin:
     # ------------------------------------------------------------------
     def gen_linux_call(self, fallthrough):
         e = self.e
-        target = self.block_of(fallthrough)
-        e.setc(e.MEM_RETURN, target if target is not None else len(self.blocks) + 2)
-        e.setc(e.NEXT, len(self.blocks) + 3)
+        target = fallthrough if self.block_of(fallthrough) is not None else e.SERVICE_END
+        e.setc(e.MEM_RETURN, target)
+        e.setc(e.NEXT, e.SERVICE_LINUX)
 
     def gen_linux_service_guard(self, syscall_numbers):
         e = self.e
-        e.eq_const(e.NEXT, len(self.blocks) + 3, e.GUARD, e.T5)
+        e.eq_const(e.NEXT, e.SERVICE_LINUX, e.GUARD, e.T5)
         e.loop_open(e.GUARD)
         e.zero(e.GUARD)
         e.zero(self.SC_OK)
@@ -957,7 +957,7 @@ class LinuxSyscallsMixin:
 
         e.copy(e.reg(10), self.SC_RESULT)
         e.copy(e.NEXT, e.MEM_RETURN)
-        e.eq_const(e.MEM_RETURN, len(self.blocks) + 2, e.T4, e.T5)
+        e.eq_const(e.MEM_RETURN, e.SERVICE_END, e.T4, e.T5)
         e.loop_open(e.T4)
         e.zero(e.T4)
         self.halt()
