@@ -22,18 +22,9 @@ fix(https): separate response body from debug output
 docs(bfr): document execution backends and cache
 ```
 
-## 身份与签名
+## 签名要求
 
-- 提交作者与提交者统一为 `hyalsod <hyalsod@outlook.com>`，已配置为全局默认
-- 每次提交必须使用 GPG 签名（优先使用智能卡密钥）
+- 每次提交必须使用 GPG 签名（优先使用智能卡密钥），贡献者使用各自的 GPG 密钥
 - 禁止使用 `--no-gpg-sign`、`-c commit.gpgsign=false` 等方式绕过签名
-- 提交前确认全局配置：
-
-```bash
-git config --global user.name    # hyalsod
-git config --global user.email   # hyalsod@outlook.com
-git config --global commit.gpgsign
-git config --global user.signingkey
-```
-
+- 提交前确认 `git config commit.gpgsign` 与 `git config user.signingkey` 已正确配置
 - 提交后可用 `git log -1 --show-signature` 检查签名状态
