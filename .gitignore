@@ -35,3 +35,6 @@ Thumbs.db
 
 # bfr 优化缓存
 *.bfr_cache
+
+# 发布用 GitHub token（禁止入库）
+.github-release.token

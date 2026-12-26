@@ -22,6 +22,29 @@ fix(https): separate response body from debug output
 docs(bfr): document execution backends and cache
 ```
 
+## Release 发布规范
+
+- Release 通过 GitHub REST API 发布，仓库为 `hyalsod/bfvmn`，访问令牌保存在仓库根目录的 `.github-release.token`。
+- `.github-release.token` 已加入 `.gitignore`，禁止提交、打印、复制到文档或写入日志；命令中通过读取文件或环境变量引用，不把令牌放进命令行参数。
+- 发布前确认目标提交已推送，并重新构建、验证发布包（至少解压后运行 `md5.bfc` 示例）。
+- 创建 release 使用 `POST https://api.github.com/repos/hyalsod/bfvmn/releases`，请求头包含 `Authorization: Bearer <token>`、`Accept: application/vnd.github+json` 和 `X-GitHub-Api-Version: 2022-11-28`，请求体提供 `tag_name`、`target_commitish`、`name`、`body` 与 `draft`/`prerelease`。
+- 上传发布资产使用 `POST https://uploads.github.com/repos/hyalsod/bfvmn/releases/{release_id}/assets?name=<filename>`，请求体为文件内容；重复上传同名资产前先删除旧资产。
+- GitHub release 说明必须同时包含英文和中文，英文在上、中文在下；两种语言都说明包内文件、运行命令、依赖和限制。
+- 发布包内说明文档按 `NAME.md` / `NAME.zh.md` 配对，不合并成单文件。
+- 发布后通过 API 或页面检查 release 的标签、说明和资产列表，确认文件名与大小正确。
+
+示例（令牌只从文件读入，不输出）：
+
+```bash
+TOKEN=$(cat .github-release.token)
+curl -sS -X POST \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Accept: application/vnd.github+json" \
+  -H "X-GitHub-Api-Version: 2022-11-28" \
+  https://api.github.com/repos/hyalsod/bfvmn/releases \
+  -d '{"tag_name":"v0.1.0","name":"bfvmn v0.1.0","body":"...","draft":false,"prerelease":false}'
+```
+
 ## 签名要求
 
 - 每次提交必须使用 GPG 签名（优先使用智能卡密钥），贡献者使用各自的 GPG 密钥
