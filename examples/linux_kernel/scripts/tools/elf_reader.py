@@ -9,7 +9,7 @@ the executable sections to report which ISA extensions and privileged features
 the minimal kernel actually uses.
 
 Usage:
-    python examples/linux_kernel/scripts/elf_reader.py vmlinux [--json out.json]
+    python examples/linux_kernel/scripts/tools/elf_reader.py vmlinux [--json out.json]
 """
 
 from __future__ import annotations

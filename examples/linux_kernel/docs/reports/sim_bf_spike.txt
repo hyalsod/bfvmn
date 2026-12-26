@@ -63,7 +63,7 @@ Full spike_rv32sim (Linux image)
 Source: examples/linux_kernel/sim/spike_rv32sim.c (freestanding port of
 rv32sim.c; RV32IMA + Zicsr, M/S/U, CLINT, PLIC, 8250 UART, 4 MiB guest RAM).
 Input: kernel image (1,316,284 bytes) + 4 MiB DTB (5,036 bytes) packed as
-ASCII hex by scripts/make_spike_input.py (2,642,648 bytes).
+ASCII hex by scripts/tools/make_spike_input.py (2,642,648 bytes).
 
 Native verification:
   gcc -O2 -Wall -Wextra -DSPIKE_HOST spike_rv32sim.c

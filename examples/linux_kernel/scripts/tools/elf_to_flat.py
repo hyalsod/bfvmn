@@ -15,7 +15,7 @@ FDPIC) is available.  It only handles the two-PT_LOAD layout produced by
 musl static PIE binaries.
 
 Usage:
-    python examples/linux_kernel/scripts/elf_to_flat.py input.elf output.flat
+    python examples/linux_kernel/scripts/tools/elf_to_flat.py input.elf output.flat
 """
 
 from __future__ import annotations

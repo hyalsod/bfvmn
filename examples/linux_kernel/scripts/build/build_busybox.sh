@@ -18,7 +18,7 @@ cd "$SRC"
 
 # Build the minimal libgcc replacement (integer helpers + long double stubs).
 "$TC/riscv32-linux-musl-gcc" -march=rv32ima -mabi=ilp32 -O2 -ffreestanding \
-    -fno-builtin -c "$REPO/examples/linux_kernel/scripts/libgcc_min.c" \
+    -fno-builtin -c "$REPO/examples/linux_kernel/scripts/tools/libgcc_min.c" \
     -o "$WORK/libgcc_min.o"
 
 make ARCH=riscv CROSS_COMPILE=riscv32-linux-musl- allnoconfig >/dev/null
@@ -87,7 +87,7 @@ make ARCH=riscv CROSS_COMPILE=riscv32-linux-musl- -j"$(nproc)" \
     CONFIG_EXTRA_LDLIBS="$EXTRA_LDLIBS" busybox \
     >/tmp/busybox_build.log 2>&1
 cp busybox "$WORK/busybox.elf"
-python3 "$REPO/examples/linux_kernel/scripts/elf_to_flat.py" \
+python3 "$REPO/examples/linux_kernel/scripts/tools/elf_to_flat.py" \
     "$WORK/busybox.elf" "$OUT/bin/busybox"
 chmod 755 "$OUT/bin/busybox"
 ls -l "$OUT/bin/busybox" "$WORK/busybox.elf"

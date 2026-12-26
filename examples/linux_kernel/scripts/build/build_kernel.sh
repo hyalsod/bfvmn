@@ -5,7 +5,7 @@
 #   bison flex bc libssl-dev libelf-dev cpio rsync gcc-riscv64-linux-gnu
 #
 # Usage:
-#   examples/linux_kernel/scripts/build_kernel.sh [--work DIR] [--variant min|console|all]
+#   examples/linux_kernel/scripts/build/build_kernel.sh [--work DIR] [--variant min|console|all]
 #
 # The resulting vmlinux files are copied to
 #   examples/linux_kernel/build/phase0/
@@ -17,8 +17,8 @@ LINUX_VERSION="${LINUX_VERSION:-6.12}"
 WORK="${WORK:-/root/phase0}"
 VARIANT="all"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$HERE/../../.." && pwd)"
-CONFIG_DIR="$HERE/../configs"
+REPO="$(cd "$HERE/../../../.." && pwd)"
+CONFIG_DIR="$HERE/../../configs"
 OUT_DIR="$REPO/examples/linux_kernel/build/phase0"
 CROSS="${CROSS_COMPILE:-riscv64-linux-gnu-}"
 MIRROR="${KERNEL_MIRROR:-https://mirrors.tencent.com/linux-kernel/v6.x}"
@@ -51,7 +51,7 @@ if [ ! -d "$SRC" ]; then
 fi
 
 # Apply the nommu flat-loader patches if they are not present yet.
-for p in "$HERE/../patches"/*.patch; do
+for p in "$HERE/../../patches"/*.patch; do
     if patch -p1 -d "$SRC" --dry-run --silent < "$p" >/dev/null 2>&1; then
         echo "Applying $(basename "$p") ..."
         patch -p1 -d "$SRC" < "$p" >/dev/null
@@ -85,4 +85,4 @@ case "$VARIANT" in
 esac
 
 echo "Done. Run:"
-echo "  python examples/linux_kernel/scripts/elf_reader.py examples/linux_kernel/build/phase0/vmlinux.min"
+echo "  python examples/linux_kernel/scripts/tools/elf_reader.py examples/linux_kernel/build/phase0/vmlinux.min"

@@ -9,7 +9,7 @@ compiler rejects, and generating stage1 for ~183k instructions would produce
 gigabytes of Brainfuck text.
 
 Usage:
-    python examples/linux_kernel/scripts/trial_stage2.py vmlinux
+    python examples/linux_kernel/scripts/experimental/trial_stage2.py vmlinux
 """
 
 from __future__ import annotations
@@ -20,7 +20,8 @@ import tracemalloc
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[2]
+ROOT = HERE.parents[3]
+sys.path.insert(0, str(HERE.parent / "tools"))
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "stage2"))
 

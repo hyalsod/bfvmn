@@ -12,12 +12,12 @@ The target is the real Linux kernel, not a Linux-ABI replacement. The current
 machine model is a single-hart RV32IMA core with M/S/U privilege, Zicsr,
 CLINT, PLIC and an 8250 UART, running a nommu RV32 Linux 6.12 kernel with a
 built-in initramfs. The reference model is
-[`sim/rv32sim.c`](sim/rv32sim.c); it boots the image to
+[`sim/rv32sim.c`](../sim/rv32sim.c); it boots the image to
 `/bin/bash -c 'uname -a'`.
 
 The Brainfuck target has these constraints:
 
-- freestanding C subset accepted by [`compiler.py`](../../compiler.py):
+- freestanding C subset accepted by [`compiler.py`](../../../compiler.py):
   no libc, no `malloc`, no file I/O, no 64-bit integers, no floating point;
 - statically mapped memory: every mapped word occupies one stage1 cell, and
   BF code size depends on the distance between the current cell and the
@@ -29,32 +29,39 @@ The Brainfuck target has these constraints:
 
 ## Route
 
-The immediate route is a full simulator written in the bfvmn C subset and
-compiled to Brainfuck (`sim/spike_rv32sim.c`). The simulator interprets the
-kernel image, so the kernel itself does not need to be lowered to BF yet.
-This is an explicitly slow prototype used to prove that the Linux image can
-run on a BF-compiled machine model.
+The current feasible route is a full simulator written in the bfvmn C subset
+and compiled to Brainfuck (`../sim/spike_rv32sim.c`). The simulator interprets
+the kernel image, so the kernel itself does not need to be lowered to BF. It
+is slow, but it preserves the full RV32IMA machine model needed by the image.
 
-Two later routes remain open after this spike:
+Directly lowering the kernel to BF is currently technically impractical.
+Stage2 can lower the privileged instruction subset, but the resulting program
+is very large, lacks complete trap/interrupt/privilege/userland semantics, and
+faces optimizer-memory and runtime limits. The direct-lowering scripts remain
+under `../scripts/experimental/` for experiments and future work.
 
-1. direct kernel lowering: extend stage2 to cover the kernel's CSR, atomic,
-   privileged and trap instructions, then compile the kernel to BF;
-2. kernel-to-C-to-BF: statically translate kernel basic blocks to C and
-   compile them with the existing C-to-BF path, keeping only a small runtime.
-
-The simulator route is kept as the reference implementation and fallback,
-not as the final performance path.
+Kernel-to-C-to-BF remains a possible future route, but is not implemented. The
+simulator route is currently the most viable approach and the reference
+implementation for validating kernel/DTB input and UART behavior.
 
 ## Work items
 
 ### 1. Minimal BF-compatible simulator
 
-`sim/spike_rv32sim.c` ports the reference model to the restricted C subset:
+`../sim/spike_rv32sim.c` ports the reference model to the restricted C subset:
 
 - guest RAM: 4 MiB at `0x80000000`, DTB at `0x80200000` (top minus 2 MiB);
-- kernel and DTB are read from the BF input stream as ASCII hex: 8 hex
-  digits for the little-endian kernel length, then kernel bytes, then DTB
-  bytes until EOF;
+- without `--linux-syscalls`, kernel and DTB are read from the BF input
+  stream as ASCII hex: 8 hex digits for the little-endian kernel length,
+  then kernel bytes, then DTB bytes until EOF;
+- with `--linux-syscalls`, the BF build opens `SPIKE_KERNEL_PATH` and
+  `SPIKE_DTB_PATH` (defaults
+  `examples/linux_kernel/build/phase0/vmlinux.sim.bin` and
+  `examples/linux_kernel/build/phase0/virt4m.dtb`, relative to the
+  repository root) and loads them with `openat`/`read`, capped at 4096
+  bytes per read by the syscall transport;
+- load progress and periodic guest progress lines use the `spike:` prefix
+  on the BF output stream;
 - UART THR writes call `vm_putbyte`, so guest console output is BF stdout;
 - 64-bit CLINT/mcycle state is represented as pairs of 32-bit words;
 - execution stops after a fixed guest-instruction budget (120M for the
@@ -84,25 +91,29 @@ BF programs. The compiler now supports a 24-bit indexed form:
    early kernel output; a full BF boot is expected to be very slow and is
    not a gate for the spike.
 3. Record size, compile time and measured throughput in
-   [`phase0/sim_bf_spike.txt`](phase0/sim_bf_spike.txt) or a follow-up
+   [`reports/sim_bf_spike.txt`](reports/sim_bf_spike.txt) or a follow-up
    report.
 
-Current status: native boot reaches `uname -a` within 120M guest
-instructions.  The BF build is 776,471 bytes, compiles in about 16.8 s, and
-loads the hex kernel/DTB stream in 6.53e15 BF steps (73.5 s).  A 5e16-step
-BF run (170.7 s) has not yet reached the first kernel console message, so
-full BF boot remains a long-running background experiment; the BF path is
-verified for compilation, input loading and toy-guest UART output.
+Current status: the native build reaches `uname -a` within 120M guest
+instructions. The BF build compiled with `--linux-syscalls` loads the kernel
+and DTB directly, emits load and guest progress logs, and has about 1.5
+minutes of parse/load time before guest execution starts. See
+[`SPIKE.md`](SPIKE.md) for measured milestones and timing estimates. A full
+BF boot is expected to take hours and remains a long-running background
+experiment; the BF path is verified for compilation, file loading, progress
+logging and toy-guest UART output.
 
-### 4. Direct kernel lowering
+### 4. Experimental direct kernel lowering
 
-Direct lowering is the chosen main route. Stage2 now supports the privileged
+Direct lowering is not the current route. Stage2 supports the privileged
 subset needed by the kernel image: CSR read/write, RV32A atomics, `mret`,
-`wfi`, `ebreak`, `fence`, a kernel-mode entry state and CLINT/UART MMIO hooks.
-The build entry is `scripts/build_kernel_bf.py`:
+`wfi`, `ebreak`, `fence`, a kernel-mode entry state and CLINT/UART MMIO hooks,
+but the resulting program is too large to be practical and the model lacks
+complete trap, interrupt, privilege and userland execution semantics. The
+experimental entry is `../scripts/experimental/build_kernel_bf.py`:
 
 ```text
-python examples/linux_kernel/scripts/build_kernel_bf.py \
+python examples/linux_kernel/scripts/experimental/build_kernel_bf.py \
   examples/linux_kernel/build/phase0/vmlinux.sim.elf \
   examples/linux_kernel/build/phase0/virt4m.dtb \
   examples/linux_kernel/build/phase0/kernel.s1 \
@@ -145,22 +156,21 @@ streaming takes about 72 s. The main size reductions are:
   for it remains a practical limit;
 - as a result, direct kernel runs have not produced kernel output yet.
 
-The next step is reducing optimizer memory and IR size before attempting a full
-direct-kernel boot. The simulator
-spike remains the reference path for validating kernel/DTB input and UART
-behavior.
+Reducing optimizer memory and IR size would be required before attempting a
+full direct-kernel boot. The BF-compiled simulator spike remains the current
+feasible path for validating kernel/DTB input and UART behavior.
 
 ## Files
 
-- [`sim/rv32sim.c`](sim/rv32sim.c): native reference model;
-- [`sim/spike_rv32sim.c`](sim/spike_rv32sim.c): BF-compatible simulator;
-- [`phase0/sim_bf_spike.txt`](phase0/sim_bf_spike.txt): minimal spike
-  measurements;
-- [`scripts/make_spike_input.py`](scripts/make_spike_input.py): packs the
-  kernel and DTB into the simulator's hex input stream;
-- [`scripts/build_kernel_bf.py`](scripts/build_kernel_bf.py): lowers the
-  kernel ELF and DTB directly to stage1 and `.bfc`;
-- [`scripts/build_sim_kernel.sh`](scripts/build_sim_kernel.sh): kernel build
-  entry;
-- [`configs/sim-nommu-rv32.config`](configs/sim-nommu-rv32.config): kernel
+- [`../sim/rv32sim.c`](../sim/rv32sim.c): native reference model;
+- [`../sim/spike_rv32sim.c`](../sim/spike_rv32sim.c): BF-compatible simulator;
+- [`SPIKE.md`](SPIKE.md): native run milestones and BF timing estimates;
+- [`reports/sim_bf_spike.txt`](reports/sim_bf_spike.txt): spike measurements;
+- [`../scripts/tools/make_spike_input.py`](../scripts/tools/make_spike_input.py):
+  packs the kernel and DTB into the simulator's hex input stream;
+- [`../scripts/experimental/build_kernel_bf.py`](../scripts/experimental/build_kernel_bf.py):
+  experimental direct lowering of the kernel ELF and DTB to stage1 and `.bfc`;
+- [`../scripts/build/build_sim_kernel.sh`](../scripts/build/build_sim_kernel.sh):
+  kernel build entry;
+- [`../configs/sim-nommu-rv32.config`](../configs/sim-nommu-rv32.config): kernel
   configuration.

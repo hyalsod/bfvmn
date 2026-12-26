@@ -10,12 +10,12 @@
 目标是真实的 Linux 内核，而不是一个 Linux-ABI 替代品。当前机器模型是
 单核 RV32IMA，支持 M/S/U 特权级、Zicsr、CLINT、PLIC 和 8250 UART，
 运行带内置 initramfs 的 nommu RV32 Linux 6.12 内核。参考模型是
-[`sim/rv32sim.c`](sim/rv32sim.c)，它可以把镜像启动到
+[`sim/rv32sim.c`](../sim/rv32sim.c)，它可以把镜像启动到
 `/bin/bash -c 'uname -a'`。
 
 Brainfuck 目标有以下约束：
 
-- 只能使用 [`compiler.py`](../../compiler.py) 接受的 freestanding C 子集：
+- 只能使用 [`compiler.py`](../../../compiler.py) 接受的 freestanding C 子集：
   没有 libc、`malloc`、文件 I/O、64 位整数和浮点；
 - 内存静态映射：每个映射字占一个 stage1 单元，BF 程序大小与当前单元到
   被访问单元的距离有关；
@@ -25,29 +25,34 @@ Brainfuck 目标有以下约束：
 
 ## 路线
 
-当前路线是用 bfvmn C 子集编写完整模拟器并编译为 Brainfuck
-（`sim/spike_rv32sim.c`）。模拟器解释内核镜像，因此暂时不需要把内核
-本身降低到 BF。这是一个明确接受慢速的原型，用来验证 Linux 镜像可以在
-BF 编译出的机器模型上运行。
+当前最可行的路线是用 bfvmn C 子集编写完整模拟器并编译为 Brainfuck
+（`../sim/spike_rv32sim.c`）。模拟器解释内核镜像，因此不需要把内核本身
+降低到 BF；它速度很慢，但保留了镜像所需的完整 RV32IMA 机器模型。
 
-这个 spike 之后仍有两条后续路线：
+直接把内核降低为 Brainfuck 目前技术上难以做到。stage2 已能降低内核使用
+的特权指令子集，但生成程序体积很大，缺少完整的 trap/中断/特权级/用户态
+语义，并且受优化器内存和运行时间限制。相关直接降低脚本保留在
+`../scripts/experimental/` 作为实验和后续工作。
 
-1. 直接降低内核：扩展 stage2，覆盖内核使用的 CSR、原子、特权和陷阱
-   指令，再把内核编译为 BF；
-2. 内核到 C 再到 BF：把内核基本块静态翻译为 C，再走现有 C→BF 路径，
-   只保留很小的运行时。
-
-模拟器路线保留为参考实现和兜底方案，不作为最终性能路线。
+内核到 C 再到 BF 仍是未来可能的方向，但尚未实现。当前最可行的方案是
+模拟器路线，它也是验证内核/DTB 输入和 UART 行为的参考实现。
 
 ## 工作项
 
 ### 1. 最小 BF 兼容模拟器
 
-`sim/spike_rv32sim.c` 把参考模型移植到受限 C 子集：
+`../sim/spike_rv32sim.c` 把参考模型移植到受限 C 子集：
 
 - guest RAM：`0x80000000` 起 4 MiB，DTB 放在 `0x80200000`（顶部减 2 MiB）；
-- 内核和 DTB 从 BF 输入流以 ASCII 十六进制读取：前 8 个十六进制字符是
-  小端内核长度，随后是内核字节，最后是 DTB 字节直到 EOF；
+- 未使用 `--linux-syscalls` 时，内核和 DTB 从 BF 输入流以 ASCII 十六进制
+  读取：前 8 个十六进制字符是小端内核长度，随后是内核字节，最后是 DTB
+  字节直到 EOF；
+- 使用 `--linux-syscalls` 时，BF 构建通过 `openat`/`read` 直接打开
+  `SPIKE_KERNEL_PATH` 和 `SPIKE_DTB_PATH`（默认是仓库根目录相对的
+  `examples/linux_kernel/build/phase0/vmlinux.sim.bin` 和
+  `examples/linux_kernel/build/phase0/virt4m.dtb`），每次读取上限为
+  4096 字节；
+- 加载进度和周期性 guest 进度日志以 `spike:` 前缀写到 BF 输出流；
 - UART THR 写入调用 `vm_putbyte`，因此 guest 控制台输出就是 BF stdout；
 - 64 位 CLINT/mcycle 状态用两个 32 位字表示；
 - 执行固定 guest 指令预算（当前镜像为 1.2 亿条）后从 `main_` 返回。
@@ -73,23 +78,25 @@ BF 编译出的机器模型上运行。
 2. BF 编译版本先用较小的 host 步数预算检查早期内核输出；完整 BF 启动
    预计很慢，不作为该 spike 的硬性门槛；
 3. 把体积、编译时间和实测吞吐记录到
-   [`phase0/sim_bf_spike.txt`](phase0/sim_bf_spike.txt) 或后续报告。
+   [`reports/sim_bf_spike.txt`](reports/sim_bf_spike.txt) 或后续报告。
 
-当前状态：原生构建在 1.2 亿条 guest 指令内启动到 `uname -a`。BF 构建为
-776,471 字节，编译约 16.8 秒，读取十六进制内核/DTB 输入流消耗 6.53e15
-BF 步（73.5 秒）。5e16 步（170.7 秒）的 BF 运行尚未到达第一条内核控制台
-输出，因此完整 BF 启动仍是长时间后台实验；BF 路径目前验证了编译、输入
-加载和 toy guest 的 UART 输出。
+当前状态：原生构建在 1.2 亿条 guest 指令内启动到 `uname -a`。使用
+`--linux-syscalls` 编译的 BF 构建直接加载内核和 DTB，输出加载与 guest
+进度日志，进入 guest 执行前约需 1.5 分钟解析和加载时间。实测里程碑与
+耗时估算见 [`SPIKE.zh.md`](SPIKE.zh.md)。完整 BF 启动预计需要数小时，
+仍是长时间后台实验；BF 路径目前验证了编译、文件加载、进度日志和 toy
+guest 的 UART 输出。
 
-### 4. 直接降低内核
+### 4. 实验性直接内核降低
 
-直接降低是当前选定的主路线。stage2 已支持内核镜像需要的特权子集：
-CSR 读写、RV32A 原子指令、`mret`、`wfi`、`ebreak`、`fence`、内核模式
-入口状态以及 CLINT/UART 的 MMIO 钩子。构建入口是
-`scripts/build_kernel_bf.py`：
+直接降低不是当前路线。stage2 已支持内核镜像需要的特权子集：CSR 读写、
+RV32A 原子指令、`mret`、`wfi`、`ebreak`、`fence`、内核模式入口状态以及
+CLINT/UART 的 MMIO 钩子，但生成程序体积过大、不实用，并且模型缺少完整的
+trap、中断、特权级和用户态执行语义。实验入口是
+`../scripts/experimental/build_kernel_bf.py`：
 
 ```text
-python examples/linux_kernel/scripts/build_kernel_bf.py \
+python examples/linux_kernel/scripts/experimental/build_kernel_bf.py \
   examples/linux_kernel/build/phase0/vmlinux.sim.elf \
   examples/linux_kernel/build/phase0/virt4m.dtb \
   examples/linux_kernel/build/phase0/kernel.s1 \
@@ -125,17 +132,20 @@ stage2 生成约 8 秒，stage1 到 BF 的流式翻译约 72 秒。主要体积�
 - 内核程序仍有 242,716,533 个折叠操作，其优化阶段内存仍是实际限制；
 - 因此直接内核运行目前尚未产生内核控制台输出。
 
-下一步需要降低优化阶段内存和 IR 体积，再尝试完整直接内核启动。模拟器 spike 仍作为验证内核/DTB 输入和 UART 行为的
-参考路径。
+下一步需要降低优化阶段内存和 IR 体积，才可能尝试完整直接内核启动。
+BF 编译的模拟器 spike 仍是当前最可行的路径，用于验证内核/DTB 输入和 UART
+行为。
 
 ## 文件
 
-- [`sim/rv32sim.c`](sim/rv32sim.c)：原生参考模型；
-- [`sim/spike_rv32sim.c`](sim/spike_rv32sim.c)：BF 兼容模拟器；
-- [`phase0/sim_bf_spike.txt`](phase0/sim_bf_spike.txt)：最小 spike 测量；
-- [`scripts/make_spike_input.py`](scripts/make_spike_input.py)：把内核和 DTB
-  打包成模拟器使用的十六进制输入流；
-- [`scripts/build_kernel_bf.py`](scripts/build_kernel_bf.py)：把内核 ELF 和
-  DTB 直接降低为 stage1 与 `.bfc`；
-- [`scripts/build_sim_kernel.sh`](scripts/build_sim_kernel.sh)：内核构建入口；
-- [`configs/sim-nommu-rv32.config`](configs/sim-nommu-rv32.config)：内核配置。
+- [`../sim/rv32sim.c`](../sim/rv32sim.c)：原生参考模型；
+- [`../sim/spike_rv32sim.c`](../sim/spike_rv32sim.c)：BF 兼容模拟器；
+- [`SPIKE.zh.md`](SPIKE.zh.md)：原生运行里程碑与 BF 耗时估算；
+- [`reports/sim_bf_spike.txt`](reports/sim_bf_spike.txt)：spike 测量结果；
+- [`../scripts/tools/make_spike_input.py`](../scripts/tools/make_spike_input.py)：
+  把内核和 DTB 打包成模拟器使用的十六进制输入流；
+- [`../scripts/experimental/build_kernel_bf.py`](../scripts/experimental/build_kernel_bf.py)：
+  实验性的内核 ELF 与 DTB 直接降低为 stage1 与 `.bfc`；
+- [`../scripts/build/build_sim_kernel.sh`](../scripts/build/build_sim_kernel.sh)：
+  内核构建入口；
+- [`../configs/sim-nommu-rv32.config`](../configs/sim-nommu-rv32.config)：内核配置。

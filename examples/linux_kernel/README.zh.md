@@ -2,10 +2,16 @@
 
 [English](README.md)
 
-本目录记录把真实 Linux 内核运行在 bfvmn 上的预研与接入工作。当前里程碑还没有
-把内核编译成 Brainfuck：先把 Linux 6.12 裁剪成 32 位 `!MMU` M 模式镜像，构建
-一个极小的软浮点 busybox 用户态，再用一个小型 RV32IMA 参考机器模型启动它。
-这个参考模型是后续 Brainfuck 后端所生成核心的可执行规格。
+本目录记录把真实 Linux 内核运行在 bfvmn 上的预研与接入工作。它先把 Linux 6.12
+裁剪成 32 位 `!MMU` M 模式镜像，构建一个极小的软浮点 busybox 用户态，再用一个
+小型 RV32IMA 参考机器模型启动它。
+
+直接把整个内核降低为 Brainfuck 目前技术上难以做到：4 MiB 镜像会生成很大的
+原生/BF 程序（约 24 MB 的 `.bfc`、67 亿条 BF 命令），优化器内存、运行时间以及
+缺失的 trap/中断/特权级/用户态语义都阻碍完整启动。目前最可行的方案是使用
+编译到 BF 的 RV32IMA 模拟器
+（[`sim/spike_rv32sim.c`](sim/spike_rv32sim.c)），由它在 BF 目标上解释执行内核
+镜像；原生参考模型仍是正确性基准。
 
 在参考模拟器中，`/init` 会执行 busybox `bash` 并输出：
 
@@ -18,29 +24,76 @@ Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
 这里的内核 panic 是预期行为：`bash -c 'uname -a'` 打印完 `uname` 后退出，PID 1
 退出会让内核 panic。
 
+## 快速启动
+
+以下命令都在仓库根目录执行。预构建的内核镜像和 DTB 位于
+`examples/linux_kernel/build/phase0/vmlinux.sim.bin` 和
+`examples/linux_kernel/build/phase0/virt4m.dtb`；参考模拟器使用
+`examples/linux_kernel/sim/virt.dtb`。如果这些文件不存在，请先用
+[构建流程（WSL）](#构建流程wsl) 中的脚本重新生成。
+
+### 1. 原生参考模拟器（快速）
+
+这是正确性参考，约一秒即可启动内核：
+
+```bash
+bash examples/linux_kernel/scripts/test/test_sim.sh
+```
+
+也可以直接编译并运行：
+
+```bash
+gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
+/tmp/rv32sim examples/linux_kernel/build/phase0/vmlinux.sim.bin \
+  examples/linux_kernel/sim/virt.dtb --max-insn 200000000
+```
+
+预期输出包含 `Run /init as init process`、
+`Linux (none) 6.12.0 ... riscv32`、PID 1 退出 panic；使用封装脚本时还会输出
+`[rv32sim] PASS`。
+
+### 2. BF 编译的 spike 模拟器（当前可行的 BF 路线）
+
+先把 freestanding 模拟器编译为 `.bfc`：
+
+```bash
+python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
+  -o examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc \
+  --arch rv32im --ram-bytes 4096 --linux-syscalls
+```
+
+再用 BF 运行器启动（Windows 使用 `build/bfr.exe`，WSL/Linux 使用
+`stage0/bfr/target/release/bfr`）：
+
+```bash
+build/bfr.exe --linux-syscalls --max-tape 134217728 \
+  examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
+```
+
+`--linux-syscalls` 让模拟器直接打开并读取内核和 DTB 文件，`spike:` 进度日志
+会显示文件加载和 guest 执行进度。完整 BF 启动需要数小时，实测里程碑和耗时
+估算见 [docs/SPIKE.zh.md](docs/SPIKE.zh.md)。可以用 `--max-steps N` 提前停止，
+或按 `Ctrl-C` 中断长时间运行。
+
 ## 目录结构
 
 | 路径 | 用途 |
 | --- | --- |
+| [`docs/PLAN.zh.md`](docs/PLAN.zh.md) | 路线决策、约束与工作项 |
+| [`docs/SPIKE.zh.md`](docs/SPIKE.zh.md) | spike 原生运行、启动里程碑与 BF 耗时估算 |
+| [`docs/reports/`](docs/reports) | Phase 0 ELF 统计、stage2 试跑与 spike 测量结果 |
 | [`configs/minimal-nommu-rv32.config`](configs/minimal-nommu-rv32.config) | 最小内核配置，无 console/printk |
 | [`configs/minimal-console-nommu-rv32.config`](configs/minimal-console-nommu-rv32.config) | 增加 8250 console、printk、TTY、initrd 与 flat/script 加载器 |
 | [`configs/sim-nommu-rv32.config`](configs/sim-nommu-rv32.config) | console 配置加上内建命令行和内嵌 initramfs |
 | [`patches/`](patches) | 静态 PIE 用户态需要的两处 `binfmt_flat` 修正 |
-| [`scripts/build_kernel.sh`](scripts/build_kernel.sh) | 在 WSL 或 Linux 中下载并构建 `min`/`console` 内核 |
-| [`scripts/elf_reader.py`](scripts/elf_reader.py)、[`scripts/trial_stage2.py`](scripts/trial_stage2.py) | ELF 统计与 stage2 编译器试跑 |
-| [`scripts/elf_to_flat.py`](scripts/elf_to_flat.py) | 把 ET_DYN 静态 PIE ELF 转成 bFLT |
-| [`scripts/build_musl_soft.sh`](scripts/build_musl_soft.sh) | 为 `rv32ima` 软浮点（`ilp32`，无 C 扩展）重建 musl |
-| [`scripts/libgcc_min.c`](scripts/libgcc_min.c) | 软浮点链接所需的整数 libgcc 助手和浮点占位实现 |
-| [`scripts/build_busybox.sh`](scripts/build_busybox.sh) | 构建极简静态 PIE busybox，`bash` 作为 ash 别名 |
-| [`scripts/make_initramfs.sh`](scripts/make_initramfs.sh) | 生成 `/init`、设备节点和 cpio rootfs |
-| [`scripts/build_sim_kernel.sh`](scripts/build_sim_kernel.sh) | 把 rootfs 和命令行嵌入 `vmlinux.sim.bin` |
-| [`scripts/test_bash_qemu.sh`](scripts/test_bash_qemu.sh) | 在 QEMU 下交叉验证同一用户态 |
+| [`scripts/build/`](scripts/build) | 内核、musl、busybox、initramfs 与 sim 镜像构建脚本 |
+| [`scripts/tools/`](scripts/tools) | ELF/flat/输入辅助工具与 `libgcc_min.c` |
+| [`scripts/experimental/`](scripts/experimental) | 直接内核降低与 stage2 试跑脚本（非当前路线） |
+| [`scripts/test/`](scripts/test) | 模拟器与 QEMU 验证脚本 |
 | [`sim/rv32sim.c`](sim/rv32sim.c) | 带 CLINT、PLIC 和 8250 UART 的 RV32IMA 参考模拟器 |
 | [`sim/spike_rv32sim.c`](sim/spike_rv32sim.c) | 面向 BF 编译路径的 freestanding 模拟器 |
 | [`sim/virt.dtb`](sim/virt.dtb) | 内核读取的 QEMU `virt` 设备树 |
-| [`scripts/test_sim.sh`](scripts/test_sim.sh) | 编译并运行模拟器，检查 `uname` 输出 |
-| [`PLAN.zh.md`](PLAN.zh.md) | Linux-on-BF 里程碑的工作规划 |
-| [`phase0/`](phase0) | Phase 0 的 ELF 统计与 stage2 试跑结果 |
+| [`build/`](build) | 生成的镜像、`.bfc` 与缓存（已 gitignore） |
 
 ## 内核裁剪
 
@@ -53,8 +106,8 @@ Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
 - console 变体只通过 `SERIAL_OF_PLATFORM` 启用 8250 UART，再加上 printk 和
   TTY，不启用其他驱动。
 
-来自 [`phase0/report.min.txt`](phase0/report.min.txt) 与
-[`phase0/report.console.txt`](phase0/report.console.txt) 的测量结果：
+来自 [`docs/reports/report.min.txt`](docs/reports/report.min.txt) 与
+[`docs/reports/report.console.txt`](docs/reports/report.console.txt) 的测量结果：
 
 | 变体 | 可执行字节 | 指令数 | 静态基本块 | 说明 |
 | --- | ---: | ---: | ---: | --- |
@@ -69,7 +122,7 @@ Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
 ## nommu flat 加载器补丁
 
 RISC-V nommu Linux 主线没有 `elf2flt`，因此用户态由
-[`scripts/elf_to_flat.py`](scripts/elf_to_flat.py) 从静态 PIE ELF 转成 bFLT。
+[`scripts/tools/elf_to_flat.py`](scripts/tools/elf_to_flat.py) 从静态 PIE ELF 转成 bFLT。
 需要两处加载器修改：
 
 - [`0001-riscv-flat-data-align.patch`](patches/0001-riscv-flat-data-align.patch)
@@ -124,7 +177,7 @@ gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
 或运行验证脚本：
 
 ```bash
-bash examples/linux_kernel/scripts/test_sim.sh
+bash examples/linux_kernel/scripts/test/test_sim.sh
 ```
 
 脚本会编译模型、启动镜像并检查 `Linux ... riscv32` 行。模拟器执行完
@@ -146,12 +199,12 @@ bash examples/linux_kernel/scripts/test_sim.sh
 在仓库根目录的 WSL shell 中：
 
 ```bash
-bash examples/linux_kernel/scripts/build_kernel.sh --variant console
-bash examples/linux_kernel/scripts/build_musl_soft.sh
-bash examples/linux_kernel/scripts/build_busybox.sh
-bash examples/linux_kernel/scripts/make_initramfs.sh /root/phase0/rootfs.cpio
-bash examples/linux_kernel/scripts/build_sim_kernel.sh
-bash examples/linux_kernel/scripts/test_sim.sh
+bash examples/linux_kernel/scripts/build/build_kernel.sh --variant console
+bash examples/linux_kernel/scripts/build/build_musl_soft.sh
+bash examples/linux_kernel/scripts/build/build_busybox.sh
+bash examples/linux_kernel/scripts/build/make_initramfs.sh /root/phase0/rootfs.cpio
+bash examples/linux_kernel/scripts/build/build_sim_kernel.sh
+bash examples/linux_kernel/scripts/test/test_sim.sh
 ```
 
 `build_kernel.sh` 会把 `min`/`console` ELF 镜像留在
@@ -162,9 +215,11 @@ bash examples/linux_kernel/scripts/test_sim.sh
 
 ## 已知限制与后续步骤
 
-- 内核还没有降到 Brainfuck。Phase 0 试跑显示，未修改的 stage2 流程对 `min`
-  镜像会生成几十 GB 的 BF，而且目前会拒绝 CSR/原子/特权指令；后端正在另行
-  优化。
+- 直接把内核降低为 Brainfuck 目前技术上难以做到。4 MiB 镜像会生成约 24 MB
+  的 `.bfc` 和 67 亿条 BF 命令，trap/中断/特权级/用户态语义与优化器内存
+  仍是完整启动的阻碍。相关实验脚本保留在
+  [`scripts/experimental/`](scripts/experimental)；当前最可行的路线是编译到
+  BF 的 spike 模拟器。
 - 参考模拟器有意只实现 32 位指令和软浮点，不包含压缩指令和 F/D 浮点运算。
 - 在当前 nommu 内核上，需要 fork/exec 第二个 flat 二进制的交互式 busybox
   shell 命令尚未验证；`/init` 采用单次 `exec` 进入 bash。

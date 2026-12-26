@@ -5,7 +5,7 @@ Format: 4 little-endian bytes of kernel length as 8 hex digits, then the
 kernel bytes as hex, then the DTB bytes as hex.  The stream is ASCII so BF
 byte input, which reserves zero for EOF, can carry it without ambiguity.
 
-Usage: make_spike_input.py kernel.bin dtb out.hex
+Usage: examples/linux_kernel/scripts/tools/make_spike_input.py kernel.bin dtb out.hex
 """
 from pathlib import Path
 import sys
