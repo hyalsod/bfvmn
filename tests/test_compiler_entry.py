@@ -39,6 +39,52 @@ class EntryTest(unittest.TestCase):
         with self.assertRaises(LowerError):
             RV32Compiler(bytes.fromhex("67800000"), {}, 4)
 
+    def test_csr_atomic_and_kernel_mmio(self):
+        def I(op, rd, f3, rs1, imm):
+            return ((imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+
+        def S(f3, rs1, rs2, imm):
+            return (((imm >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) | \
+                   (f3 << 12) | ((imm & 0x1F) << 7) | 0x23
+
+        def U(op, rd, imm20):
+            return ((imm20 & 0xFFFFF) << 12) | (rd << 7) | op
+
+        def amo(f5, rd, f3, rs1, rs2):
+            return (f5 << 27) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x2F
+
+        def csr(f3, rd, number, rs1):
+            return (number << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x73
+
+        words = [
+            U(0x37, 1, 0x10000), I(0x13, 2, 0, 0, 65), S(2, 1, 2, 0),  # UART 'A'
+            U(0x37, 3, 0x80000), I(0x13, 3, 0, 3, 256), I(0x13, 4, 0, 0, 7),
+            amo(0x00, 5, 2, 3, 4),                                      # amoadd 5+7
+            amo(0x02, 6, 2, 3, 0), amo(0x03, 7, 2, 3, 4),               # lr/sc
+            csr(1, 8, 0x340, 4), csr(1, 9, 0x340, 8),                   # mscratch
+            0x00100073,                                                 # ebreak
+        ]
+        code = b"".join(w.to_bytes(4, "little") for w in words)
+        image = bytearray(0x104)
+        image[:len(code)] = code
+        image[0x100:0x104] = (5).to_bytes(4, "little")
+        sections = {
+            ".text": {"addr": 0x80000000, "size": len(code), "flags": "ax"},
+            ".data": {"addr": 0x80000100, "size": 4, "flags": "aw"},
+        }
+        compiler = RV32Compiler(bytes(image), {}, 0x80000000, base=0x80000000,
+                                sections=sections, kernel_mode=True)
+        res = run(compiler.gen(), limit=200000)
+        tape = res.tapes[0]
+        self.assertEqual(res.out, b"A")
+        self.assertEqual(tape[11], 0x80200000)
+        self.assertEqual(tape[5], 5)
+        self.assertEqual(tape[6], 12)
+        self.assertEqual(tape[7], 0)
+        self.assertEqual(tape[8], 0)
+        self.assertEqual(tape[9], 7)
+        self.assertEqual(tape[compiler.memory_cells[0x80000100]], 7)
+
     def test_shared_indirect_jump(self):
         asm = assemble("""
 target:
@@ -65,7 +111,8 @@ resume:
             compiler = RV32Compiler(asm.image, asm.symbols, asm.entry_addr)
             return len(compiler.gen())
 
-        self.assertLess(size(96), 3 * size(48))
+        # Both sizes use the binary dispatch tree (above DISPATCH_LIMIT=64).
+        self.assertLess(size(192), 3 * size(96))
 
     def test_syscall_service_keeps_dynamic_numbers(self):
         def compile_call(load_number):

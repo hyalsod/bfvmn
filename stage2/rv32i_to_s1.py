@@ -23,12 +23,12 @@ SYSCALLS.md for the Linux RV32 syscall convention.
 
 Mapped words include RAM, writable image sections, read-only data and
 executable image words.  Each contiguous run is split into `MemoryBank`s of at
-most `MEM_BANK_WORDS` (65536) words, the limit of stage1's 16-bit `f`/`F`
-offset; a bank is accessed by writing the bank-local word index to `MEM_INDEX`
-and using `f1@base_cell` / `F1@base_cell`.  Static addresses use direct cell
-offsets, dynamic addresses select a bank and index it through `f`/`F`, and
-partial-mask boundary words use a small fallback tree.  Initialization writes
-every non-zero mapped word in chunks of at most `INIT_CHUNK_WORDS` words.
+most `MEM_BANK_WORDS` (1 << 24) words; banks up to 65536 words use stage1's
+16-bit `f1@base_cell` / `F1@base_cell`, larger banks use the 24-bit
+`f1%base_cell` / `F1%base_cell`.  Static addresses use direct cell offsets,
+dynamic addresses select a bank and index it through `f`/`F`, and partial-mask
+boundary words use a small fallback tree.  Initialization writes every
+non-zero mapped word in chunks of at most `INIT_CHUNK_WORDS` words.
 
 ## Control flow
 
@@ -78,6 +78,7 @@ OP_LUI, OP_AUIPC, OP_JAL, OP_JALR = 0x37, 0x17, 0x6F, 0x67
 OP_BRANCH, OP_LOAD, OP_STORE = 0x63, 0x03, 0x23
 OP_IMM, OP_REG, OP_MISC = 0x13, 0x33, 0x0F
 OP_SYSTEM = 0x73
+OP_AMO = 0x2F
 
 
 def sext(v: int, bits: int) -> int:
@@ -116,6 +117,8 @@ def decode(word: int) -> dict:
         d.update(kind="reg")
     elif op == OP_SYSTEM:
         d.update(kind="system")
+    elif op == OP_AMO:
+        d.update(kind="amo", funct5=(word >> 27) & 0x1F)
     elif op == OP_MISC:
         d.update(kind="fence")
     else:
@@ -145,7 +148,8 @@ class MemoryBank:
     ``start_word`` is ``byte_address >> 2``; word ``start_word + i`` lives in
     stage1 cell ``base_cell + i``.  Banks are capped at ``MEM_BANK_WORDS``
     words and accessed with stage1's indirect ``f``/``F`` at a base cell
-    >= 256.
+    >= 256; banks larger than 65536 words use the 24-bit ``%`` form and start
+    at a base cell >= 65536.
     """
 
     __slots__ = ("start_word", "nwords", "base_cell")
@@ -252,6 +256,30 @@ class Emit:
     MEM_WINDEX = 60     # word address (byte address >> 2)
     MEM_BFLAG = 61      # bank-tree partition flag, adjacent to MEM_WINDEX
     MEM_RFLAG = 62      # bank range-check flag
+    DISP2 = 63          # second dispatch partition flag (right branch)
+
+    # NEXT holds the byte address of the next block.  Service IDs use values
+    # outside the RV32 address space so they never collide with block starts.
+    SERVICE_BASE = 0xFFFF0000
+    SERVICE_LOAD = SERVICE_BASE + 0
+    SERVICE_STORE = SERVICE_BASE + 1
+    SERVICE_END = SERVICE_BASE + 2
+    SERVICE_LINUX = SERVICE_BASE + 3
+    SERVICE_ATOMIC = SERVICE_BASE + 5
+
+    # RV32A service and CSR file state (cells 131..149; Linux syscall state ends at 130).
+    ATOM_OLD = 131
+    ATOM_NEW = 132
+    ATOM_OP = 133
+    ATOM_RSV_ADDR = 134
+    ATOM_RSV_VALID = 135
+    ATOM_TMP = 136
+    ATOM_TMP2 = 137
+    MTIME_LO = 138
+    MTIME_HI = 139
+    MTIMECMP_LO = 140
+    MTIMECMP_HI = 141
+    CSR_BASE = 150       # CSRs used by the image occupy cells 150..255
 
     @staticmethod
     def reg(i: int) -> int:
@@ -491,23 +519,24 @@ class RV32Compiler(LinuxSyscallsMixin):
     #: so RAM, writable image words and read-only image words all live from
     #: here upward and are addressed through contiguous banks.
     MEM_CELL_BASE = 256
-    #: Maximum words per indirect bank.  stage1's ``f``/``F`` offset is 16-bit
-    #: (0..65535), so one bank covers up to 256 KiB; larger runs are split into
-    #: several banks and each leaf stays within the offset range.  Each ``f``
-    #: expands to about 700 KB of BF text, so using the largest legal bank
-    #: avoids duplicating that expansion across many leaves.
-    MEM_BANK_WORDS = 65536
+    #: Maximum words per indirect bank.  Banks up to 65536 words use stage1's
+    #: 16-bit ``f``/``F`` offset (``@``); larger banks use the 24-bit ``%``
+    #: form and start at cell 65536.  Using the largest bank avoids duplicating
+    #: the expansion across many leaves.
+    MEM_BANK_WORDS = 1 << 24
     #: Longest ``Y`` initialization run, bounding single stage1 lines for
     #: large images.
     INIT_CHUNK_WORDS = 1024
-    INDIRECT_SERVICE_OFFSET = 4  # Reserved IDs below this belong to memory and Linux services.
     DISPATCH_LIMIT = 64
+    DISPATCH_GROUP = 16  # leaf ranges scan up to this many guards linearly
+    STATIC_CELL_MAX = 1024  # max stage1 cell index for static load/store
 
     def __init__(self, prog_image: bytes, symbols: dict, entry: int,
                  base: int = 0, max_steps_note: str = "",
                  sections: dict | None = None, ram_bytes: int | None = None,
-                 linux_syscalls: bool = False):
+                 linux_syscalls: bool = False, kernel_mode: bool = False):
         self.linux_syscalls = linux_syscalls
+        self.kernel_mode = kernel_mode
         self.image = prog_image
         self.symbols = symbols
         self.base = base
@@ -555,6 +584,15 @@ class RV32Compiler(LinuxSyscallsMixin):
                 self.memory_values[word] = self.memory_values.get(word, 0) | (value << shift)
         if entry not in self.words:
             raise LowerError(f"入口地址 0x{entry:08x} 不在可执行指令中")
+        csr_numbers: set[int] = set()
+        for word in self.words.values():
+            if word & 0x7F == OP_SYSTEM and ((word >> 12) & 7) in (1, 2, 3, 5, 6, 7):
+                csr_numbers.add((word >> 20) & 0xFFF)
+        if len(csr_numbers) > 256 - Emit.CSR_BASE:
+            raise LowerError("CSR 数量超过 stage1 单元预留范围")
+        self.csr_cells = {num: Emit.CSR_BASE + i
+                          for i, num in enumerate(sorted(csr_numbers))}
+        self.has_atomic = any(word & 0x7F == OP_AMO for word in self.words.values())
         self.e = Emit()
         self.block_ids: dict[int, int] = {}
         self.blocks: list[tuple[int, list[int]]] = []   # (start address, list of instruction addresses)
@@ -565,8 +603,12 @@ class RV32Compiler(LinuxSyscallsMixin):
         if ram_bytes < 64 or ram_bytes % 4:
             raise LowerError("RAM 大小必须至少为 64 字节，且是 4 的倍数")
         self.ram_base = self.RAM_BASE
-        if any(start < self.ram_base + ram_bytes and end > self.ram_base
-               for start, end in ranges):
+        if self.kernel_mode and ranges:
+            # Place the compiler's own RAM right after the kernel image so the
+            # guest RAM and this RAM form one contiguous writable bank.
+            self.ram_base = (max(end for _, end in ranges) + 0xfff) & ~0xfff
+        elif any(start < self.ram_base + ram_bytes and end > self.ram_base
+                 for start, end in ranges):
             self.ram_base = (max(end for _, end in ranges) + 0xfff) & ~0xfff
         if self.ram_base + ram_bytes > 1 << 32:
             raise LowerError("RAM 地址范围超出 RV32 地址空间")
@@ -590,6 +632,10 @@ class RV32Compiler(LinuxSyscallsMixin):
             nonlocal next_cell
             for start in range(0, len(addrs), self.MEM_BANK_WORDS):
                 chunk = addrs[start:start + self.MEM_BANK_WORDS]
+                # 24-bit indexed banks need a base cell at least 65536 so the
+                # top-level walk's stride-rewind stays non-negative.
+                if len(chunk) > 65536 and next_cell < 65536:
+                    next_cell = 65536
                 base = next_cell
                 for i, a in enumerate(chunk):
                     cells[a] = base + i
@@ -601,13 +647,19 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.memory_values[addr] = 0
             self.read_masks[addr] = MASK32
             self.write_masks[addr] = MASK32
-        alloc_run(ram_addrs, self.memory_cells)
-        self.ram = FlatRAM(self.memory_cells[ram_addrs[0]], ram_words, True)
+        if not self.kernel_mode:
+            alloc_run(ram_addrs, self.memory_cells)
         # Writable image sections use separate cells; addresses remain the ones the assembler gave.
-        writable_addrs = sorted(a for a in self.write_masks
-                                if a not in self.memory_cells)
+        # In kernel mode the simulated stack RAM is adjacent to the writable
+        # image RAM, so allocate both in address order as one contiguous bank.
+        if self.kernel_mode:
+            writable_addrs = sorted(self.write_masks)
+        else:
+            writable_addrs = sorted(a for a in self.write_masks
+                                    if a not in self.memory_cells)
         for run in group_runs(writable_addrs):
             alloc_run(run, self.memory_cells)
+        self.ram = FlatRAM(self.memory_cells[ram_addrs[0]], ram_words, True)
         self.rom = {a: v for a, v in self.memory_values.items()
                     if a not in self.memory_cells}
         # Every read-only image word also gets a cell so runtime reads can use
@@ -648,6 +700,12 @@ class RV32Compiler(LinuxSyscallsMixin):
         if addrs:
             leaders.add(addrs[0])
         leaders.update(a for prev, a in zip(addrs, addrs[1:]) if a != prev + 4)
+        # Symbol addresses may be targets of indirect calls/function pointers;
+        # make each code symbol a block start so NEXT (an address) can enter it.
+        for v in self.symbols.values():
+            a = v.get("addr") if isinstance(v, dict) else v
+            if isinstance(a, int) and a in self.words:
+                leaders.add(a)
         for a in addrs:
             d = decode(self.words[a])
             k = d["kind"]
@@ -695,6 +753,14 @@ class RV32Compiler(LinuxSyscallsMixin):
                           for i, addr in enumerate(addrs[:-1])
                           if decode(self.words[addr])['kind'] in ('load', 'store')
                           and self._mem_consts.get(addr) is None)
+            splits.update(addrs[i + 1] for _, addrs in self.blocks
+                          for i, addr in enumerate(addrs[:-1])
+                          if decode(self.words[addr])['kind'] == 'amo')
+            splits.update(addrs[i + 1] for _, addrs in self.blocks
+                          for i, addr in enumerate(addrs[:-1])
+                          if decode(self.words[addr])['kind'] == 'system'
+                          and ((self.words[addr] >> 12) & 7) == 0
+                          and ((self.words[addr] >> 20) & 0xFFF) in (0x001, 0x302))
             if self.linux_syscalls:
                 splits.update(addrs[i + 1] for _, addrs in self.blocks
                               for i, addr in enumerate(addrs[:-1])
@@ -711,20 +777,29 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.set_owner("init")
         # initialization
         e.setc(e.reg(0), 0)                  # x0 is always 0 (RV32I rule)
-        # x1(ra) = sentinel address: main's `ret` jumps here => matches no block
-        # => halt.
-        #
-        # ## Why a sentinel is needed
-        # For `return fib(10)` gcc emits `tail fib` (`auipc`+`jalr`) without
-        # setting ra.  fib's `ret` (`jalr x0,0(ra)`) therefore uses main's ra.
-        # If ra started at 0 and fib happened to be linked at address 0x0, `ret`
-        # would **jump back into fib and re-execute** -- observed in practice as
-        # an infinite loop (x10 first becomes 55, then is overwritten by the next
-        # call).  Using a value that can never equal any block start address as
-        # the sentinel fixes this.
-        e.setc(e.reg(1), 0xFFFFFFFC)
-        # Stack pointer x2 points to the end of simulated RAM (grows downward)
-        e.setc(e.reg(2), self.sp_init)
+        if self.kernel_mode:
+            # Linux enters at 0x80000000 in M-mode with a1 = DTB address and
+            # all other registers zero, matching the reference boot protocol.
+            e.setc(e.reg(11), 0x80200000)
+            e.setc(e.MTIME_LO, 0)
+            e.setc(e.MTIME_HI, 0)
+            e.setc(e.MTIMECMP_LO, 0xFFFFFFFF)
+            e.setc(e.MTIMECMP_HI, 0xFFFFFFFF)
+        else:
+            # x1(ra) = sentinel address: main's `ret` jumps here => matches no block
+            # => halt.
+            #
+            # ## Why a sentinel is needed
+            # For `return fib(10)` gcc emits `tail fib` (`auipc`+`jalr`) without
+            # setting ra.  fib's `ret` (`jalr x0,0(ra)`) therefore uses main's ra.
+            # If ra started at 0 and fib happened to be linked at address 0x0, `ret`
+            # would **jump back into fib and re-execute** -- observed in practice as
+            # an infinite loop (x10 first becomes 55, then is overwritten by the next
+            # call).  Using a value that can never equal any block start address as
+            # the sentinel fixes this.
+            e.setc(e.reg(1), 0xFFFFFFFC)
+            # Stack pointer x2 points to the end of simulated RAM (grows downward)
+            e.setc(e.reg(2), self.sp_init)
         # Initialise all nonzero mapped words with chunked Y runs.  Chunking
         # bounds a single stage1 line for large images; zero words (RAM and
         # .bss) are left at the tape's default zero value.
@@ -747,10 +822,12 @@ class RV32Compiler(LinuxSyscallsMixin):
         if run:
             e.raw(f"Y1@{start}:{run.hex()}")
         e.setc(e.RUN, 1)
-        e.setc(e.NEXT, self.block_of(self.entry) or 0)
+        e.setc(e.NEXT, self.entry)
         # Outer dispatch loop: exits naturally once halt clears RUN
         e.set_owner("dispatch")
         e.loop_open(e.RUN)
+        if self.kernel_mode:
+            e.addi(e.MTIME_LO, 4)
         if len(self.blocks) < self.DISPATCH_LIMIT:
             for i in range(len(self.blocks)):
                 self.gen_block_guard(i)
@@ -762,24 +839,33 @@ class RV32Compiler(LinuxSyscallsMixin):
         if 'store' in mem_services:
             e.set_owner("mem:store")
             self.gen_mem_service_guard(True)
-        if self.has_indirect_jump:
-            e.set_owner("dispatch")
-            self.gen_indirect_service_guard()
         if self.linux_syscalls:
             e.set_owner("linux:service")
             self.gen_linux_service_guard(syscall_numbers)
+        if self.has_atomic:
+            e.set_owner("mem:atomic")
+            self.gen_atomic_service_guard()
+        # Unmatched returns (for example the non-kernel ra sentinel) halt
+        # instead of spinning forever with an unchanged NEXT.
         e.set_owner("dispatch")
+        e.eq_const(e.NEXT, 0xFFFFFFFC, e.GUARD, e.T5)
+        e.flag_open(e.GUARD)
+        e.zero(e.GUARD)
+        self.halt()
+        e.flag_close(e.GUARD)
+        e.at(0, e.RUN)
         e.loop_close(e.RUN)
         self.line_owners = e.owner_lines()
         return e.code()
 
     def _gen_block_tree(self, lo: int, hi: int) -> None:
-        if hi - lo == 1:
-            self.gen_block_guard(lo)
+        if hi - lo <= self.DISPATCH_GROUP:
+            for bid in range(lo, hi):
+                self.gen_block_guard(bid)
             return
         mid = (lo + hi) // 2
         self.e.set_owner("dispatch")
-        self._partition(self.e.NEXT, mid, self.e.MATCHFLAG,
+        self._partition(self.e.NEXT, self.blocks[mid][0], self.e.MATCHFLAG,
                         lambda: self._gen_block_tree(lo, mid),
                         lambda: self._gen_block_tree(mid, hi))
 
@@ -807,7 +893,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         start = self.blocks[bid][0]
         owner = f"guard:0x{start:08x}"
         e.set_owner(owner)
-        e.eq_const(e.NEXT, bid, e.GUARD, e.T5)
+        e.eq_const(e.NEXT, start, e.GUARD, e.T5)
         e.flag_open(e.GUARD)
         e.zero(e.GUARD)
         self.gen_block_body(bid)
@@ -854,6 +940,11 @@ class RV32Compiler(LinuxSyscallsMixin):
                     raise LowerError("动态访存必须位于基本块末尾")
                 self.gen_mem_call(d, a + 4)
                 return
+            if d["kind"] == "amo":
+                if idx != len(addrs) - 1:
+                    raise LowerError("原子访存必须位于基本块末尾")
+                self.gen_atomic_call(d, a + 4)
+                return
             self.gen_ins(a, self.words[a])
         self.e.set_owner(f"insn:0x{addrs[-1]:08x}")
         last = decode(self.words[addrs[-1]])
@@ -896,20 +987,60 @@ class RV32Compiler(LinuxSyscallsMixin):
         while pending:
             bid = pending.pop()
             addrs = self.blocks[bid][1]
-            regs = {2: states[bid][0], 8: states[bid][1]}
+            # Block-local constant tracking for address generation.  The
+            # cross-block state still carries only sp/s0; other registers are
+            # tracked inside the block so lui/auipc/addi address sequences can
+            # use the static memory fast path.
+            consts = {0: 0}
+            if states[bid][0] is not None:
+                consts[2] = states[bid][0]
+            if states[bid][1] is not None:
+                consts[8] = states[bid][1]
             for a in addrs:
                 d = decode(self.words[a])
                 kind, rd = d['kind'], d['rd']
-                base = regs.get(d['rs1'])
+                base = consts.get(d['rs1'])
                 if kind in ('load', 'store'):
-                    self._mem_consts[a] = (None if base is None else
-                                           (base + d['imm']) & MASK32)
-                if rd in regs and kind in ('imm', 'reg', 'load', 'lui', 'auipc', 'jal', 'jalr'):
-                    if kind == 'imm' and d['f3'] == 0 and base is not None:
-                        regs[rd] = (base + d['imm']) & MASK32
-                    else:
-                        regs[rd] = None
-            state = regs[2], regs[8]
+                    addr = None if base is None else (base + d['imm']) & MASK32
+                    width_map = self._LOAD_WIDTH if kind == 'load' else self._STORE_WIDTH
+                    width = width_map.get(d['f3'])
+                    if addr is not None and width is not None:
+                        masks = self.read_masks if kind == 'load' else self.write_masks
+                        mapped = True
+                        for i in range(width):
+                            b = (addr + i) & MASK32
+                            if not masks.get(b & ~3, 0) & (0xff << (8 * (b & 3))):
+                                mapped = False
+                                break
+                        # General-register constants that point outside the
+                        # mapping (MMIO/unmapped) must use the dynamic service.
+                        # sp/s0 invalid accesses keep the historical error path.
+                        if not mapped and (self.kernel_mode or d['rs1'] not in (2, 8)):
+                            addr = None
+                    if addr is not None:
+                        # A static access to a far writable cell emits a huge
+                        # literal pointer move.  Keep the dynamic bank walk for
+                        # high cells; it is shared and much smaller.
+                        cell = self.memory_cells.get(addr & ~3)
+                        if cell is not None and cell > self.STATIC_CELL_MAX:
+                            addr = None
+                    self._mem_consts[a] = addr
+                if rd == 0:
+                    continue
+                value = None
+                if kind == 'lui':
+                    value = d['imm'] & MASK32
+                elif kind == 'auipc':
+                    value = (a + d['imm']) & MASK32
+                elif kind == 'jal':
+                    value = (a + 4) & MASK32
+                elif kind == 'imm' and d['f3'] == 0 and base is not None:
+                    value = (base + d['imm']) & MASK32
+                if value is None:
+                    consts.pop(rd, None)
+                else:
+                    consts[rd] = value
+            state = consts.get(2), consts.get(8)
             if kind in ('jal', 'branch'):
                 merge(a + d['imm'], state)
             elif kind == 'jalr':
@@ -1018,6 +1149,8 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.set_next_dynamic(e.T0)
         elif k == "system":
             self.gen_system(d)
+        elif k == "amo":
+            self.gen_atomic(d, addr + 4)
         elif k == "fence":
             pass
         else:
@@ -1030,52 +1163,20 @@ class RV32Compiler(LinuxSyscallsMixin):
         if self.linux_syscalls:
             # Returning from the entry point has the same status as exit(a0).
             self.e.setc(self.e.reg(17), 93)
-            self.e.setc(self.e.NEXT, len(self.blocks) + 3)
+            self.e.setc(self.e.NEXT, self.e.SERVICE_LINUX)
         else:
             self.e.at(0, self.e.RUN)
             self.e.raw("z1")
 
     def set_next(self, target_addr: int) -> None:
-        """NEXT = block id containing the target address."""
-        bid = self.block_of(target_addr)
-        if bid is None:
+        """NEXT = byte address of the target block."""
+        if self.block_of(target_addr) is None:
             raise LowerError(f"跳转目标 0x{target_addr:08x} 不在镜像内")
-        self.e.setc(self.e.NEXT, bid)
+        self.e.setc(self.e.NEXT, target_addr)
 
     def set_next_dynamic(self, cell: int) -> None:
-        """Hand an already computed target address to the shared indirect-jump service."""
-        self.has_indirect_jump = True
-        self.e.copy(self.e.DVAL, cell)
-        self.e.setc(self.e.NEXT, len(self.blocks) + self.INDIRECT_SERVICE_OFFSET)
-
-    def gen_indirect_service_guard(self) -> None:
-        """Translate a runtime code address (including address 0) into a block id; exit if unmatched."""
-        e = self.e
-        service = len(self.blocks) + self.INDIRECT_SERVICE_OFFSET
-        e.eq_const(e.NEXT, service, e.GUARD, e.T5)
-        e.flag_open(e.GUARD)
-        e.zero(e.GUARD)
-
-        def resolve(lo: int, hi: int) -> None:
-            if hi - lo == 1:
-                e.eq_const(e.DVAL, self.blocks[lo][0], e.MATCHFLAG, e.T5)
-                e.flag_open(e.MATCHFLAG)
-                e.zero(e.MATCHFLAG)
-                e.setc(e.NEXT, lo)
-                e.flag_close(e.MATCHFLAG)
-                return
-            mid = (lo + hi) // 2
-            self._partition(e.DVAL, self.blocks[mid][0], e.MATCHFLAG,
-                            lambda: resolve(lo, mid), lambda: resolve(mid, hi))
-
-        resolve(0, len(self.blocks))
-        e.eq_const(e.NEXT, service, e.MATCHFLAG, e.T5)
-        e.flag_open(e.MATCHFLAG)
-        e.zero(e.MATCHFLAG)
-        self.halt()
-        e.flag_close(e.MATCHFLAG)
-        e.flag_close(e.GUARD)
-        e.at(0, e.RUN)
+        """NEXT = already computed byte address; dispatch matches block starts."""
+        self.e.copy(self.e.NEXT, cell)
 
     def _partition(self, value: int, pivot: int, flag: int,
                    left: Callable[[], None], right: Callable[[], None]) -> None:
@@ -1553,13 +1654,33 @@ class RV32Compiler(LinuxSyscallsMixin):
         if store:
             e.copy(e.MEM_VALUE, e.reg(d["rs2"]))
         else:
-            e.zero(e.MEM_VALUE)
+            # The read service clears MEM_VALUE and derives the byte count
+            # from MEM_KIND.
             e.setc(e.MEM_RD, d["rd"])
             e.setc(e.MEM_KIND, f3)
-        e.setc(e.MEM_COUNT, widths[f3])
-        resume = self.block_of(fallthrough)
-        e.setc(e.MEM_RETURN, resume if resume is not None else len(self.blocks) + 2)
-        e.setc(e.NEXT, len(self.blocks) + int(store))
+        if store:
+            e.setc(e.MEM_COUNT, widths[f3])
+        resume = fallthrough if self.block_of(fallthrough) is not None else e.SERVICE_END
+        e.setc(e.MEM_RETURN, resume)
+        e.setc(e.NEXT, e.SERVICE_STORE if store else e.SERVICE_LOAD)
+
+    def gen_atomic_call(self, d: dict, fallthrough: int) -> None:
+        """Save RV32A arguments and jump to the shared atomic service."""
+        e = self.e
+        funct5 = d["funct5"]
+        if funct5 not in (0x00, 0x01, 0x02, 0x03, 0x04, 0x08, 0x0C):
+            raise LowerError(f"未实现的原子指令 funct5=0x{funct5:02x}")
+        e.copy(e.MEM_ADDR, e.reg(d["rs1"]))
+        if funct5 == 0x02:                       # lr.w has no rs2 operand
+            e.zero(e.MEM_VALUE)
+        else:
+            e.copy(e.MEM_VALUE, e.reg(d["rs2"]))
+        e.setc(e.MEM_RD, d["rd"])
+        e.setc(e.MEM_KIND, funct5)
+        e.setc(e.MEM_COUNT, 4)
+        resume = fallthrough if self.block_of(fallthrough) is not None else e.SERVICE_END
+        e.setc(e.MEM_RETURN, resume)
+        e.setc(e.NEXT, e.SERVICE_ATOMIC)
 
     def _bank_set(self, mode: str):
         """Build (and cache) contiguous full-word banks plus partial-mask fallback words.
@@ -1607,10 +1728,10 @@ class RV32Compiler(LinuxSyscallsMixin):
         """Select a mapped word for MEM_ADDR; unmapped reads yield zero and writes are ignored.
 
         Fully mapped contiguous runs are grouped into ``MemoryBank`` objects and
-        accessed with stage1's indirect ``fN@base`` / ``FN@base``: the runtime
-        offset stays below ``MEM_BANK_WORDS`` and large images are split into
-        several banks.  Only partial-mask boundary words (and unmapped holes)
-        fall back to a small per-address selection tree.
+        accessed with stage1's indirect ``fN@base`` / ``FN@base`` (or the 24-bit
+        ``%`` form for banks over 65536 words): the runtime offset stays below
+        ``MEM_BANK_WORDS``.  Only partial-mask boundary words (and unmapped
+        holes) fall back to a small per-address selection tree.
         """
         e = self.e
         e.copy(e.MEM_WINDEX, e.MEM_ADDR)
@@ -1641,13 +1762,14 @@ class RV32Compiler(LinuxSyscallsMixin):
             e.zero(e.MEM_RFLAG)
             if check:
                 e.setc(valid, 1)
+            form = "%" if bank.nwords > 65536 else "@"
             if store:
                 e.copy(e.MEM_INDEX_OP, e.MEM_WORD)
                 e.at(0, e.MEM_INDEX)
-                e.raw(f"F1@{bank.base_cell}")
+                e.raw(f"F1{form}{bank.base_cell}")
             else:
                 e.at(0, e.MEM_INDEX)
-                e.raw(f"f1@{bank.base_cell}")
+                e.raw(f"f1{form}{bank.base_cell}")
                 e.copy(e.MEM_WORD, e.MEM_INDEX_OP)
             e.flag_close(e.MEM_RFLAG)
 
@@ -1711,6 +1833,36 @@ class RV32Compiler(LinuxSyscallsMixin):
 
         emit_banks(0, len(banks))
         emit_fallback(0, len(fallback))
+        if self.kernel_mode:
+            self._gen_mmio_hook(store)
+
+    def _gen_mmio_hook(self, store: bool) -> None:
+        """Emulate the small CLINT/8250 register window needed by the kernel."""
+        e = self.e
+
+        def on(addr: int, body) -> None:
+            e.eq_const(e.MEM_ADDR, addr, e.T0, e.T5)
+            e.flag_open(e.T0)
+            e.zero(e.T0)
+            body()
+            e.flag_close(e.T0)
+
+        if store:
+            def uart_tx() -> None:
+                e.copy(e.T1, e.MEM_WORD)
+                e.at(0, e.T1)
+                e.raw("A1#0x000000ff")
+                e.at(0, e.T1)
+                e.raw(".1")
+            on(0x10000000, uart_tx)
+            on(0x02004000, lambda: e.copy(e.MTIMECMP_LO, e.MEM_WORD))
+            on(0x02004004, lambda: e.copy(e.MTIMECMP_HI, e.MEM_WORD))
+        else:
+            on(0x10000005, lambda: e.setc(e.MEM_WORD, 0x60))
+            on(0x0200BFF8, lambda: e.copy(e.MEM_WORD, e.MTIME_LO))
+            on(0x0200BFFC, lambda: e.copy(e.MEM_WORD, e.MTIME_HI))
+            on(0x02004000, lambda: e.copy(e.MEM_WORD, e.MTIMECMP_LO))
+            on(0x02004004, lambda: e.copy(e.MEM_WORD, e.MTIMECMP_HI))
 
     def _shift_mem_lanes(self, cells: tuple[int, ...], left: bool) -> None:
         """Select a fixed byte shift according to the low two address bits."""
@@ -1728,7 +1880,7 @@ class RV32Compiler(LinuxSyscallsMixin):
 
     def gen_mem_service_guard(self, store: bool) -> None:
         e = self.e
-        service = len(self.blocks) + int(store)
+        service = e.SERVICE_STORE if store else e.SERVICE_LOAD
         e.eq_const(e.NEXT, service, e.GUARD, e.T5)
         e.flag_open(e.GUARD)
         e.zero(e.GUARD)
@@ -1737,7 +1889,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         else:
             self._gen_mem_read_service()
         e.copy(e.NEXT, e.MEM_RETURN)
-        e.eq_const(e.MEM_RETURN, len(self.blocks) + 2, e.MEM_RFLAG, e.T5)
+        e.eq_const(e.MEM_RETURN, e.SERVICE_END, e.MEM_RFLAG, e.T5)
         e.flag_open(e.MEM_RFLAG)
         e.zero(e.MEM_RFLAG)
         self.halt()
@@ -1749,6 +1901,19 @@ class RV32Compiler(LinuxSyscallsMixin):
         """Read bytes from high address to low address; aligned 4-byte loads use one word access."""
         e = self.e
         e.zero(e.MEM_VALUE)
+        # Load width comes from MEM_KIND: 0/4=byte, 1/5=halfword, 2=word.
+        e.setc(e.MEM_COUNT, 1)
+        e.eq_const(e.MEM_KIND, 2, e.T4, e.T5)
+        e.flag_open(e.T4)
+        e.zero(e.T4)
+        e.setc(e.MEM_COUNT, 4)
+        e.flag_close(e.T4)
+        for half_kind in (1, 5):
+            e.eq_const(e.MEM_KIND, half_kind, e.T4, e.T5)
+            e.flag_open(e.T4)
+            e.zero(e.T4)
+            e.setc(e.MEM_COUNT, 2)
+            e.flag_close(e.T4)
         # Fast path: count == 4 and (addr & 3) == 0 -> one word read.
         e.zero(e.MEM_MASK)
         e.eq_const(e.MEM_COUNT, 4, e.T7, e.T5)
@@ -1858,6 +2023,112 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.loop_close(e.MEM_COUNT)
         e.flag_close(e.T6)
 
+    def _write_rd_tree(self, value_cell: int) -> None:
+        """Write value_cell to the register selected by MEM_RD (x0 is discarded)."""
+        e = self.e
+
+        def emit(lo: int, hi: int) -> None:
+            if lo == hi:
+                return
+            if hi - lo == 1:
+                e.eq_const(e.MEM_RD, lo, e.MEM_RFLAG, e.T5)
+                e.flag_open(e.MEM_RFLAG)
+                e.zero(e.MEM_RFLAG)
+                e.copy(e.reg(lo), value_cell)
+                e.flag_close(e.MEM_RFLAG)
+                return
+            mid = (lo + hi) // 2
+            self._partition(e.MEM_RD, mid, e.MEM_BFLAG,
+                            lambda: emit(lo, mid), lambda: emit(mid, hi))
+
+        emit(1, 32)
+
+    def gen_atomic_service_guard(self) -> None:
+        e = self.e
+        service = e.SERVICE_ATOMIC
+        e.eq_const(e.NEXT, service, e.GUARD, e.T5)
+        e.flag_open(e.GUARD)
+        e.zero(e.GUARD)
+        self._gen_atomic_service()
+        e.copy(e.NEXT, e.MEM_RETURN)
+        e.eq_const(e.MEM_RETURN, e.SERVICE_END, e.MEM_RFLAG, e.T5)
+        e.flag_open(e.MEM_RFLAG)
+        e.zero(e.MEM_RFLAG)
+        self.halt()
+        e.flag_close(e.MEM_RFLAG)
+        e.flag_close(e.GUARD)
+        e.at(0, e.RUN)
+
+    def _gen_atomic_service(self) -> None:
+        """Single-hart RV32A word operations (lr/sc, swap, add, xor, and, or)."""
+        e = self.e
+        e.copy(e.MEM_WINDEX, e.MEM_ADDR)
+        e.shr(e.MEM_WINDEX, 2)
+        e.zero(e.MEM_WORD)
+        self._select_mapped_word(False)
+        e.copy(e.ATOM_OLD, e.MEM_WORD)
+        e.copy(e.ATOM_OP, e.MEM_KIND)
+        e.zero(e.ATOM_TMP2)
+
+        def handle(op: int, body) -> None:
+            e.eq_const(e.ATOM_OP, op, e.T4, e.T5)
+            e.flag_open(e.T4)
+            e.zero(e.T4)
+            body()
+            e.flag_close(e.T4)
+
+        def do_lr() -> None:
+            e.copy(e.ATOM_RSV_ADDR, e.MEM_ADDR)
+            e.setc(e.ATOM_RSV_VALID, 1)
+            e.copy(e.ATOM_TMP, e.ATOM_OLD)
+
+        def do_sc() -> None:
+            e.copy(e.ATOM_TMP, e.ATOM_RSV_ADDR)
+            e.xor_to(e.ATOM_TMP, e.MEM_ADDR)
+            e.is_zero(e.ATOM_TMP2, e.ATOM_TMP)
+            e.and_to(e.ATOM_TMP2, e.ATOM_RSV_VALID)
+            e.zero(e.ATOM_RSV_VALID)
+            e.setc(e.ATOM_TMP, 1)
+            e.flag_open(e.ATOM_TMP2)
+            e.zero(e.ATOM_TMP2)
+            e.copy(e.MEM_WORD, e.MEM_VALUE)
+            self._select_mapped_word(True)
+            e.setc(e.ATOM_TMP, 0)
+            e.flag_close(e.ATOM_TMP2)
+
+        def do_rmw(op: str) -> None:
+            if op == "swap":
+                e.copy(e.ATOM_NEW, e.MEM_VALUE)
+            else:
+                e.copy(e.ATOM_NEW, e.ATOM_OLD)
+                if op == "add":
+                    e.add_to(e.ATOM_NEW, e.MEM_VALUE)
+                elif op == "xor":
+                    e.xor_to(e.ATOM_NEW, e.MEM_VALUE)
+                elif op == "and":
+                    e.and_to(e.ATOM_NEW, e.MEM_VALUE)
+                elif op == "or":
+                    e.or_to(e.ATOM_NEW, e.MEM_VALUE)
+            e.setc(e.ATOM_TMP2, 1)
+
+        handle(0x02, do_lr)
+        handle(0x03, do_sc)
+        handle(0x01, lambda: do_rmw("swap"))
+        handle(0x00, lambda: do_rmw("add"))
+        handle(0x04, lambda: do_rmw("xor"))
+        handle(0x0C, lambda: do_rmw("and"))
+        handle(0x08, lambda: do_rmw("or"))
+        # All read-modify-write operations share one bank-store expansion;
+        # duplicating it inside each op branch multiplies the huge indexed
+        # walk source by the number of RMW opcodes.
+        e.flag_open(e.ATOM_TMP2)
+        e.zero(e.ATOM_TMP2)
+        e.copy(e.MEM_WORD, e.ATOM_NEW)
+        self._select_mapped_word(True)
+        e.copy(e.ATOM_TMP, e.ATOM_OLD)
+        e.flag_close(e.ATOM_TMP2)
+        self._write_rd_tree(e.ATOM_TMP)
+
     # ---------------- branches ----------------
     def gen_branch(self, d: dict, addr: int) -> None:
         """Conditional branch: if taken NEXT = target block, otherwise NEXT = fall-through block.
@@ -1941,10 +2212,17 @@ class RV32Compiler(LinuxSyscallsMixin):
 
     # ---------------- SYSTEM ----------------
     def gen_system(self, d: dict) -> None:
-        """ecall: a7 selects the service (1=exit, 2=output byte a0, 3=input byte into a0)."""
+        """ecall BFSC services, CSR ops, and the privileged control instructions."""
         e = self.e
         word = d["word"]
-        if word & 0x7F == OP_SYSTEM and (word >> 20) & 0xFFF == 0:
+        f3 = d["f3"]
+        csr = (word >> 20) & 0xFFF
+        if f3 in (1, 2, 3, 5, 6, 7):
+            self.gen_csr(d, csr)
+            return
+        if f3 != 0:
+            raise LowerError(f"未实现的 SYSTEM 指令 0x{word:08x}")
+        if csr == 0:
             # ecall: dispatch on a7
             for svc, body in ((1, self.svc_exit), (2, self.svc_putc),
                               (3, self.svc_getc)):
@@ -1955,10 +2233,63 @@ class RV32Compiler(LinuxSyscallsMixin):
                 e.zero(e.T1)
                 body()
                 e.flag_close(e.T1)
-        elif (word >> 20) & 0xFFF == 0x001:       # ebreak
+        elif csr == 0x001:                         # ebreak
             self.svc_exit()
+        elif csr == 0x302:                         # mret
+            cell = self.csr_cells.get(0x341)
+            if cell is None:
+                raise LowerError("mret 缺少 mepc 状态单元")
+            self.set_next_dynamic(cell)
+        elif csr in (0x105, 0x120):                # wfi, sfence.vma
+            pass
         else:
             raise LowerError(f"未实现的 SYSTEM 指令 0x{word:08x}")
+
+    def gen_csr(self, d: dict, csr: int) -> None:
+        """CSRRW/CSRRS/CSRRC and immediate forms over the small CSR cell file."""
+        e = self.e
+        f3 = d["f3"]
+        rd, rs1 = d["rd"], d["rs1"]
+        read_only = csr in (0xF11, 0xF12, 0xF13, 0xF14)
+        cell = self.csr_cells.get(csr)
+        if cell is None and not read_only:
+            raise LowerError(f"CSR 0x{csr:03x} 没有分配状态单元")
+        old, new, tmp = e.T0, e.T1, e.T2
+        if read_only:
+            e.zero(old)
+        else:
+            e.copy(old, cell)
+        is_imm = f3 >= 5
+        write_needed = f3 in (1, 5) or rs1 != 0
+        if write_needed:
+            if f3 in (1, 5):                       # write
+                if is_imm:
+                    e.setc(new, rs1)
+                else:
+                    e.copy(new, e.reg(rs1))
+            elif f3 in (2, 6):                     # set bits
+                e.copy(new, old)
+                if is_imm:
+                    if rs1:
+                        e.setc(tmp, rs1)
+                        e.or_to(new, tmp)
+                else:
+                    e.or_to(new, e.reg(rs1))
+            else:                                  # clear bits
+                e.copy(new, old)
+                if is_imm:
+                    if rs1:
+                        e.setc(tmp, rs1)
+                        e.not_(tmp)
+                        e.and_to(new, tmp)
+                else:
+                    e.copy(tmp, e.reg(rs1))
+                    e.not_(tmp)
+                    e.and_to(new, tmp)
+            if not read_only:
+                e.copy(cell, new)
+        if rd != 0:
+            self.set_reg(rd, old)
 
     def svc_exit(self) -> None:
         e = self.e
