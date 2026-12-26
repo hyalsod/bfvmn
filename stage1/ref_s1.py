@@ -131,14 +131,18 @@ def parse(src: str) -> list[Ins]:
                 i += 1
                 val, i = _read_literal(src, i, line)
                 ins.append(Ins(ch, tape, val & MASK32, "imm", line))
-            elif i < n and src[i] == "@":
+            elif i < n and src[i] in "@%":
+                marker = src[i]
+                if marker == "%" and ch not in "fF":
+                    raise S1Error(f"第 {line} 行：只有 f/F 支持 % 24 位间接寻址")
                 i += 1
                 j = i
                 while j < n and src[j].isdigit():
                     j += 1
                 if j == i:
-                    raise S1Error(f"第 {line} 行：{ch}{tape+1}@ 后应为十进制单元下标")
-                ins.append(Ins(ch, tape, int(src[i:j], 10), "abs", line))
+                    raise S1Error(f"第 {line} 行：{ch}{tape+1}{marker} 后应为十进制单元下标")
+                form = "abs24" if marker == "%" else "abs"
+                ins.append(Ins(ch, tape, int(src[i:j], 10), form, line))
                 i = j
             else:
                 ins.append(Ins(ch, tape, None, "adj", line))
@@ -314,10 +318,11 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
                 tp.extend([0] * (end - len(tp)))
             tp[start:end] = cells
         elif op in "fF":
-            if it.form != "abs" or it.arg < 256:
+            if it.form not in ("abs", "abs24") or it.arg < 256:
                 raise S1Error(f"第 {it.pos} 行：间接访存基址至少为 256")
             p = cur(t)
-            target = it.arg + (tp[p] & 65535)
+            mask = 0xFFFFFF if it.form == "abs24" else 65535
+            target = it.arg + (tp[p] & mask)
             if target >= len(tp):
                 tp.extend([0] * (target + 1 - len(tp)))
             if op == "f":

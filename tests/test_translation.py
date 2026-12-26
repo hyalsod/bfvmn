@@ -118,6 +118,18 @@ class TranslationTest(unittest.TestCase):
             '>2#577 k2#0x87654321 <2#577 k2#321 f2@256 >2 .2 '
             'k2#0xbadc0ffe <2 F2@256 f2@256 >2 .2')
 
+    def test_indexed_word_24bit(self):
+        out = run(
+            'k1#0x100003 >1 k1#0x12345678 <1 F1%65536 '
+            'k1#0x100003 f1%65536 >1 .1').out
+        self.assertEqual(out, b'\x78')
+
+    def test_indexed_word_24bit_base_range(self):
+        with self.assertRaises(LowerError):
+            translate('k1#0 f1%256')
+        with self.assertRaises(S1Error):
+            translate('k1#0 q1%256')
+
     def test_word_data_does_not_move_the_stage1_pointer(self):
         self.check_translation('>3 Y3@0:01020304aabbccdd .3 <3 .3')
 

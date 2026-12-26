@@ -83,14 +83,16 @@ direct access, while runtime-computed addresses use the shared memory service.
   bytes are ignored. There are no runtime out-of-bounds exceptions and no
   `malloc`.
 - Every mapped memory word occupies one stage1 cell. Contiguous runs are split
-  into banks of at most 65536 words (the 16-bit `f`/`F` offset limit) and
-  selected dynamically with `f`/`F`; partial-mask boundary words use a small
-  fallback tree. Generated program size therefore grows linearly with the number
-  of mapped words, including RAM and read-only data, and initialization is
-  emitted in chunks of at most 1024 words. Each `f`/`F` line expands to about
-  700 KB of BF text, so banks use the largest legal size and dynamic accesses go
-  through shared read/write services rather than duplicating bank selection at
-  each site.
+  into banks of at most `1 << 24` words; banks up to 65536 words use the 16-bit
+  `f`/`F` form (`@`), larger banks use the 24-bit form (`%`) and start at cell
+  65536. Banks are selected dynamically with `f`/`F`; partial-mask boundary
+  words use a small fallback tree. Generated program size therefore grows
+  linearly with the number of mapped words, including RAM and read-only data,
+  and initialization is emitted in chunks of at most 1024 words. Each 16-bit
+  `f`/`F` line expands to about 700 KB of BF text; the 24-bit form expands
+  substantially more because its third walk level uses a 65536-slot stride.
+  Dynamic accesses go through shared read/write services rather than
+  duplicating bank selection at each site.
 - Dynamic loads and stores end their basic block and call a shared service; the
   service returns to the continuation block through the outer dispatch loop.
   This keeps uncompressed BF and heatmap output bounded, at the cost of a

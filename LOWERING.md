@@ -83,7 +83,8 @@ that.
 | `*` `s` `t` (runtime) | `_mul_or_cmp`: shift-add / word comparison | O(256²) constant |
 | `u` (unsigned high product) | 32-round shift-add, keeping high word and carry | 32 word rounds |
 | `d` / `e` (unsigned div / rem) | 32-round restoring division | 32 word rounds |
-| `fN@k` / `FN@k` (indirect word access) | bounded walk over slots in two 256-slot groups | O(256 + index) |
+| `fN@k` / `FN@k` (16-bit indirect word access) | bounded walk over slots in two 256-slot groups | O(256 + index) |
+| `fN%k` / `FN%k` (24-bit indirect word access) | adds a third walk level with stride `65536 * SLOT` | O(256 + index) |
 
 `u`, `d`, `e` use the current slot and the next slot's private scratch, then
 clear it. RV32M signed high multiply adjusts the unsigned high word according to
@@ -169,17 +170,19 @@ stage2 compiler keeps its state in known tape-1 cells:
 | mapped memory words | from cell 256, one word per cell | static access O(1); dynamic access selects a bank and uses `f`/`F` |
 
 Mapped words cover RAM, writable image sections, read-only data and executable
-image words. Each contiguous run is split into banks of at most 65536 words
-(`MEM_BANK_WORDS`), the range of stage1's 16-bit `f`/`F` offset; a bank access
-writes the bank-local word index into `MEM_INDEX` and reads or writes
-`f1@base_cell` / `F1@base_cell`. Dynamic address selection partitions the banks
-by word address with a binary tree; partial-mask boundary words use a small
-masked fallback tree. Initialization writes every non-zero mapped word in
-chunks of at most 1024 words (`INIT_CHUNK_WORDS`), so large RAM and read-only
-data are emitted linearly without exceeding a bank's index range. Each `f` or
-`F` line expands to about 700 KB of BF text, so the bank cap is kept at the
-16-bit limit and the bank tree is generated once in the shared services rather
-than once per access site.
+image words. Each contiguous run is split into banks of at most `1 << 24`
+words (`MEM_BANK_WORDS`); banks up to 65536 words use `f1@base_cell` /
+`F1@base_cell`, while larger banks use the 24-bit `f1%base_cell` /
+`F1%base_cell` and start at cell 65536 so the top walk rewind stays
+non-negative. A bank access writes the bank-local word index into
+`MEM_INDEX` and reads or writes the indexed cell. Dynamic address selection
+partitions the banks by word address with a binary tree; partial-mask boundary
+words use a small masked fallback tree. Initialization writes every non-zero
+mapped word in chunks of at most 1024 words (`INIT_CHUNK_WORDS`), so large RAM
+and read-only data are emitted linearly without exceeding a bank's index range.
+Each 16-bit `f` or `F` line expands to about 700 KB of BF text; the 24-bit form
+expands more because its third walk level has a `65536 * SLOT` stride. The bank
+tree is generated once in the shared services rather than once per access site.
 
 Control flow: basic blocks split at jump targets, dynamic loads/stores and
 ecall. All blocks are wrapped in an outer `RUN` loop and guarded by

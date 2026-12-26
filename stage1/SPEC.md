@@ -136,9 +136,14 @@ All transfers preserve the source unless noted.
 | `xN` | swap `C` and `tape[P+1]` |
 | `fN@k` | `tape[P+1] = tape[k + (C & 65535)]` (`k >= 256`) |
 | `FN@k` | `tape[k + (C & 65535)] = tape[P+1]` (`k >= 256`) |
+| `fN%k` | `tape[P+1] = tape[k + (C & 0xFFFFFF)]` (`k >= 65536`) |
+| `FN%k` | `tape[k + (C & 0xFFFFFF)] = tape[P+1]` (`k >= 65536`) |
 
 Indirect access preserves the index cell `C` unless the write target is `C`
-itself. The target is computed from the index before the write.
+itself. The target is computed from the index before the write. The `@` form
+keeps the 16-bit index range used by ordinary memory banks; the `%` form is
+the 24-bit range used for large banks and requires a base cell at least
+65536 so its third walk level stays non-negative.
 
 ## 4. Immediate operations
 

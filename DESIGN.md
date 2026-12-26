@@ -66,7 +66,8 @@ polyfill stays small) but has the operations RV32I needs:
 - word operations `q r & | ^ * u d e s t` and unary `~ g h i n z`;
 - three operand forms: adjacent `qN` (operand at `P+1`, cleared after the
   operation), immediate `qN#v`, and absolute index `qN@k` (not cleared);
-- indirect word access `fN@k` / `FN@k`;
+- indirect word access `fN@k` / `FN@k` (16-bit index) and `fN%k` / `FN%k`
+  (24-bit index);
 - byte-lane operations `pN=j` / `PN=j` (extract / insert byte j);
 - `YN@k:hex` initializes consecutive little-endian 32-bit words.
 
@@ -83,8 +84,9 @@ and turns stage1 into a register machine for the upper layer.
 - byte-addressed little-endian memory; image sections are mapped by attribute;
   stack and workspace default to 256 bytes and are configurable. Initial `sp` is
   64 bytes below the workspace top, 16-byte aligned. RAM and mapped image words
-  occupy contiguous stage1 cells, grouped into banks of at most 65536 words
-  (the 16-bit `f`/`F` offset limit) for indexed dynamic access;
+  occupy contiguous stage1 cells, grouped into banks of at most `1 << 24`
+  words for indexed dynamic access; banks above 65536 words use the 24-bit
+  `f`/`F` form;
 - implemented instructions: `lui auipc jal jalr`, six branches, `lb/lh/lw/lbu/lhu`
   and `sb/sh/sw`, all OP-IMM and OP instructions, `fence` (no-op), `ecall`
   (service 1=exit, 2=putc, 3=getc), `ebreak`, and all RV32M multiply/divide

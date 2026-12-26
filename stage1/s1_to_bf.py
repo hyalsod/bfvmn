@@ -360,22 +360,38 @@ class Translator:
             raise LowerError(f"第 {it.pos} 行：@ 形态的 {op} 尚未实现")
 
     def _indexed_word(self, it: Ins, *, store: bool) -> None:
-        """Walk first in groups of 256 slots, then in individual slots."""
+        """Walk index bytes from high to low (16-bit ``@`` or 24-bit ``%``)."""
         if it.arg < 256:
             raise LowerError(f"第 {it.pos} 行：间接访存基址至少为 256")
         b = self.b
         home = it.arg * SLOT
-        self._walk_max = max(self._walk_max, home + 65535 * SLOT + WALK + 8)
-        high, high_mark, low, low_mark, temp = (home + WALK + i for i in range(5))
+        abs24 = it.form == "abs24"
+        if abs24 and it.arg < 65536:
+            raise LowerError(f"第 {it.pos} 行：24 位间接访存基址至少为 65536")
+        if abs24:
+            self._walk_max = max(self._walk_max, home + 0xFFFFFF * SLOT + WALK + 8)
+            top, top_mark, high, high_mark, low, low_mark, temp = (
+                home + WALK + i for i in range(7))
+        else:
+            self._walk_max = max(self._walk_max, home + 65535 * SLOT + WALK + 8)
+            top = top_mark = None
+            high, high_mark, low, low_mark, temp = (
+                home + WALK + i for i in range(5))
         carry = list(range(temp + 1, temp + 5))
         index = self.W(it.tape)
         operand = bytes_of(self.P[it.tape] + 1, it.tape)
         data = bytes_of(it.arg, it.tape)
-        b.ncopy(index[0], low, temp)
-        b.ncopy(index[1], high, temp)
+        # Keep the copy temporary near the low source cells; using the high
+        # scratch cell as tmp makes each low<->high byte copy cross the bank
+        # stride several extra times in the emitted BF source.
+        low_tmp = self.S(it.tape)[0]
+        b.ncopy(index[0], low, low_tmp)
+        b.ncopy(index[1], high, low_tmp)
+        if abs24:
+            b.ncopy(index[2], top, low_tmp)
         if store:
             for src, dst in zip(operand, carry):
-                b.ncopy(src, dst, temp)
+                b.ncopy(src, dst, low_tmp)
 
         def walk(count, mark, stride, values):
             b.loop(count).dec(count).inc(mark)
@@ -385,6 +401,8 @@ class Translator:
             b.pos = count  # following offsets are relative to the selected slot
 
         staged = carry if store else []
+        if abs24:
+            walk(top, top_mark, 65536 * SLOT, [high, low, *staged])
         walk(high, high_mark, 256 * SLOT, [low, *staged])
         walk(low, low_mark, SLOT, staged)
         if store:
@@ -405,6 +423,8 @@ class Translator:
 
         rewind(low_mark, SLOT)
         rewind(high_mark, 256 * SLOT)
+        if abs24:
+            rewind(top_mark, 65536 * SLOT)
         if not store:
             for src, dst in zip(carry, operand):
                 b.clear(dst).move_val(src, dst)
@@ -467,10 +487,10 @@ class Translator:
         in practice `w1@11` wrote `0xf7537e82` as `0x82`, dropping the upper three
         bytes.
 
-        ## Why "clear then copy" per byte instead of clearing everything first
-        Both variants perform the same number of moves; however, clearing and copying
-        byte by byte has better memory locality (clearing to 0 and copying stay near
-        the same cell), and in practice produces smaller BF.
+        ## Why clear all destination bytes first
+        Clearing the four adjacent destination bytes in one sweep, then copying
+        all four bytes with the temporary next to the source, avoids repeated
+        low<->high pointer crossings between dst and src.
         """
         if dst == src:
             return
@@ -479,11 +499,12 @@ class Translator:
         # Put the temporary cell used to restore the source data next to the source,
         # avoiding a second cross-tape round trip.
         t = scratch(src, 31)
-        self.b.clear(t)
         for j in range(NBYTES):
             self.b.clear(db[j])
-            self.b.ncopy(sb[j], db[j], t)
         self.b.clear(t)
+        for j in range(NBYTES):
+            self.b.ncopy(sb[j], db[j], t)
+        # ncopy leaves the temporary cleared, so no final clear(t) is needed.
 
     def _word_temps(self, S: list[int]) -> list[int]:
         """Temporary cell list for the w_* macros (S[2..19], 18 cells).
@@ -600,7 +621,7 @@ class Translator:
         if it.form == "imm":
             self._emit_imm(op, it, W, S)
             return
-        if it.form == "abs":
+        if it.form in ("abs", "abs24"):
             self._emit_abs(op, it, W, S)
             return
 
@@ -719,7 +740,7 @@ class Translator:
 
     @staticmethod
     def _s1_op_key(it: Ins) -> str:
-        mark = "#" if it.form == "imm" else ("@" if it.form == "abs" else "")
+        mark = {"imm": "#", "abs": "@", "abs24": "%"}.get(it.form, "")
         return f"{it.op}{it.tape + 1}{mark}"
 
     def _record_detail(self, start: int, end: int, owner: str,
