@@ -712,7 +712,7 @@ pub fn compile_program(prog: &Program, cfg: &Config) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-mod exec_mem {
+pub(crate) mod exec_mem {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -740,7 +740,7 @@ mod exec_mem {
 }
 
 #[cfg(not(windows))]
-mod exec_mem {
+pub(crate) mod exec_mem {
     pub fn alloc_exec(code: &[u8]) -> Option<*mut u8> {
         unsafe {
             let p = libc::mmap(

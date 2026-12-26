@@ -5,7 +5,8 @@
 `bfr` is the stage0 Brainfuck executor, implemented in Rust (2024 edition). It
 reads plain `.bf` text or compressed `.bfc` files, folds and optimizes the
 program, and executes it with an optimizing interpreter, an x86-64 JIT or an AOT
-cache backend. It also provides heatmaps and the Linux RV32 syscall transport.
+backend that uses LLVM-compiled loop kernels when clang is available. It also
+provides heatmaps and the Linux RV32 syscall transport.
 
 ## Build and run
 
@@ -51,6 +52,7 @@ native code in the cache when enabled.
 | `--heatmap-region-data FILE` | per-region counts TSV (with `--heatmap-region-map`) |
 | `--stats-json` | print statistics as JSON on stderr |
 | `--quiet` | suppress human-readable statistics |
+| `--debug` | print load/backend/AOT progress to stderr (also enabled by `BFR_DEBUG`) |
 | `--check` | parse and validate only |
 
 Exit codes: `0` normal (or guest exit status), `1` runtime/IO/tape error,
@@ -70,8 +72,9 @@ Exit codes: `0` normal (or guest exit status), `1` runtime/IO/tape error,
 3. **Optimize** (`optimizer.rs`): produces optimized IR and loop side tables
    (`--no-opt` skips this). The optimized program keeps original command weights
    so step counts stay identical to the folded program.
-4. **Execute**: `interp.rs`, `jit.rs` and `heat.rs` provide the interpreter,
-   native code and tracing/heatmap backends; `cache.rs` handles `.bfr_cache`.
+4. **Execute**: `interp.rs`, `jit.rs`, `llvm.rs` and `heat.rs` provide the
+   interpreter, native code and tracing/heatmap backends; `cache.rs` handles
+   `.bfr_cache`.
 
 ## Optimizations
 
@@ -100,24 +103,35 @@ not change the weight of each character.
 
 - **Interpreter** (default): dispatches optimized IR directly. Hot paths use raw
   pointers and closed-form loop fast paths; loop result caching reduces repeated
-  dispatch.
+  dispatch. The dispatch loop has a separate specialization for unlimited runs
+  (`--max-steps 0`) that removes step-limit checks from every operation.
 - **JIT** (`--jit` / `--fast`): `jit.rs` compiles supported IR (`Add`, `Move`,
   `Out`, `In`, `Clear`, `Linear`, `IfClear`, `Set`, `JZ`, `JNZ`, `CacheJZ`,
   `CacheJNZ`, `Nop`) into position-independent x86-64 machine code. I/O and tape
   growth go through function pointers in `JitCtx`. Programs with unsupported ops
   (`Scan`, `Byte`, `Walk`) or excessive code size fall back to the interpreter
   (`jit_code_bytes=0` in statistics).
-- **AOT** (`--aot`): reuses JIT code generation. On first run it compiles native
-  code and stores it with the optimized IR in `.bfr_cache`; later runs load and
-  execute it directly. Native code uses only relative jumps and indirect calls
-  through the context, so it can be reused across processes. No separate
-  compile/run-image step is needed.
-- **Cache** (`cache.rs`): magic `BFRCACHE`, version 5, 72-byte header holding
+- **AOT** (`--aot`): uses the LLVM kernel backend in `llvm.rs` when a `clang`
+  toolchain is available. Clang lookup tries `BFR_CLANG`, `CLANG`, `clang` on
+  `PATH`, the Windows NDK under `%LOCALAPPDATA%/Android/Sdk/ndk`, and standard
+  LLVM install directories. `llvm.rs` groups `CACHE_JZ`/`CACHE_JNZ` loops by
+  shape (identical relative body operations and weights), emits one function per
+  supported shape, compiles the module at `-O2` to an object file, and extracts
+  the relocation-free `.text` code together with its symbol offsets. The result
+  is stored in `.bfr_cache` with the optimized IR. At runtime the interpreter
+  handles the loop-cache probe and hits; on a miss for a supported shape it calls
+  the native kernel to execute the remaining loop iterations on the tape, then
+  stores the result in the loop cache. If clang is unavailable, compilation
+  fails, or no shape is supported, `--aot` falls back to the x86 JIT emitter and
+  then to the interpreter. `--debug` (or `BFR_DEBUG`) prints cache hits/misses,
+  clang discovery, shape analysis, compilation timing, and kernel call counts.
+- **Cache** (`cache.rs`): magic `BFRCACHE`, version 6, 72-byte header holding
   version, flags, a 128-bit content hash plus the 64-bit file length (192 bits
   total), and uncompressed/compressed lengths of IR and native code. Both IR and
-  native code are stored with LZ4 block compression. Candidate paths are: next
-  to the source, the current directory, and on Windows
-  `%USERPROFILE%\AppData\LocalLow\bfr\cache\<hash[0]>.bfr_cache`. A mismatched
+  native code are stored with LZ4 block compression; a native payload starts
+  with a kind byte (`0` = x86 JIT code, `2` = LLVM loop kernels). Candidate
+  paths are: next to the source, the current directory, and on Windows
+  `%USERPROFILE%\AppData\LocalLowfr\cache\<hash[0]>.bfr_cache`. A mismatched
   or corrupt cache is ignored and rebuilt.
 
 The cache is keyed by the source content hash and the fold/optimize flags, so
@@ -162,15 +176,18 @@ prints `[bfr:syscall]` lines on stderr even with `--quiet`. JIT/AOT call the
 same engine through context helpers. See [../../SYSCALLS.md](../../SYSCALLS.md)
 for the supported call list and protocol details.
 
-## About LLVM
+## LLVM backend
 
-LLVM is not a default dependency. The build environment is not guaranteed to
-have LLVM/clang/llc, and heatmaps require preserving the exact mapping from
-original BF instructions to machine code; LLVM optimization merges or removes
-instructions, which would require extra debug-location and instrumentation work
-and could break heatmap consistency. The project uses its own lightweight
-x86-64 code generator, which produces position-independent cacheable native
-code while the tracing backend remains the exact path for heatmaps.
+LLVM is an optional runtime toolchain for `--aot`, not a build dependency:
+`cargo build` never invokes LLVM. When `--aot` runs without a cached native
+blob, `llvm.rs` looks for clang, lowers the supported cache-loop shapes to
+textual LLVM IR, and compiles them with `clang -O2` to an object file. The
+`.text` section is extracted only if it has no relocations, and the kernel code
+is cached in `.bfr_cache`. If clang is missing, compilation fails, or the
+program has no supported cache-loop shapes, `--aot` falls back to the built-in
+x86-64 emitter in `jit.rs` and then to the interpreter. Heatmaps never use these
+native paths: `--heatmap*` runs the tracing backend in `heat.rs`, which
+preserves the exact mapping from original BF instructions to counts.
 
 ## Source layout
 
@@ -184,6 +201,7 @@ code while the tracing backend remains the exact path for heatmaps.
 | `src/optimizer.rs` | optimization passes, loop classification, IR emission |
 | `src/interp.rs` | optimizing interpreter and loop result cache |
 | `src/jit.rs` | x86-64 JIT/AOT code generation and execution |
+| `src/llvm.rs` | LLVM loop-kernel AOT backend: shape analysis, IR emission, clang invocation, object extraction |
 | `src/cache.rs` | `.bfr_cache` serialization and validation |
 | `src/heat.rs` | heatmap statistics, tracing execution, BMP/TSV output |
 | `src/syscall.rs` | Linux syscall interface |

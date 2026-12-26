@@ -10,6 +10,7 @@
 
 use crate::cli::Config;
 use crate::io::{InBuf, OutBuf};
+use crate::llvm::{CacheEntry, KernelCtx, KernelRuntime, CACHE_BITS, CACHE_SIZE};
 use crate::op::*;
 use crate::optimizer::Program;
 use crate::stats::{RunStats, StopReason};
@@ -172,17 +173,6 @@ unsafe fn run_raw_body(
     }
 }
 
-#[derive(Clone, Copy)]
-struct CacheEntry {
-    shape: u16,
-    input: u64,
-    output: u64,
-    steps: u64,
-}
-
-const CACHE_BITS: u32 = 16;
-const CACHE_SIZE: usize = 1 << CACHE_BITS;
-
 pub fn run_interp(
     prog: &Program,
     cfg: &Config,
@@ -190,6 +180,47 @@ pub fn run_interp(
     out: &mut OutBuf,
     input: &mut InBuf,
     sys: &mut Option<LinuxIo>,
+) -> RunStats {
+    run_interp_impl(prog, cfg, tape, out, input, sys, None)
+}
+
+/// Interpreter with LLVM-compiled loop kernels for supported cache loops.
+pub fn run_interp_with_kernels(
+    prog: &Program,
+    cfg: &Config,
+    tape: &mut Tape,
+    out: &mut OutBuf,
+    input: &mut InBuf,
+    sys: &mut Option<LinuxIo>,
+    kernels: &KernelRuntime,
+) -> RunStats {
+    run_interp_impl(prog, cfg, tape, out, input, sys, Some(kernels))
+}
+
+fn run_interp_impl(
+    prog: &Program,
+    cfg: &Config,
+    tape: &mut Tape,
+    out: &mut OutBuf,
+    input: &mut InBuf,
+    sys: &mut Option<LinuxIo>,
+    kernels: Option<&KernelRuntime>,
+) -> RunStats {
+    if cfg.max_steps == 0 {
+        run_interp_core::<false>(prog, cfg, tape, out, input, sys, kernels)
+    } else {
+        run_interp_core::<true>(prog, cfg, tape, out, input, sys, kernels)
+    }
+}
+
+fn run_interp_core<const LIMITED: bool>(
+    prog: &Program,
+    cfg: &Config,
+    tape: &mut Tape,
+    out: &mut OutBuf,
+    input: &mut InBuf,
+    sys: &mut Option<LinuxIo>,
+    kernels: Option<&KernelRuntime>,
 ) -> RunStats {
     let mut stats = RunStats {
         program_ops: prog.folded_ops,
@@ -208,23 +239,12 @@ pub fn run_interp(
     let mut max_addr: i64 = 0;
     let mut steps: u64 = 0;
     let mut dispatched: u64 = 0;
-    let limit = if cfg.max_steps == 0 {
-        u64::MAX
-    } else {
-        cfg.max_steps
-    };
+    let limit = if LIMITED { cfg.max_steps } else { u64::MAX };
     let ops = &prog.ops;
     let nops = ops.len();
     let mut pc: usize = 0;
-    let mut cache: Vec<CacheEntry> = vec![
-        CacheEntry {
-            shape: u16::MAX,
-            input: 0,
-            output: 0,
-            steps: 0,
-        };
-        CACHE_SIZE
-    ];
+    let mut cache: Vec<CacheEntry> = vec![CacheEntry::empty(); CACHE_SIZE];
+    let kernels = if cfg.max_steps == 0 { kernels } else { None };
     let mut pending_exit: usize = usize::MAX;
     let mut pending_shape: u16 = 0;
     let mut pending_input: u64 = 0;
@@ -268,18 +288,14 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 unsafe {
                     let cell = mem.offset(idx);
                     *cell = (*cell).wrapping_add(op.b as u8);
                 }
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -293,14 +309,10 @@ pub fn run_interp(
                 }
                 ptr = nptr;
                 let addr = ptr as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -313,12 +325,8 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 let b = unsafe { *mem.offset(idx) };
                 let res = match sys {
                     Some(ls) => ls.out_byte(out, input, b),
@@ -329,7 +337,7 @@ pub fn run_interp(
                     break;
                 }
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -348,12 +356,8 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 let _ = out.flush_buf();
                 let b = if let Some(ls) = sys.as_mut() {
                     if let Some(r) = ls.take_reply() {
@@ -370,7 +374,7 @@ pub fn run_interp(
                     *mem.offset(idx) = b;
                 }
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -383,12 +387,8 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 let x = unsafe { *mem.offset(idx) };
                 let iter_w = if op.aux != 0 { op.aux as u64 } else { 2 };
                 let cost = if x == 0 {
@@ -396,7 +396,7 @@ pub fn run_interp(
                 } else {
                     op.w as u64 + x as u64 * iter_w
                 };
-                if steps.saturating_add(cost) <= limit {
+                if !LIMITED || steps.saturating_add(cost) <= limit {
                     if x != 0 {
                         unsafe {
                             *mem.offset(idx) = 0;
@@ -407,14 +407,14 @@ pub fn run_interp(
                 } else {
                     // Exact-ish fallback: run the clear loop one decrement at a time.
                     steps = steps.saturating_add(op.w as u64);
-                    if steps > limit {
+                    if LIMITED && steps > limit {
                         steps = limit;
                         stop = StopReason::Limit;
                         break;
                     }
                     let mut cur = x;
                     while cur != 0 {
-                        if steps.saturating_add(iter_w) <= limit {
+                        if !LIMITED || steps.saturating_add(iter_w) <= limit {
                             cur = cur.wrapping_sub(1);
                             unsafe {
                                 *mem.offset(idx) = cur;
@@ -422,7 +422,7 @@ pub fn run_interp(
                             steps += iter_w;
                         } else {
                             // Execute the '-' op if it fits, then stop at the limit.
-                            if steps < limit {
+                            if !LIMITED || steps < limit {
                                 cur = cur.wrapping_sub(1);
                                 unsafe {
                                     *mem.offset(idx) = cur;
@@ -447,17 +447,13 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 let x = unsafe { *mem.offset(idx) };
                 let info = unsafe { prog.linear.get_unchecked(op.b as usize) };
                 if x == 0 {
                     let cost = op.w as u64;
-                    if steps.saturating_add(cost) <= limit {
+                    if !LIMITED || steps.saturating_add(cost) <= limit {
                         steps += cost;
                         pc += 1;
                     } else {
@@ -486,7 +482,7 @@ pub fn run_interp(
                     if (lo_idx as usize) >= cap as usize || (hi_idx as usize) >= cap as usize {
                         tape_fail_at!(lo_idx, hi_idx);
                     }
-                    if steps.saturating_add(cost) <= limit {
+                    if !LIMITED || steps.saturating_add(cost) <= limit {
                         unsafe {
                             for &(toff, td) in &info.targets {
                                 let ti = idx + toff as isize;
@@ -495,12 +491,8 @@ pub fn run_interp(
                             }
                             *mem.offset(idx) = 0;
                         }
-                        if lo_addr < min_addr {
-                            min_addr = lo_addr;
-                        }
-                        if hi_addr > max_addr {
-                            max_addr = hi_addr;
-                        }
+                        min_addr = min_addr.min(lo_addr);
+                        max_addr = max_addr.max(hi_addr);
                         steps += cost;
                         pc += 1;
                         continue;
@@ -508,7 +500,7 @@ pub fn run_interp(
                 }
                 // Fallback: execute the linear body one iteration at a time.
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -553,7 +545,7 @@ pub fn run_interp(
                     max_addr = start_addr;
                 }
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -564,7 +556,7 @@ pub fn run_interp(
                     if cell == 0 || dir == 0 {
                         break;
                     }
-                    if steps.saturating_add(iter_w) > limit {
+                    if LIMITED && steps.saturating_add(iter_w) > limit {
                         steps = limit;
                         stop = StopReason::Limit;
                         break;
@@ -611,17 +603,13 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 let info = unsafe { prog.byte.get_unchecked(op.b as usize) };
                 let x = unsafe { *mem.offset(idx) };
                 if x == 0 {
                     let cost = op.w as u64;
-                    if steps.saturating_add(cost) <= limit {
+                    if !LIMITED || steps.saturating_add(cost) <= limit {
                         steps += cost;
                         pc += 1;
                         continue;
@@ -648,7 +636,7 @@ pub fn run_interp(
                         cost = op.w as u64
                             + (x >> 1) as u64 * info.pair_cost as u64
                             + (x & 1) as u64 * info.tail_cost as u64;
-                        if steps.saturating_add(cost) <= limit {
+                        if !LIMITED || steps.saturating_add(cost) <= limit {
                             unsafe {
                                 let oc = mem.offset(idx + info.operand as isize);
                                 *oc = (*oc).wrapping_add(x >> 1);
@@ -675,7 +663,7 @@ pub fn run_interp(
                                 + info.tail_cost as u64
                                 + 2 * (x as i64 - y as i64 - 1 + result as i64) as u64;
                         }
-                        if steps.saturating_add(cost) <= limit {
+                        if !LIMITED || steps.saturating_add(cost) <= limit {
                             unsafe {
                                 let oc = mem.offset(idx + info.operand as isize);
                                 *oc = y.wrapping_sub(pairs);
@@ -701,7 +689,7 @@ pub fn run_interp(
                 if !fast {
                     // Fallback: raw body from pc=1.
                     steps = steps.saturating_add(op.w as u64);
-                    if steps > limit {
+                    if LIMITED && steps > limit {
                         steps = limit;
                         stop = StopReason::Limit;
                         break;
@@ -739,17 +727,13 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 let info = unsafe { prog.walk.get_unchecked(op.b as usize) };
                 let x = unsafe { *mem.offset(idx) };
                 if x == 0 {
                     let cost = op.w as u64;
-                    if steps.saturating_add(cost) <= limit {
+                    if !LIMITED || steps.saturating_add(cost) <= limit {
                         steps += cost;
                         pc += 1;
                         continue;
@@ -768,7 +752,7 @@ pub fn run_interp(
                         completed = true;
                         break;
                     }
-                    if cost.saturating_add(info.max_steps) > limit.saturating_sub(steps) {
+                    if LIMITED && cost.saturating_add(info.max_steps) > limit.saturating_sub(steps) {
                         break;
                     }
                     let lo = cur + info.low as isize;
@@ -822,7 +806,7 @@ pub fn run_interp(
                 // Partial: apply already-accounted cost, then fall back to raw body
                 // starting from the current pointer position.
                 steps = steps.saturating_add(cost);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -876,12 +860,8 @@ pub fn run_interp(
                     tape_fail_at!(idx.min(didx), idx.max(didx));
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 let da = addr + d as i64;
                 if da < min_addr {
                     min_addr = da;
@@ -892,7 +872,7 @@ pub fn run_interp(
                 let x = unsafe { *mem.offset(idx) };
                 if x == 0 {
                     let cost = op.w as u64;
-                    if steps.saturating_add(cost) <= limit {
+                    if !LIMITED || steps.saturating_add(cost) <= limit {
                         steps += cost;
                         pc += 1;
                     } else {
@@ -903,7 +883,7 @@ pub fn run_interp(
                 } else {
                     let y = unsafe { *mem.offset(didx) };
                     let cost = op.w as u64 + 3 + 2 * x as u64 + 2 * y as u64 + 2 * d.unsigned_abs() as u64;
-                    if steps.saturating_add(cost) <= limit {
+                    if !LIMITED || steps.saturating_add(cost) <= limit {
                         unsafe {
                             *mem.offset(idx) = 0;
                             *mem.offset(didx) = 0;
@@ -924,13 +904,84 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 let x = unsafe { *mem.offset(idx) };
+                if let Some(kr) = kernels {
+                    let aux = op.aux as usize;
+                    if aux < kr.supported.len() && kr.supported[aux] {
+                        if x == 0 {
+                            steps += op.w as u64;
+                            pc = op.b as usize;
+                            continue;
+                        }
+                        let shape = unsafe { prog.cache.get_unchecked(aux) };
+                        let lo = idx + shape.low as isize;
+                        let hi = idx + shape.high as isize;
+                        if (lo as usize) >= cap as usize || (hi as usize) >= cap as usize {
+                            tape_fail_at!(lo, hi);
+                        }
+                        let mut input: u64 = 0;
+                        unsafe {
+                            for j in 0..shape.count as usize {
+                                input = (input << 8)
+                                    | *mem.offset(idx + shape.offsets[j] as isize) as u64;
+                            }
+                        }
+                        let h = input
+                            .wrapping_add(aux as u64)
+                            .wrapping_mul(0x9e3779b97f4a7c15);
+                        let ci = (h >> (64 - CACHE_BITS)) as usize;
+                        let e = cache[ci];
+                        if e.shape == aux as u32 && e.input == input {
+                            let mut output = e.output;
+                            unsafe {
+                                for j in (0..shape.count as usize).rev() {
+                                    *mem.offset(idx + shape.offsets[j] as isize) =
+                                        output as u8;
+                                    output >>= 8;
+                                }
+                            }
+                            min_addr = min_addr.min(addr + shape.low as i64);
+                            max_addr = max_addr.max(addr + shape.high as i64);
+                            steps += e.steps;
+                            pc = op.b as usize;
+                            continue;
+                        }
+                        // Cache miss: run the loop iterations natively.
+                        let start = steps;
+                        let mut kctx = KernelCtx {
+                            origin_ptr: mem,
+                            steps,
+                            dispatched,
+                            min_addr,
+                            max_addr,
+                        };
+                        unsafe {
+                            kr.call(&mut kctx, aux as i32, addr, op.w as u64);
+                        }
+                        steps = kctx.steps;
+                        dispatched = kctx.dispatched;
+                        min_addr = kctx.min_addr;
+                        max_addr = kctx.max_addr;
+                        let mut output: u64 = 0;
+                        unsafe {
+                            for j in 0..shape.count as usize {
+                                output = (output << 8)
+                                    | *mem.offset(idx + shape.offsets[j] as isize) as u64;
+                            }
+                        }
+                        cache[ci] = CacheEntry {
+                            shape: aux as u32,
+                            pad: 0,
+                            input,
+                            output,
+                            steps: steps - start,
+                        };
+                        pc = op.b as usize;
+                        continue;
+                    }
+                }
                 if pending_exit == usize::MAX && x != 0 {
                     let shape = unsafe { prog.cache.get_unchecked(op.aux as usize) };
                     let lo = idx + shape.low as isize;
@@ -951,9 +1002,9 @@ pub fn run_interp(
                             .wrapping_mul(0x9e3779b97f4a7c15);
                         let ci = (h >> (64 - CACHE_BITS)) as usize;
                         let e = cache[ci];
-                        if e.shape == op.aux && e.input == input {
+                        if e.shape == op.aux as u32 && e.input == input {
                             let cost = e.steps;
-                            if steps.saturating_add(cost) <= limit {
+                            if !LIMITED || steps.saturating_add(cost) <= limit {
                                 let mut output = e.output;
                                 unsafe {
                                     for j in (0..shape.count as usize).rev() {
@@ -962,12 +1013,8 @@ pub fn run_interp(
                                         output >>= 8;
                                     }
                                 }
-                                if (addr + shape.low as i64) < min_addr {
-                                    min_addr = addr + shape.low as i64;
-                                }
-                                if (addr + shape.high as i64) > max_addr {
-                                    max_addr = addr + shape.high as i64;
-                                }
+                                min_addr = min_addr.min(addr + shape.low as i64);
+                                max_addr = max_addr.max(addr + shape.high as i64);
                                 steps += cost;
                                 pc = op.b as usize;
                                 continue;
@@ -981,7 +1028,7 @@ pub fn run_interp(
                     }
                 }
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -998,12 +1045,8 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 {
                     let shape = unsafe { prog.cache.get_unchecked(op.aux as usize) };
                     let lo = idx + shape.low as isize;
@@ -1014,7 +1057,7 @@ pub fn run_interp(
                 }
                 let z = unsafe { *mem.offset(idx) == 0 };
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -1036,7 +1079,8 @@ pub fn run_interp(
                             .wrapping_mul(0x9e3779b97f4a7c15);
                         let ci = (h >> (64 - CACHE_BITS)) as usize;
                         cache[ci] = CacheEntry {
-                            shape: pending_shape,
+                            shape: pending_shape as u32,
+                            pad: 0,
                             input: pending_input,
                             output,
                             steps: steps - pending_start,
@@ -1052,15 +1096,11 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 let z = unsafe { *mem.offset(idx) == 0 };
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -1077,15 +1117,11 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 let nz = unsafe { *mem.offset(idx) != 0 };
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -1102,17 +1138,13 @@ pub fn run_interp(
                     tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
-                if addr < min_addr {
-                    min_addr = addr;
-                }
-                if addr > max_addr {
-                    max_addr = addr;
-                }
+                min_addr = min_addr.min(addr);
+                max_addr = max_addr.max(addr);
                 unsafe {
                     *mem.offset(idx) = op.b as u8;
                 }
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;
@@ -1121,7 +1153,7 @@ pub fn run_interp(
             }
             OP_NOP => {
                 steps = steps.saturating_add(op.w as u64);
-                if steps > limit {
+                if LIMITED && steps > limit {
                     steps = limit;
                     stop = StopReason::Limit;
                     break;

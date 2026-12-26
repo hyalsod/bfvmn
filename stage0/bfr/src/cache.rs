@@ -7,15 +7,16 @@
 //!
 //! File layout (little-endian):
 //!   0..8    magic "BFRCACHE"
-//!   8..12   version (currently 5)
+//!   8..12   version (currently 6)
 //!   12..16  flags (bit 0 fold, bit 1 optimize)
 //!   16..40  hash[0..3] (hash + length)
 //!   40..72  payload_raw, payload_len, native_raw, native_len (u64 each)
 //!   72..    LZ4-compressed IR payload, then LZ4-compressed native code
 //!
 //! The IR payload is a serialization of `Program`: parse info, optimized ops,
-//! and the linear/byte/walk/cache loop side tables. Both payloads use
-//! `lz4_flex` block compression; a zero raw length means an empty block.
+//! and the linear/byte/walk/cache loop side tables. The native payload starts
+//! with a kind byte (0 = x86 JIT code, 2 = LLVM loop kernels). Both payloads
+//! use `lz4_flex` block compression; a zero raw length means an empty block.
 //! `read_cache` validates lengths, decompresses and decodes, returning `None`
 //! on any inconsistency so corrupt files never abort a run. Writes overwrite
 //! in place first because renaming over an existing file can fail on Windows;
@@ -27,7 +28,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"BFRCACHE";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const HEADER_LEN: usize = 72;
 const FLAG_FOLD: u32 = 1;
 const FLAG_OPT: u32 = 2;

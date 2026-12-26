@@ -158,9 +158,10 @@ Backends:
 
 - `--interp` / `--backend interp`: optimizing interpreter (default).
 - `--jit` / `--fast` / `--backend jit`: x86-64 JIT backend.
-- `--aot` / `--backend aot`: AOT backend. It reuses JIT code generation and stores
-  native code in the cache. Unsupported or very large programs fall back to the
-  optimizing interpreter.
+- `--aot` / `--backend aot`: AOT backend. When `clang` is available it compiles
+  hot cache-loop shapes to native kernels with LLVM and stores them in the cache;
+  otherwise it uses the x86-64 JIT emitter. Unsupported or very large programs
+  fall back to the optimizing interpreter.
 
 The `.bfr_cache` file stores the optimized IR and optional native code with LZ4
 block compression, keyed by the source content hash and fold/optimize flags.

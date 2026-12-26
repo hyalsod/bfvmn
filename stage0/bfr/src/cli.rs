@@ -28,6 +28,7 @@ pub struct Config {
     pub no_cache: bool,
     pub backend: Backend,
     pub quiet: bool,
+    pub debug: bool,
     pub stats_json: bool,
     pub check_only: bool,
     pub linux_syscalls: bool,
@@ -59,6 +60,7 @@ impl Default for Config {
             no_cache: false,
             backend: Backend::Auto,
             quiet: false,
+            debug: false,
             stats_json: false,
             check_only: false,
             linux_syscalls: false,
@@ -110,6 +112,7 @@ Options:\n\
       --trace-syscalls    trace syscall requests/replies on stderr\n\
       --stats-json        print statistics as JSON on stderr\n\
       --quiet             suppress human-readable statistics\n\
+      --debug             print load/backend/AOT progress to stderr\n\
       --check             parse and validate only\n\
   -h, --help              show this help\n\
 \n\
@@ -210,6 +213,11 @@ pub fn parse_args(args: &[String]) -> Config {
         }
         if arg == "--quiet" {
             cfg.quiet = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--debug" {
+            cfg.debug = true;
             i += 1;
             continue;
         }

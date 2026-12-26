@@ -144,8 +144,9 @@ python compiler.py examples/md5.c -o build/md5.bfc
 
 - `--interp` / `--backend interp`：优化解释器（默认）。
 - `--jit` / `--fast` / `--backend jit`：x86-64 JIT 后端。
-- `--aot` / `--backend aot`：AOT 后端，复用 JIT 代码生成并把原生代码写入缓存。
-  不支持或过大的程序自动回退到优化解释器。
+- `--aot` / `--backend aot`：AOT 后端。存在 `clang` 时用 LLVM 把热点缓存循环形状
+  编译为原生内核并写入缓存；否则使用 x86-64 JIT 生成器。不支持或过大的程序自动
+  回退到优化解释器。
 
 `.bfr_cache` 用 LZ4 块压缩保存优化 IR 和可选原生代码，并以源文件内容哈希与折叠 /
 优化选项校验；不匹配或损坏的缓存会被忽略并重建。全部选项、缓存格式、热力图和

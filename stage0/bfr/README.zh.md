@@ -4,7 +4,8 @@
 
 `bfr` 是 stage0 的 Brainfuck 执行器，使用 Rust 2024 edition 实现。它读取未压缩的
 `.bf` 文本或压缩的 `.bfc` 文件，进行折叠和优化，再用优化解释器、x86-64 JIT 或
-AOT 缓存后端执行，同时提供热力图和 Linux RV32 系统调用传输。
+AOT 后端（有 clang 时使用 LLVM 编译的循环内核）执行，同时提供热力图和 Linux RV32
+系统调用传输。
 
 ## 构建与运行
 
@@ -49,6 +50,7 @@ printf 'abc' | ./target/release/bfr ../../build/md5.bf
 | `--heatmap-region-data FILE` | 每区域计数 TSV（与 `--heatmap-region-map` 同时使用） |
 | `--stats-json` | 在 stderr 输出 JSON 统计 |
 | `--quiet` | 不输出人类可读统计 |
+| `--debug` | 在 stderr 输出加载 / 后端 / AOT 进度（设置 `BFR_DEBUG` 亦可启用） |
 | `--check` | 只解析和校验 |
 
 退出码：`0` 正常（或客体退出状态），`1` 运行时 / IO / 磁带错误，`2` 解析或损坏
@@ -64,8 +66,8 @@ printf 'abc' | ./target/release/bfr ../../build/md5.bf
    括号匹配。支持任意大的文件，不把源文本整体留在内存。
 3. **优化**（`optimizer.rs`）：生成优化 IR 与循环侧表（`--no-opt` 跳过）。优化后
    的程序保留原始命令权重，因此步数与折叠后的程序一致。
-4. **执行**：`interp.rs`、`jit.rs`、`heat.rs` 分别提供解释器、原生代码和追踪 /
-   热力图后端；`cache.rs` 负责 `.bfr_cache` 读写。
+4. **执行**：`interp.rs`、`jit.rs`、`llvm.rs`、`heat.rs` 分别提供解释器、原生代码和
+   追踪 / 热力图后端；`cache.rs` 负责 `.bfr_cache` 读写。
 
 ## 优化内容
 
@@ -85,20 +87,29 @@ printf 'abc' | ./target/release/bfr ../../build/md5.bf
 ## 后端与缓存
 
 - **解释器**（默认）：直接派发优化 IR。热路径使用原始指针和循环闭式快路径；
-  循环结果缓存减少重复派发。
+  循环结果缓存减少重复派发。派发循环对不限步数（`--max-steps 0`）有单独特化，
+  每个操作都不再做步数上限检查。
 - **JIT**（`--jit` / `--fast`）：`jit.rs` 把支持的 IR（`Add`、`Move`、`Out`、
   `In`、`Clear`、`Linear`、`IfClear`、`Set`、`JZ`、`JNZ`、`CacheJZ`、`CacheJNZ`、
   `Nop`）编译为位置无关的 x86-64 机器码。I/O 与磁带扩容通过 `JitCtx` 中的函数
   指针调用。含不支持操作（`Scan`、`Byte`、`Walk`）或代码体积超限的程序回退到
   解释器（统计中 `jit_code_bytes=0`）。
-- **AOT**（`--aot`）：复用 JIT 代码生成。首次运行时编译原生代码，并连同优化 IR
-  写入 `.bfr_cache`；后续运行直接加载执行。原生代码只使用相对跳转和通过上下文的
-  间接调用，可跨进程复用；不需要单独的编译 / 运行镜像步骤。
-- **缓存**（`cache.rs`）：魔数 `BFRCACHE`，版本 5，72 字节头，包含版本、标志、
+- **AOT**（`--aot`）：存在 `clang` 工具链时使用 `llvm.rs` 的 LLVM 内核后端。查找
+  顺序为 `BFR_CLANG`、`CLANG`、`PATH` 上的 `clang`、Windows 上
+  `%LOCALAPPDATA%/Android/Sdk/ndk` 下的 NDK，以及常见的 LLVM 安装目录。
+  `llvm.rs` 按形状（相对操作和权重完全相同的循环体）对 `CACHE_JZ`/`CACHE_JNZ`
+  循环分组，为每个支持的形状生成一个函数，以 `-O2` 编译为目标文件，并提取无重定位
+  的 `.text` 代码及其符号偏移，连同优化 IR 一起存入 `.bfr_cache`。运行时由解释器
+  处理循环缓存探测与命中；对支持的形状未命中时调用原生内核在磁带上执行剩余循环
+  迭代，再把结果写入循环缓存。没有 clang、编译失败或没有支持的形状时，`--aot`
+  回退到 x86 JIT 生成器，再回退到解释器。`--debug`（或 `BFR_DEBUG`）会输出缓存
+  命中 / 未命中、clang 查找、形状分析、编译耗时与内核调用次数。
+- **缓存**（`cache.rs`）：魔数 `BFRCACHE`，版本 6，72 字节头，包含版本、标志、
   128 位内容哈希加 64 位文件长度（共 192 位）、IR 与原生代码的未压缩 / 压缩长度。
-  IR 与原生代码分别用 LZ4 块压缩。候选路径依次为：源文件旁、当前目录、Windows
-  上的 `%USERPROFILE%\AppData\LocalLow\bfr\cache\<hash[0]>.bfr_cache`。不匹配或
-  损坏的缓存会被忽略并重建。
+  IR 与原生代码分别用 LZ4 块压缩；原生负载以一个种类字节开头（`0` = x86 JIT
+  代码，`2` = LLVM 循环内核）。候选路径依次为：源文件旁、当前目录、Windows 上的
+  `%USERPROFILE%\AppData\LocalLowfr\cache\<hash[0]>.bfr_cache`。不匹配或损坏的
+  缓存会被忽略并重建。
 
 缓存以源文件内容哈希与折叠 / 优化选项为键，所以修改程序或选项会触发重建，不会
 加载过期结果。
@@ -134,12 +145,15 @@ dup / fcntl、stat/getdents64、退出以及 socket（socketpair、TCP/UDP、sen
 启用 `--quiet` 也输出。JIT/AOT 通过上下文辅助函数调用同一引擎。支持的调用清单与
 协议细节见 [../../SYSCALLS.zh.md](../../SYSCALLS.zh.md)。
 
-## 关于 LLVM
+## LLVM 后端
 
-项目不把 LLVM 作为默认依赖：构建环境不保证存在 LLVM/clang/llc；而且热力图要求
-保留原始 BF 指令到机器码的精确映射，LLVM 优化会合并或消除指令，需要额外维护调试
-位置与计数插桩，成本高且容易破坏统计一致性。项目使用自带的轻量 x86-64 代码生成
-器，生成位置无关、可缓存的原生代码，同时保留追踪后端作为热力图的精确路径。
+LLVM 是 `--aot` 的可选运行时工具链，不是构建依赖：`cargo build` 从不调用 LLVM。
+`--aot` 在没有已缓存原生代码时由 `llvm.rs` 查找 clang，把支持的缓存循环形状转换为
+文本 LLVM IR，用 `clang -O2` 编译成目标文件。只有当 `.text` 段不含重定位时才提取
+机器码，并把内核代码存入 `.bfr_cache`。缺少 clang、编译失败或程序没有支持的缓存
+循环形状时，`--aot` 回退到 `jit.rs` 自带的 x86-64 生成器，再回退到解释器。热力图
+不走这些原生路径：`--heatmap*` 使用 `heat.rs` 的追踪后端，保留原始 BF 指令到计数
+的精确映射。
 
 ## 源码结构
 
@@ -153,6 +167,7 @@ dup / fcntl、stat/getdents64、退出以及 socket（socketpair、TCP/UDP、sen
 | `src/optimizer.rs` | 优化 pass、循环分类、IR 发射 |
 | `src/interp.rs` | 优化解释器与循环结果缓存 |
 | `src/jit.rs` | x86-64 JIT/AOT 代码生成与执行 |
+| `src/llvm.rs` | LLVM 循环内核 AOT 后端：形状分析、IR 生成、调用 clang、目标文件提取 |
 | `src/cache.rs` | `.bfr_cache` 序列化与校验 |
 | `src/heat.rs` | 热力图统计、追踪执行、BMP/TSV 输出 |
 | `src/syscall.rs` | Linux 系统调用接口 |

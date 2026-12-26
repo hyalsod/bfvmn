@@ -24,11 +24,14 @@ printf 'abc' | .\build\bfr.exe --linux-syscalls examples/md5.bfc
 | Ops dispatched at runtime | 58,125,989 |
 | BF steps | 82,453,992,498 |
 | Output | `900150983cd24fb0d6963f7d28e17f72` (33 bytes with newline) |
-| Run time | 0.25–0.27 s |
-| Total without cache | 1.47–1.51 s (parse 0.38 s, optimize 0.76–0.82 s) |
-| Total with cache | 0.31 s (cache load 0.06 s) |
-| `.bfr_cache` size | 11,261,032 bytes |
-| Throughput (`steps / run_seconds`) | about 305–327 G steps/s |
+| Run time, interpreter | 0.22–0.24 s |
+| Run time, `--aot` with LLVM kernels | 0.20–0.25 s |
+| Total without cache, interpreter | 1.45 s (parse 0.38 s, optimize 0.81 s) |
+| Total without cache, `--aot` | 2.12 s (adds about 0.7 s for LLVM kernel compilation) |
+| Total with cache, interpreter | 0.28–0.29 s (cache load 0.056 s) |
+| Total with cache, `--aot` | 0.26–0.30 s (cache load 0.054 s) |
+| `.bfr_cache` size | 11,267,876 bytes (includes 28,823 bytes of LLVM kernel code) |
+| Throughput (`steps / run_seconds`) | about 370–400 G steps/s |
 
 The columns trace the same program through successive forms: the decoded text
 has 143M BF commands; folding merges runs into 30M ops; optimization reduces
@@ -36,10 +39,17 @@ the executed IR to 7M ops; at runtime 58M optimized ops are dispatched because
 some ops are revisited by loops. Step counts always use original BF character
 weights, so they stay comparable across folding and optimization.
 
-The `.bfr_cache` file stores the optimized IR and loop side tables with LZ4
-block compression. Loading it skips parsing and optimization, which dominate
-total startup time when the cache is absent. The cache is 11.3 MB for this
-program; the compressed `.bfc` input is 323 KB.
+The `.bfr_cache` file stores the optimized IR, loop side tables and the native
+kernel blob with LZ4 block compression. Loading it skips parsing and
+optimization, which dominate total startup time when the cache is absent. The
+first `--aot` run also invokes `clang` once to compile 68 supported cache-loop
+shapes (28,823 bytes of machine code) and takes about 2.5 s including the cache
+write; later runs load the blob and use it directly. The cache is 11.3 MB for
+this program; the compressed `.bfc` input is 323 KB.
+
+In `--aot` mode the interpreter still probes the loop cache and handles hits;
+native kernels run the loop iterations on cache misses, so the reported
+`dispatched_ops` count remains the same 58,125,989 optimized operations.
 
 ## 2. Folding and optimization
 
