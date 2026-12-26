@@ -1,0 +1,4 @@
+flatten: base=0x80000000 image=841,356 bytes sections=13 time=0.00s
+RV32Compiler init: time=10.12s words=182,903 read_masks=229,167 memory_values=229,167 tracemalloc_cur=112.4MB peak=115.2MB
+build_blocks: time=1.24s blocks=48,250 tracemalloc_cur=125.4MB peak=131.9MB
+gen(): skipped (unsupported CSR/atomic/privileged instructions; estimated BF size is tens of GB)

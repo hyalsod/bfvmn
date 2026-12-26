@@ -1,0 +1,329 @@
+{
+  "file": "examples\\linux_kernel\\build\\phase0\\vmlinux.console",
+  "entry": 2147483648,
+  "elf_sections": {
+    ".head.text": {
+      "size": 396,
+      "addr": 2147483648,
+      "flags": 6,
+      "nobits": false
+    },
+    ".text": {
+      "size": 838276,
+      "addr": 2147487744,
+      "flags": 6,
+      "nobits": false
+    },
+    ".init.text": {
+      "size": 78596,
+      "addr": 2148326080,
+      "flags": 6,
+      "nobits": false
+    },
+    ".init.data": {
+      "size": 22308,
+      "addr": 2148404736,
+      "flags": 3,
+      "nobits": false
+    },
+    ".alternative": {
+      "size": 32,
+      "addr": 2148429824,
+      "flags": 2,
+      "nobits": false
+    },
+    ".rodata": {
+      "size": 89576,
+      "addr": 2148429888,
+      "flags": 3,
+      "nobits": false
+    },
+    "__param": {
+      "size": 480,
+      "addr": 2148519464,
+      "flags": 2,
+      "nobits": false
+    },
+    ".notes": {
+      "size": 84,
+      "addr": 2148519944,
+      "flags": 2,
+      "nobits": false
+    },
+    ".srodata": {
+      "size": 304,
+      "addr": 2148520064,
+      "flags": 2,
+      "nobits": false
+    },
+    ".data": {
+      "size": 53952,
+      "addr": 2148524032,
+      "flags": 3,
+      "nobits": false
+    },
+    ".sdata": {
+      "size": 764,
+      "addr": 2148577984,
+      "flags": 3,
+      "nobits": false
+    },
+    ".sbss": {
+      "size": 1269,
+      "addr": 2148581376,
+      "flags": 3,
+      "nobits": true
+    },
+    ".bss": {
+      "size": 29104,
+      "addr": 2148585472,
+      "flags": 3,
+      "nobits": true
+    }
+  },
+  "image_span": 1130928,
+  "exec_section_bytes": 917268,
+  "instructions": 229302,
+  "data_words_in_exec_sections": 15,
+  "categories": {
+    "control": 52247,
+    "unknown": 15,
+    "system": 171,
+    "base": 96778,
+    "csr": 1098,
+    "fence": 193,
+    "store": 31800,
+    "load": 45174,
+    "atomic": 830,
+    "muldiv": 1011
+  },
+  "mnemonics": {
+    "addi": 64279,
+    "lw": 42617,
+    "sw": 30138,
+    "jal": 23113,
+    "beq": 9733,
+    "bne": 7867,
+    "jalr": 6327,
+    "auipc": 6035,
+    "add": 5558,
+    "andi": 4361,
+    "slli": 3201,
+    "lui": 3127,
+    "srli/srai": 2179,
+    "lbu": 2091,
+    "sub": 1991,
+    "bgeu": 1662,
+    "sb": 1478,
+    "bltu": 1313,
+    "or": 1188,
+    "and": 1187,
+    "blt": 1138,
+    "bge": 1094,
+    "sltu": 858,
+    "mul": 605,
+    "ori": 550,
+    "xor": 542,
+    "csrrci": 471,
+    "sltiu": 425,
+    "srai": 391,
+    "xori": 385,
+    "csrrs": 366,
+    "sll": 322,
+    "lhu": 316,
+    "amoadd.w": 261,
+    "csrrsi": 224,
+    "sh": 184,
+    "fence": 184,
+    "ebreak": 167,
+    "srl": 142,
+    "amoor.w": 139,
+    "mulhu": 137,
+    "divu": 124,
+    "amoand.w": 114,
+    "lh": 103,
+    "div": 92,
+    "amoadd.w.aqrl": 90,
+    "lr.w": 78,
+    "sc.w.rl": 54,
+    "lb": 47,
+    "slti": 29,
+    "remu": 26,
+    "sc.w": 25,
+    "amoand.w.aqrl": 21,
+    "csrrw": 20,
+    "amoor.w.aqrl": 20,
+    "amoswap.w.aqrl": 19,
+    "rem": 16,
+    "sra": 16,
+    "slt": 12,
+    "csrrc": 11,
+    "unknown?00": 10,
+    "fence.i": 9,
+    "mulh": 8,
+    "amoor.w.aq": 8,
+    "csrrwi": 6,
+    "wfi": 3,
+    "mulhsu": 3,
+    "unknown?52": 2,
+    "unknown?30": 1,
+    "unknown?02": 1,
+    "unknown?56": 1,
+    "amoxor.w.rl": 1,
+    "mret": 1
+  },
+  "csr_counts": {
+    "mstatus": 1043,
+    "mscratch": 7,
+    "mie": 7,
+    "0x350": 7,
+    "0x351": 6,
+    "mtvec": 3,
+    "mvendorid": 3,
+    "marchid": 3,
+    "mimpid": 2,
+    "0x30a": 2,
+    "0x314": 2,
+    "0x9c4": 2,
+    "mepc": 2,
+    "mip": 1,
+    "0x3b0": 1,
+    "0x3a0": 1,
+    "mhartid": 1,
+    "0xfb0": 1,
+    "0x35c": 1,
+    "0x015": 1,
+    "mtval": 1,
+    "mcause": 1
+  },
+  "special": {
+    "csrrci": 471,
+    "csrrs": 366,
+    "amoadd.w": 261,
+    "csrrsi": 224,
+    "fence": 184,
+    "ebreak": 167,
+    "amoor.w": 139,
+    "amoand.w": 114,
+    "amoadd.w.aqrl": 90,
+    "lr.w": 78,
+    "sc.w.rl": 54,
+    "sc.w": 25,
+    "amoand.w.aqrl": 21,
+    "csrrw": 20,
+    "amoor.w.aqrl": 20,
+    "amoswap.w.aqrl": 19,
+    "csrrc": 11,
+    "fence.i": 9,
+    "amoor.w.aq": 8,
+    "csrrwi": 6,
+    "wfi": 3,
+    "amoxor.w.rl": 1,
+    "mret": 1
+  },
+  "unsupported_by_stage2": {
+    "csr": 1098,
+    "atomic": 830,
+    "system_privileged": 4,
+    "fence_i": 9,
+    "ecall": 0,
+    "ebreak": 167
+  },
+  "mem_base": {
+    "other": 24983,
+    "sp": 41348,
+    "s0/fp": 10024,
+    "gp": 619
+  },
+  "basic_blocks": 60559,
+  "stage2_blocks_upper_bound": 135030,
+  "block_size": {
+    "min": 1,
+    "max": 1885,
+    "avg": 3.79,
+    "blocks_1_insn": 13696,
+    "blocks_le_4": 45345
+  },
+  "top_functions": [
+    {
+      "name": "blake2s_compress_generic",
+      "size": 7860
+    },
+    {
+      "name": "blake2s_compress",
+      "size": 7860
+    },
+    {
+      "name": "copy_process",
+      "size": 3372
+    },
+    {
+      "name": "free_area_init",
+      "size": 2964
+    },
+    {
+      "name": "__regmap_init",
+      "size": 2872
+    },
+    {
+      "name": "serial8250_config_port",
+      "size": 2532
+    },
+    {
+      "name": "load_elf_fdpic_binary",
+      "size": 2348
+    },
+    {
+      "name": "shrink_node",
+      "size": 2316
+    },
+    {
+      "name": "do_mmap",
+      "size": 2256
+    },
+    {
+      "name": "load_flat_binary",
+      "size": 2248
+    },
+    {
+      "name": "path_openat",
+      "size": 2132
+    },
+    {
+      "name": "n_tty_receive_buf_standard",
+      "size": 2100
+    },
+    {
+      "name": "imsic_setup_state",
+      "size": 2080
+    },
+    {
+      "name": "balance_dirty_pages_ratelimited_flags",
+      "size": 1976
+    },
+    {
+      "name": "__se_sys_ioctl",
+      "size": 1912
+    },
+    {
+      "name": "___se_sys_ioctl",
+      "size": 1912
+    },
+    {
+      "name": "timekeeping_advance",
+      "size": 1900
+    },
+    {
+      "name": "tty_ioctl",
+      "size": 1876
+    },
+    {
+      "name": "shrink_folio_list",
+      "size": 1824
+    },
+    {
+      "name": "ptrace_request",
+      "size": 1804
+    }
+  ]
+}

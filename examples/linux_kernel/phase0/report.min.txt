@@ -1,0 +1,138 @@
+file: examples\linux_kernel\build\phase0\vmlinux.min
+entry: 0x80000000
+image span: 863,728 bytes
+executable bytes: 731,612
+instructions: 182,888 (data words in exec sections: 15)
+static basic blocks: 48,250 (avg 3.79, 1-insn 11,124; stage2 upper bound 108,481)
+sections:
+  .head.text                     396 @ 0x80000000 PROGBITS
+  .text                      668,476 @ 0x80001000 PROGBITS
+  .init.text                  62,740 @ 0x800a4340 PROGBITS
+  .init.data                  19,788 @ 0x800b3880 PROGBITS
+  .alternative                    32 @ 0x800b9000 PROGBITS
+  .rodata                     39,328 @ 0x800b9040 PROGBITS
+  __param                        340 @ 0x800c29e0 PROGBITS
+  .notes                          84 @ 0x800c2b34 PROGBITS
+  .srodata                       280 @ 0x800c2bc0 PROGBITS
+  .data                       41,984 @ 0x800c3000 PROGBITS
+  .sdata                         652 @ 0x800cd400 PROGBITS
+  .sbss                        1,173 @ 0x800ce000 NOBITS
+  .bss                        15,856 @ 0x800cf000 NOBITS
+categories:
+  base           76,556
+  control        41,342
+  load           36,236
+  store          26,119
+  csr               897
+  muldiv            789
+  atomic            671
+  system            157
+  fence             121
+  unknown            15
+top mnemonics:
+  addi               50,493
+  lw                 34,546
+  sw                 24,949
+  jal                17,691
+  beq                 7,624
+  bne                 6,423
+  jalr                5,125
+  add                 4,774
+  auipc               3,679
+  andi                3,595
+  slli                2,705
+  lui                 2,560
+  srli/srai           1,894
+  sub                 1,697
+  bgeu                1,414
+  lbu                 1,413
+  bltu                1,124
+  sb                  1,048
+  and                 1,014
+  blt                 1,012
+  or                    985
+  bge                   929
+  sltu                  735
+  xor                   510
+  mul                   488
+special instructions:
+  csrrci                    375
+  csrrs                     290
+  amoadd.w                  239
+  csrrsi                    195
+  ebreak                    153
+  fence                     112
+  amoor.w                   100
+  amoand.w                   83
+  amoadd.w.aqrl              77
+  lr.w                       56
+  sc.w.rl                    35
+  sc.w                       22
+  csrrw                      20
+  amoand.w.aqrl              20
+  amoor.w.aqrl               16
+  amoswap.w.aqrl             14
+  csrrc                      11
+  fence.i                     9
+  amoor.w.aq                  8
+  csrrwi                      6
+  wfi                         3
+  amoxor.w.rl                 1
+  mret                        1
+CSR accesses:
+  mstatus               842
+  mscratch                7
+  mie                     7
+  0x350                   7
+  0x351                   6
+  mtvec                   3
+  mvendorid               3
+  marchid                 3
+  mimpid                  2
+  0x30a                   2
+  0x314                   2
+  0x9c4                   2
+  mepc                    2
+  mip                     1
+  0x3b0                   1
+  0x3a0                   1
+  mhartid                 1
+  0xfb0                   1
+  0x35c                   1
+  0x015                   1
+  mtval                   1
+  mcause                  1
+unsupported by current stage2:
+  csr                       897
+  atomic                    671
+  system_privileged           4
+  fence_i                     9
+  ecall                       0
+  ebreak                    153
+load/store base registers:
+  other          20,501
+  sp             33,420
+  s0/fp           7,664
+  gp                770
+top functions by size:
+     7,860 blake2s_compress_generic
+     7,860 blake2s_compress
+     3,368 copy_process
+     2,464 free_area_init
+     2,320 load_elf_fdpic_binary
+     2,316 shrink_node
+     2,160 do_mmap
+     2,132 path_openat
+     1,972 balance_dirty_pages_ratelimited_flags
+     1,912 __se_sys_ioctl
+     1,912 ___se_sys_ioctl
+     1,824 shrink_folio_list
+     1,816 timekeeping_advance
+     1,804 ptrace_request
+     1,800 load_flat_binary
+     1,784 mas_spanning_rebalance
+     1,720 path_mount
+     1,704 imsic_setup_state
+     1,628 wait_consider_task
+     1,576 __alloc_pages_noprof
+json written: examples\linux_kernel\phase0\report.min.json

@@ -1,0 +1,24 @@
+From: bfvmn linux_kernel port
+Subject: [PATCH] binfmt_flat: use 4-byte data alignment on RISC-V
+
+RISC-V nommu Linux has no elf2flt in mainline; static PIE binaries keep
+their RW segment at a 4-byte aligned (but not 0x20 aligned) virtual address.
+Aligning the flat data start to 0x20 shifts the data segment relative to
+text and breaks PC-relative references in static PIE code.  Use the ELF's
+natural 4-byte alignment on RISC-V so the flat layout preserves the ELF
+virtual addresses.
+
+--- a/fs/binfmt_flat.c
++++ b/fs/binfmt_flat.c
+@@ -56,7 +56,11 @@
+  * used in producing FLAT files, and because it seems to be large
+  * enough to make all the gcc alignment related tests happy.
+  */
++#ifdef CONFIG_RISCV
++#define FLAT_DATA_ALIGN	(0x4)
++#else
+ #define FLAT_DATA_ALIGN	(0x20)
++#endif
+ 
+ /*
+  * User data (stack) also needs to be aligned.
