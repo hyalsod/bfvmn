@@ -34,7 +34,7 @@ class ArrayTest(unittest.TestCase):
             path = Path(td)
             program, dump = path / 'program.bf', path / 'tape.bin'
             program.write_text(translate(source_s1), encoding='ascii')
-            subprocess.run([ROOT / 'build/bf_run.exe', '--quiet', '--dump-tape', dump,
+            subprocess.run([ROOT / 'build/bfr.exe', '--quiet', '--dump-tape', dump,
                             '--max-steps', '100000000000', program], check=True, timeout=90)
             data = dump.read_bytes()
             for cell in [*range(32), *(c.ram.cell(i) for i in range(c.ram.nwords))]:

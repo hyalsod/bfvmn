@@ -38,7 +38,7 @@ compiler.py            端到端 CLI，产出可运行 .bf
 
 | 目标 | 状态 | 证据 |
 | --- | --- | --- |
-| stage0 = 标准 BF | ✅ | `stage0/bf_run.c`（折叠优化，步数与 `--no-fold` 逐位一致） |
+| stage0 = 标准 BF | ✅ | `stage0/bfr`（折叠优化，步数与 `--no-fold` 逐位一致） |
 | stage1 = 三磁带 32 位 BF + 4×8bit 字节通道 | ✅ | `stage1/SPEC.md`；通道是内部表示 |
 | 中间 stage | ✅ | `stage2/`（RV32I 汇编 + 编译到 stage1） |
 | 倒数第二层 RV32I + M | ✅ | 含 load/store、分支、跳转、全部 M 指令、ecall |
@@ -67,7 +67,7 @@ stage1 polyfill 尚未实现 `g/h/i/n`、`M`、`p/P`（均显式报错）。
 
 | 组件 | 文件 | 行数 |
 | --- | --- | --- |
-| stage0 BF 解释器 | `stage0/bf_run.c` | 3455 |
+| stage0 BF 解释器 | `stage0/bfr` | Rust 工程（优化解释器 + JIT/AOT） |
 | RV32I 汇编器 + 链接器 | `stage2/rvasm.py` | 2863 |
 | RV32I → stage1 编译器 | `stage2/rv32i_to_s1.py` | 1323 |
 | RV32I 参考模拟器 | `stage2/rv32i_sim.py` | 326 |
@@ -82,7 +82,7 @@ stage1 polyfill 尚未实现 `g/h/i/n`、`M`、`p/P`（均显式报错）。
 
 ```powershell
 # 1) 构建 BF 解释器（只需一次）
-gcc -std=c99 -O3 -o build\bf_run.exe stage0\bf_run.c
+python stage0/build.py
 
 # 2) 全量测试（232 项，含 rvasm 38 项）
 python tests\run_all.py
@@ -92,5 +92,5 @@ python compiler.py examples\md5.c --run -o build\md5.bf
 'abc' | python compiler.py examples\md5.c --run
 ```
 
-`build/` 下已备好 `bf_run.exe`；`.bf`/`.bfc` 产物用上面的命令按需生成。
+`build/` 下已备好 `bfr.exe`；`.bf`/`.bfc` 产物用上面的命令按需生成。
 RISC-V 工具链在 `build/tc/x/`。

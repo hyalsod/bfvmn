@@ -147,7 +147,7 @@ def decode(blob: bytes) -> tuple[bytes, int]:
         raise ValueError(f"unsupported .bfc version {blob[3]}")
     want = struct.unpack_from("<Q", blob, 8)[0]
 
-    # 空程序是合法的：与 bf_run 一致，不解码数据段直接返回
+    # 空程序是合法的：与 bfr 一致，不解码数据段直接返回
     if want == 0:
         return b"", 0
 

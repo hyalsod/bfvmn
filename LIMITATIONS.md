@@ -10,7 +10,7 @@ C 源码 --gcc(riscv-none-elf-gcc 15.2.0, rv32i 或 rv32im)--> .s
        --stage2/rvasm.py--> 平坦镜像 + 符号表
        --stage2/rv32i_to_s1.py--> stage1 程序
        --stage1/s1_to_bf.py--> 标准 Brainfuck
-       --stage0/bf_run.c--> 真实执行
+       --stage0/bfr--> 真实执行
 ```
 
 ### 已验证的 C 程序
@@ -95,7 +95,7 @@ C 源码 --gcc(riscv-none-elf-gcc 15.2.0, rv32i 或 rv32im)--> .s
 
 ## 五、性能实测
 
-当前构建（`build/bf_run.exe`，折叠模式，本机）：
+当前构建（`build/bfr.exe`，折叠模式，本机）：
 
 | 项 | 数值 |
 | --- | --- |
@@ -107,7 +107,7 @@ C 源码 --gcc(riscv-none-elf-gcc 15.2.0, rv32i 或 rv32im)--> .s
 | MD5（`examples/md5.c`） | BF 93 MB，`abc` 输入 557.8 亿步，2.2 秒 |
 
 BF 产物约为 stage1 源码的 **190 倍** —— 每条 stage1 指令要展开成数十到数百条
-BF 字符，这也是 `bf_run` 折叠优化不可省略的原因。
+BF 字符，这也是 `bfr` 折叠优化不可省略的原因。
 
 BF 解释器速度：折叠模式约 300–400 亿步/秒（`dispatched_ops` 口径）。
 

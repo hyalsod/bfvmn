@@ -448,7 +448,7 @@ $address = Resolve-DnsName www.bearssl.org -Type A |
     Where-Object IPAddress | Select-Object -First 1 -ExpandProperty IPAddress
 Invoke-WebRequest https://letsencrypt.org/certs/isrgrootx1.der -OutFile build/isrgrootx1.der
 python examples/build_linux_https.py path/to/bearssl-0.6 www.bearssl.org $address build/isrgrootx1.der
-.\build\bf_run.exe --linux-syscalls --quiet build/https.bfc
+.\build\bfr.exe --linux-syscalls --quiet build/https.bfc
 ```
 
 可用 `--port` 和 `--path` 指定端口和请求路径。输出包含状态行、响应头和二进制正文。

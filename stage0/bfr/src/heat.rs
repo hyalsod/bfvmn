@@ -1,7 +1,7 @@
 //! 热力图统计与保持原始指令映射的追踪执行后端。
 //!
 //! 热力图模式下不运行会改变指令映射的优化 pass，而是直接解释折叠后的原始
-//! 操作，并用与 bf_run 相同的闭式展开（Clear/Linear/Even）统计计数。
+//! 操作，并用闭式展开（Clear/Linear/Even）统计计数，保证与 `--no-fold` 逐位一致。
 
 use crate::cli::Config;
 use crate::io::{InBuf, OutBuf};
@@ -152,7 +152,7 @@ impl Heat {
         }
     }
 
-    /// 闭式展开线性/清除循环的热力计数（与 bf_run heat_note_transfer 一致）。
+    /// 闭式展开线性/清除循环的热力计数（与逐操作展开一致）。
     fn note_transfer(&mut self, open: usize, body: &[(u8, i32, u32)], a: i64, n: u64) {
         if self.want_code {
             if open < self.op_exec.len() {

@@ -66,7 +66,7 @@ class LinuxSyscallTest(unittest.TestCase):
                             options=("--fast", "--linux-syscalls", *extra))
             self.assertEqual((p.returncode, p.stdout), (0, b"ffffffda"), p.stderr)
             if trace:
-                self.assertIn(b"[bf_run:syscall]", p.stderr)
+                self.assertIn(b"[bfr:syscall]", p.stderr)
 
     def test_protocol_and_bad_frames(self):
         requests = [(frame(999), b"ffffffda"),       # ENOSYS
@@ -171,7 +171,7 @@ class LinuxSyscallTest(unittest.TestCase):
                 if not trace:
                     self.assertEqual(p.stderr, b"")
                 else:
-                    self.assertIn(b"[bf_run:syscall] > \\x1e" + write[1:-1] + b"\\n\n", p.stderr)
+                    self.assertIn(b"[bfr:syscall] > \\x1e" + write[1:-1] + b"\\n\n", p.stderr)
                     self.assertIn(b"write nr=64 a0=0x00000001 a2=0x00000003", p.stderr)
                     self.assertIn(b"read nr=63", p.stderr)
                     self.assertIn(b"< result=3 wire=00000003410042", p.stderr)

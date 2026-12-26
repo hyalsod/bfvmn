@@ -55,13 +55,13 @@ printf 'abc' | ./target/release/bfr ../../build/md5.bf
 - `code`：按原始 BF 字符展开每个折叠操作的执行次数。
 - `mem`：统计 `+ - . , [ ]` 对单元地址的访问次数。
 - `ptr`：统计每一步后的指针地址；折叠移动用差分数组做区间加。
-- Clear/Linear/Even 循环使用与 `bf_run` 相同的闭式展开统计，其余循环逐操作执行，保证与 `--no-fold` 结果逐位一致。
+- Clear/Linear/Even 循环使用闭式展开统计，其余循环逐操作执行，保证与 `--no-fold` 结果逐位一致。
 - 输出 24 位自底向上 BMP（暖色对数渐变）、原始计数 TSV，以及按区间映射聚合的区域热力 TSV。
 - 未启用热力图时不分配任何统计数组、不在热路径增加分支。
 
 ## Linux syscalls
 
-`--linux-syscalls` 启用与 `bf_run` 相同的 stdio 传输：BF 输出中 `0x1e` 开始 BFSC1（`BFSC1 nr a0 a2 a3 : payload`）或 BFSC2（`BFSC2 nr a0..a5 : blob[:blob]*`）帧，以 `\n` 结束；回复为 8 位十六进制返回值，BFSC2 成功时附带 `:hexdata`。`syscall.rs`/`syscall_impl.rs` 实现身份、时间、随机数、文件/目录、管道/dup/fcntl、stat/getdents64、退出以及 socket（socketpair、TCP/UDP、send/recv/msg、选项、shutdown 等）调用。`--trace-syscalls` 在 stderr 输出与 `bf_run` 一致的 `[bf_run:syscall]` 跟踪；JIT/AOT 通过上下文中的辅助函数调用同一引擎。
+`--linux-syscalls` 启用标准 stdio 传输：BF 输出中 `0x1e` 开始 BFSC1（`BFSC1 nr a0 a2 a3 : payload`）或 BFSC2（`BFSC2 nr a0..a5 : blob[:blob]*`）帧，以 `\n` 结束；回复为 8 位十六进制返回值，BFSC2 成功时附带 `:hexdata`。`syscall.rs`/`syscall_impl.rs` 实现身份、时间、随机数、文件/目录、管道/dup/fcntl、stat/getdents64、退出以及 socket（socketpair、TCP/UDP、send/recv/msg、选项、shutdown 等）调用。`--trace-syscalls` 在 stderr 输出 `[bfr:syscall]` 跟踪；JIT/AOT 通过上下文中的辅助函数调用同一引擎。
 
 ## 关于 LLVM
 

@@ -48,8 +48,8 @@ class TranslationTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=build, prefix='bfdiag')
         cls.addClassCleanup(temp.cleanup)
         cls.work = Path(temp.name)
-        cls.runner = cls.work / 'bf_run.exe'
-        # bf_run 依赖 stage0/lzma/，编译命令统一走 stage0/build.py
+        cls.runner = cls.work / 'bfr.exe'
+        # bfr 依赖 stage0/lzma/，编译命令统一走 stage0/build.py
         sys.path.insert(0, str(ROOT / 'stage0'))
         import build as bfbuild
         bfbuild.build(cls.runner, opt='-O2')

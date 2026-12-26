@@ -4,7 +4,7 @@
 
 验证四件事：
   1. 编码/解码往返无损（逐字节一致）；
-  2. bf_run 执行 .bfc 与执行 .bf 的统计与输出完全相同；
+  2. bfr 执行 .bfc 与执行 .bf 的统计与输出完全相同；
   3. 损坏/截断的 .bfc 会被明确报错，而不是被误判成程序本身写错；
   4. 压缩确实显著减小体积，且足够快（防止有人把压缩改坏了还「测试通过」）。
 """
@@ -23,14 +23,14 @@ sys.path.insert(0, str(ROOT / "stage0"))
 
 import bfc  # noqa: E402
 
-BF_RUN = ROOT / "build" / "bf_run.exe"
+BFR = ROOT / "build" / "bfr.exe"
 
 
 def ensure_runner() -> Path:
-    """确保 bf_run.exe 存在且不比源码旧。"""
+    """确保 bfr.exe 存在且不比源码旧。"""
     sys.path.insert(0, str(ROOT / "stage0"))
     import build as bfbuild
-    return bfbuild.ensure(BF_RUN)
+    return bfbuild.ensure(BFR)
 
 
 def run_stats(program: Path, inp: bytes = b"", limit="3000000000") -> dict:
@@ -137,7 +137,7 @@ class TestBfcRoundTrip(unittest.TestCase):
             bfc.decode(blob[:-6])
 
 
-@unittest.skipUnless(BF_RUN.parent.exists(), "需要 build 目录")
+@unittest.skipUnless(BFR.parent.exists(), "需要 build 目录")
 class TestBfcExecutes(unittest.TestCase):
     def test_large_stream_reads_folded_run_across_chunks(self):
         compressor = bfc.Compressor()
@@ -150,16 +150,16 @@ class TestBfcExecutes(unittest.TestCase):
             program = Path(td) / "large.bfc"
             blob = compressor.finish()
             program.write_bytes(blob)
-            result = subprocess.run([str(BF_RUN), "--quiet", str(program)],
+            result = subprocess.run([str(BFR), "--quiet", str(program)],
                                     capture_output=True, timeout=60)
             self.assertEqual((result.returncode, result.stdout), (0, b"\x01"), result.stderr)
             program.write_bytes(blob[:-10])
-            result = subprocess.run([str(BF_RUN), "--check", str(program)],
+            result = subprocess.run([str(BFR), "--check", str(program)],
                                     capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 2)
             self.assertIn(b"corrupt .bfc", result.stderr)
 
-    """bf_run 执行 .bfc 与执行 .bf 必须完全等价。"""
+    """bfr 执行 .bfc 与执行 .bf 必须完全等价。"""
 
     def _compare(self, name: str, src: str):
         with tempfile.TemporaryDirectory() as td:
@@ -199,7 +199,7 @@ class TestBfcExecutes(unittest.TestCase):
             r = subprocess.run([str(runner), "--check", str(p)],
                                capture_output=True, timeout=60)
             self.assertEqual(r.returncode, 0)
-            self.assertIn("check: OK", r.stdout.decode("utf-8", "replace")
+            self.assertIn("[bfr] ok:", r.stderr.decode("utf-8", "replace")
                           .replace("\r", ""))
 
     def test_corrupt_bfc_reports_corruption(self):

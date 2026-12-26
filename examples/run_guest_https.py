@@ -40,13 +40,25 @@ def serve(listener: socket.socket, context: ssl.SSLContext,
 
 
 def pump_stdout(stream, log, response) -> None:
+    pending = None
     for line in iter(stream.readline, b""):
         log.write(line)
         log.flush()
         if line.startswith(b"https:"):
+            if pending is not None:
+                # 响应正文与下一条调试信息之间由客体补了一个换行，不写入响应
+                if pending.endswith(b"\n"):
+                    pending = pending[:-1]
+                response.write(pending)
+                pending = None
             print("guest: " + line.decode("utf-8", "replace").rstrip(), flush=True)
         else:
-            response.write(line)
+            if pending is not None:
+                response.write(pending)
+            pending = line
+        response.flush()
+    if pending is not None:
+        response.write(pending)
         response.flush()
 
 
@@ -54,6 +66,7 @@ def pump_stderr(stream, log) -> None:
     for line in iter(stream.readline, b""):
         log.write(line)
         log.flush()
+        print(line.decode("utf-8", "replace"), end="", flush=True)
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,7 +74,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--program", type=Path,
                         help="guest .bfc (default: build/https-debug.bfc with --rebuild, "
                              "otherwise build/guest-https-test/latest.bfc)")
-    parser.add_argument("--runner", type=Path, default=ROOT / "build" / "bf_run.exe")
+    parser.add_argument("--runner", type=Path, default=ROOT / "build" / "bfr.exe")
     parser.add_argument("--cert", type=Path, default=ARTIFACTS / "rsa-leaf.pem")
     parser.add_argument("--key", type=Path, default=ARTIFACTS / "rsa-leaf.key")
     parser.add_argument("--host", default="127.0.0.1")
@@ -70,9 +83,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--log", type=Path, default=ARTIFACTS / "latest-run.log")
     parser.add_argument("--timeout", type=float, default=7200,
                         help="runner timeout in seconds; 0 disables it")
-    parser.add_argument("--fast", action="store_true", help="enable bf_run JIT execution")
+    parser.add_argument("--aot", action="store_true", help="enable bfr AOT execution")
     parser.add_argument("--trace-syscalls", action=argparse.BooleanOptionalAction,
-                        default=False, help="also record the BFSC2 syscall trace")
+                        default=True, help="record and print the BFSC2 syscall trace")
     parser.add_argument("--rebuild", action="store_true",
                         help="rebuild the guest before running it")
     parser.add_argument("--bearssl", type=Path,
@@ -122,8 +135,8 @@ def main() -> int:
     command = [str(args.runner), "--linux-syscalls"]
     if args.trace_syscalls:
         command.append("--trace-syscalls")
-    if args.fast:
-        command.append("--fast")
+    if args.aot:
+        command.append("--aot")
     command.append(str(program))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.log.parent.mkdir(parents=True, exist_ok=True)
@@ -158,7 +171,6 @@ def main() -> int:
     print(f"runner: exit {status}, elapsed {elapsed:.1f} seconds", flush=True)
     print(f"output: {len(actual)} bytes in {args.output}", flush=True)
     print(f"log: {args.log}", flush=True)
-    print(f"response exact: {actual == RESPONSE}", flush=True)
     if server.is_alive():
         print("server: still waiting for a connection", flush=True)
     return 0 if status == 0 and actual == RESPONSE and not server_errors else 1

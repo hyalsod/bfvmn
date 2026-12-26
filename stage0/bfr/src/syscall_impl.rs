@@ -2562,7 +2562,7 @@ fn sc_name(nr: u32) -> &'static str {
 
 fn trace_frame(ls: &LinuxIo) {
     let mut line: Vec<u8> = Vec::with_capacity(ls.st.frame_len * 2 + 64);
-    line.extend_from_slice(b"[bf_run:syscall] > ");
+    line.extend_from_slice(b"[bfr:syscall] > ");
     for &c in &ls.st.frame[..ls.st.frame_len] {
         if c == b'\\' {
             line.extend_from_slice(b"\\\\");
@@ -2611,7 +2611,7 @@ fn sc_reply1(ls: &mut LinuxIo, value: i32, data: Option<&[u8]>) {
     ls.reply_pos = 0;
     ls.reply_len = 8 + 2 * n;
     if ls.trace {
-        let mut line = format!("[bf_run:syscall] < result={} wire=", value).into_bytes();
+        let mut line = format!("[bfr:syscall] < result={} wire=", value).into_bytes();
         line.extend_from_slice(&ls.reply[..ls.reply_len]);
         line.push(b'\n');
         let mut se = std::io::stderr();
@@ -2635,7 +2635,7 @@ fn sc_reply2(ls: &mut LinuxIo, value: i32, data: Option<&[u8]>) {
     ls.reply = buf;
     ls.reply_pos = 0;
     if ls.trace {
-        let mut line = format!("[bf_run:syscall] < result={} wire=", value).into_bytes();
+        let mut line = format!("[bfr:syscall] < result={} wire=", value).into_bytes();
         line.extend_from_slice(&ls.reply[..ls.reply_len]);
         line.push(b'\n');
         let mut se = std::io::stderr();
@@ -2651,7 +2651,7 @@ fn sc_do_exit(ls: &mut LinuxIo, status: u32) {
     ls.reply_pos = 0;
     if ls.trace {
         trace_text(&format!(
-            "[bf_run:syscall] < exit status={} (no reply)\n",
+            "[bfr:syscall] < exit status={} (no reply)\n",
             ls.exit_status
         ));
     }
@@ -2687,7 +2687,7 @@ fn sc_execute(ls: &mut LinuxIo, ob: &mut OutBuf, input: &mut InBuf) {
         }
         if ls.trace {
             trace_text(&format!(
-                "[bf_run:syscall]   {} nr={} a0=0x{:08x} a1=0x{:08x} a2=0x{:08x} a3=0x{:08x} a4=0x{:08x} a5=0x{:08x}\n",
+                "[bfr:syscall]   {} nr={} a0=0x{:08x} a1=0x{:08x} a2=0x{:08x} a3=0x{:08x} a4=0x{:08x} a5=0x{:08x}\n",
                 sc_name(nr), nr, a0, a1, a2, a3, a4, a5
             ));
         }
@@ -2799,7 +2799,7 @@ fn sc_execute(ls: &mut LinuxIo, ob: &mut OutBuf, input: &mut InBuf) {
     }
     if ls.trace {
         trace_text(&format!(
-            "[bf_run:syscall]   {} nr={} a0=0x{:08x} a2=0x{:08x} a3=0x{:08x} payload_bytes={}\n",
+            "[bfr:syscall]   {} nr={} a0=0x{:08x} a2=0x{:08x} a3=0x{:08x} payload_bytes={}\n",
             sc_name(nr), nr, a0, a2, a3, plen
         ));
     }

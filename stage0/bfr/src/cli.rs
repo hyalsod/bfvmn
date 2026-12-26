@@ -350,6 +350,18 @@ pub fn parse_args(args: &[String]) -> Config {
             cfg.heat_ptr = Some(format!("{ds}/pointer.bmp"));
         }
     }
+    for (name, value) in [
+        ("--heatmap-code", &cfg.heat_code),
+        ("--heatmap-mem", &cfg.heat_mem),
+        ("--heatmap-ptr", &cfg.heat_ptr),
+        ("--heatmap-data", &cfg.heat_data),
+        ("--heatmap-region-map", &cfg.heat_region_map),
+        ("--heatmap-region-data", &cfg.heat_region_data),
+    ] {
+        if value.as_deref() == Some("") {
+            die(&format!("{name} path must not be empty"));
+        }
+    }
     if cfg.trace_syscalls && !cfg.linux_syscalls {
         die("--trace-syscalls requires --linux-syscalls");
     }

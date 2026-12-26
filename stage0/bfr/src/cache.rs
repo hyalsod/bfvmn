@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"BFRCACHE";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const HEADER_LEN: usize = 72;
 const FLAG_FOLD: u32 = 1;
 const FLAG_OPT: u32 = 2;

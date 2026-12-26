@@ -228,7 +228,7 @@ int main_(void)
         if (ok) {
             DEBUG("https: TLS handshake complete, request sent\n");
             ok = copy_response(&io);
-            if (ok) DEBUG("https: response complete\n");
+            if (ok) DEBUG("\nhttps: response complete\n");
             else DEBUG("https: response parsing or transfer failed, BearSSL error ");
         } else {
             DEBUG("https: TLS handshake or request failed, BearSSL error ");

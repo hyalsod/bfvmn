@@ -8,7 +8,7 @@ def rs(b, cells, limit="300000000"):
     open(p,"w").write(b.code())
     if os.path.exists(tp): os.remove(tp)
     with open(os.path.join(TMP,"o"),"wb") as o, open(os.path.join(TMP,"e"),"wb") as e:
-        r=subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "bf_run.exe"),"--quiet","--max-tape","65536",
+        r=subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "bfr.exe"),"--quiet","--max-tape","65536",
                           "--max-steps",limit,"--dump-tape",tp,p],
                          stdout=o,stderr=e,timeout=180)
     if not os.path.exists(tp) or r.returncode!=0: return None

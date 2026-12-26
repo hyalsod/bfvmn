@@ -61,7 +61,9 @@ impl OutBuf {
             self.file.write_all(&self.buf[..self.len])?;
             self.len = 0;
         }
-        Ok(())
+        // io::stdout() is line-buffered; flush so pending output is visible
+        // before blocking on input or at explicit flush points.
+        self.file.flush()
     }
 
     pub fn flush(&mut self) -> io::Result<()> {

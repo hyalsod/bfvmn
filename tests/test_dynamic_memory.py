@@ -38,7 +38,7 @@ class DynamicMemoryTest(unittest.TestCase):
                 path = Path(td)
                 program, dump = path / 'program.bf', path / 'tape.bin'
                 program.write_text(translate(source_s1), encoding='ascii')
-                subprocess.run([str(ROOT / 'build/bf_run.exe'), '--quiet',
+                subprocess.run([str(ROOT / 'build/bfr.exe'), '--quiet',
                                 '--dump-tape', str(dump), '--max-steps',
                                 '1000000000000', str(program)], check=True, timeout=180)
                 data = dump.read_bytes()

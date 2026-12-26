@@ -9,7 +9,7 @@
 3. `stage2/rv32i_to_s1.py` → stage1；
 4. **两条路各自执行**：
    a) stage1 参考解释器（`stage1/ref_s1.py`）
-   b) `stage1/s1_to_bf.py` → 标准 BF → `build/bf_run.exe` 真实执行
+   b) `stage1/s1_to_bf.py` → 标准 BF → `build/bfr.exe` 真实执行
 5. 断言 a 与 b 的寄存器/输出**完全一致**，且等于 C 程序的期望值。
 
 这样即使两条路都错，也必须错得一模一样才会漏过 —— 而期望值来自对 C 程序的
@@ -40,7 +40,7 @@ from s1_to_bf import translate                  # noqa: E402
 import rvasm                                     # noqa: E402
 
 TC = ROOT / "build" / "tc" / "x" / "xpack-riscv-none-elf-gcc-15.2.0-1" / "bin"
-BF_RUN = ROOT / "build" / "bf_run.exe"
+BFR = ROOT / "build" / "bfr.exe"
 
 ok = fail = 0
 
@@ -87,7 +87,7 @@ def build_image(c_src: str, tmp: Path, entry: str,
     return binp.read_bytes(), meta.get("symbols", {})
 
 
-def bf_run_state(bf_code: str, cells: list[int], tmp: Path,
+def bfr_state(bf_code: str, cells: list[int], tmp: Path,
                  limit: str = "3000000000") -> dict | None:
     """用真实 BF 解释器执行，返回指定 stage1 单元的值。"""
     p = tmp / "p.bf"
@@ -97,7 +97,7 @@ def bf_run_state(bf_code: str, cells: list[int], tmp: Path,
         tp.unlink()
     with open(tmp / "o.bin", "wb") as o, open(tmp / "e.txt", "wb") as e:
         try:
-            r = subprocess.run([str(BF_RUN), "--quiet", "--max-tape", "600000",
+            r = subprocess.run([str(BFR), "--quiet", "--max-tape", "600000",
                                 "--max-steps", limit, "--dump-tape", str(tp),
                                 str(p)],
                                stdout=o, stderr=e, timeout=600)
@@ -128,7 +128,7 @@ def check_program(name: str, c_src: str, entry: str, watch: dict[int, int],
 
         # 路线 b：BF 真实执行
         bf = translate(s1)
-        bf_vals = bf_run_state(bf, list(watch), tmp, limit=bf_limit)
+        bf_vals = bfr_state(bf, list(watch), tmp, limit=bf_limit)
 
         got_ref = {c: ref_vals[c] for c in watch}
         expect = watch
@@ -244,7 +244,7 @@ def check_output(name: str, c_src: str, entry: str, expect_out: bytes,
         p.write_text(bf, encoding="utf-8")
         with open(tmp / "o.bin", "wb") as o, open(tmp / "e.txt", "wb") as e:
             try:
-                r = subprocess.run([str(BF_RUN), "--quiet", "--max-tape", "600000",
+                r = subprocess.run([str(BFR), "--quiet", "--max-tape", "600000",
                                     "--max-steps", "3000000000", str(p)],
                                    stdout=o, stderr=e, timeout=600)
                 rc = r.returncode
@@ -258,8 +258,8 @@ def check_output(name: str, c_src: str, entry: str, expect_out: bytes,
 
 
 def main() -> int:
-    if not BF_RUN.exists():
-        print(f"找不到 {BF_RUN}，请先编译 stage0/bf_run.c")
+    if not BFR.exists():
+        print(f"找不到 {BFR}，请先编译 stage0/bfr.c")
         return 1
     print("=== 端到端：C → RV32I → stage1 → Brainfuck ===")
     # 返回值放在 x10（a0）

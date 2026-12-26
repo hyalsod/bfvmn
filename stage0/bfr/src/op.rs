@@ -167,7 +167,7 @@ pub struct WalkInfo {
     pub body: Vec<(u8, i32, u32)>,
 }
 
-/// Modular inverse helper matching bf_run's iteration_factor().
+/// Modular inverse helper for loop iteration factor.
 #[inline]
 pub fn iteration_factor(d: u8) -> u8 {
     let d = d as u32;

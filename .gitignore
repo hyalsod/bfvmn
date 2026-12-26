@@ -32,3 +32,6 @@ Thumbs.db
 # 临时
 *.tmp
 *.log
+
+# bfr 优化缓存
+*.bfr_cache

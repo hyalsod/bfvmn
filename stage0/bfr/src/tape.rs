@@ -13,7 +13,7 @@ pub struct Tape {
 
 impl Tape {
     pub fn new(max_tape: usize, allow_negative: bool) -> Tape {
-        // Start small (like bf_run) and grow on demand; this keeps process
+        // Start small and grow on demand; this keeps process
         // startup cheap for the common case of a few KiB of tape.
         let mut cap = if max_tape == 0 {
             65536

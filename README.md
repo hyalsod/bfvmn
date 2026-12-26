@@ -22,7 +22,7 @@
     │  stage1/s1_to_bf.py               stage1 → stage0 polyfill
     ▼
   标准 Brainfuck
-    │  stage0/bf_run.c                  解释器
+    │  stage0/bfr                      解释器（优化解释器 / JIT / AOT）
     ▼
   执行
 ```
@@ -37,9 +37,9 @@ demo.c                       示例：循环 + 函数调用 + printf
 examples/                    md5.c（真实程序）、vm_stdio.h、linux_syscall.h 与 linux_*.c 系统调用示例
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
-  bf_run.c                   解释器入口与模块装配
-  runner/                    解释器模块：程序加载、执行、磁带、I/O、快照、像素、热力图、CLI
-  bfc.py                     .bfc 压缩格式的编码器（解码器在 runner/program.inc 里）
+  bfr/                       Rust 实现：优化解释器、x86-64 JIT、AOT 缓存、热力图与 syscall
+  bfc.py                     .bfc 压缩格式的编码器（解码器在 bfr 的 loader.rs 里）
+  build.py                   构建 bfr 到 build/bfr.exe
   lzma/                      7-Zip LZMA SDK 解码器（LzmaDec.c，Public domain）
 
 stage1/                      三磁带 32 位 BF + 字级运算
@@ -83,9 +83,8 @@ tests/                       测试套件（232 项）
 
 可写全局变量、链表、跨字节缓冲区和大栈示例见 [examples/README.md](examples/README.md)。
 
-需要 Python 3、宿主机 GCC 和 RISC-V GCC。编译器优先查找 `build/tc/x/` 下的  
-xPack 15.2.0，也可从 PATH 找到 `riscv-none-elf-gcc` 或 `riscv64-unknown-elf-gcc`。  
-Windows 也可在 Visual Studio 开发者命令提示符中设置 `BFVMN_CC=cl`，使用 MSVC 构建解释器。
+需要 Python 3、Rust 工具链（`cargo`）和 RISC-V GCC。编译器优先查找 `build/tc/x/` 下的  
+xPack 15.2.0，也可从 PATH 找到 `riscv-none-elf-gcc` 或 `riscv64-unknown-elf-gcc`。
 
 ```powershell
 # 编译并直接运行
@@ -121,33 +120,42 @@ python compiler.py examples/check_longlong.c --entry main_ --explain -o build/ll
 
 ### 解释器
 
-`--run` 会在 `build/bf_run.exe` 缺失或比源文件旧时自动构建。也可手动构建后  
-复用同一个 BF（bf_run 依赖 `stage0/lzma/`，用统一的构建脚本即可）：
+`--run` 会在 `build/bfr.exe` 缺失或比源文件旧时自动调用 `cargo` 构建。也可手动构建后  
+复用同一个 BF（bfr 依赖 `stage0/lzma/`，用统一的构建脚本即可）：
 
 ```powershell
-python stage0/build.py                             # -> build/bf_run.exe
+python stage0/build.py                             # -> build/bfr.exe
 python compiler.py examples/md5.c -o build/md5.bfc
-'abc' | .\build\bf_run.exe --quiet build/md5.bfc
+'abc' | .\build\bfr.exe --quiet build/md5.bfc
 ```
 
-`bf_run` 把相邻的 `+ - > <` 折叠成计数操作以提速，但步数计数始终按原始字符数  
-统计，因此 `--no-fold` 与折叠模式的步数逐位相同。
+`bfr` 把相邻的 `+ - > <` 折叠成计数操作以提速，但步数计数始终按原始字符数  
+统计，因此 `--no-fold` 与折叠模式的步数逐位相同。默认先解析、优化（循环分类、  
+窥孔、数据流与指针折叠等）再执行；`--no-opt` 可跳过优化 pass，`--no-cache`  
+禁用 `.bfr_cache` 读写。
 
-`--fast` 在 x86-64 上启用动态机器码执行，合并直线指令并展开可计算的循环。
-支持 AVX2 的机器还会批量扫描步长为 9 的循环；其他处理器使用标量路径。
-较大的未压缩 `.bf` 文件使用单遍解析，超过 JIT 大小上限的程序使用解释器。
-它与快照、像素和热力图选项互斥，Linux syscall transport 和 `--trace-syscalls` 仍可使用。
-有限 `--max-steps` 运行会回退到解释器，以保留原有中止语义。
+`--jit`（或 `--fast`）在 x86-64 上把优化 IR 编译为动态机器码执行；`--aot` 在首次  
+运行时编译原生代码并连同优化结果写入 `<程序>.bfr_cache`，后续运行直接加载。  
+不支持或超大的程序会自动回退到优化解释器；Linux syscall transport 与  
+`--trace-syscalls` 在各后端均可用。热力图模式使用独立的追踪后端以保留原始指令映射。
+
+### 执行后端与缓存
+
+- `--interp` / `--backend interp`：优化解释器（默认）。
+- `--jit` / `--fast` / `--backend jit`：x86-64 JIT 后端。
+- `--aot` / `--backend aot`：AOT 后端，复用 JIT 代码生成并把原生代码写入缓存。
+- `.bfr_cache`：与源文件同名的缓存文件，保存 LZ4 压缩的优化 IR 与可选原生代码；  
+  以源文件 192-bit 哈希与折叠/优化选项校验，损坏时自动重建。
 
 ### 压缩格式 `.bfc`
 
-**默认就输出压缩的 `.bfc`**，`bf_run` 能直接执行它。未压缩的 `.bf` 动辄几百 MB，  
+**默认就输出压缩的 `.bfc`**，`bfr` 能直接执行它。未压缩的 `.bf` 动辄几百 MB，  
 所以变成需要主动要求的例外：
 
 ```powershell
 python compiler.py examples/md5.c -o build/md5.bfc   # 默认：压缩
 python compiler.py examples/md5.c --no-compress      # 例外：未压缩 .bf
-.\build\bf_run.exe build\md5.bfc < input.txt         # 与跑 .bf 完全等价
+.\build\bfr.exe build\md5.bfc < input.txt            # 与跑 .bf 完全等价
 python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf 并校验
 ```
 
@@ -193,53 +201,11 @@ python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf �
 LZMA SDK 源码随仓库放在 `stage0/lzma/`，只用到解码（`LzmaDec.c`）。编译
 入口统一在 `stage0/build.py`，不用再记「要不要加 LzmaDec.c」。
 
-### 磁带快照
+### 磁带导出
 
-`--snapshot-every N` 配合 `--snapshot-dir DIR`，每执行 N 个磁带写操作（`+` `-` `,`  
-的字符数，N 最小 1000）就把当前磁带存一张快照到目录，按时间顺序编号：
-
-```powershell
-.\build\bf_run.exe --snapshot-every 100000 --snapshot-dir build/snaps big.bf
-```
-
-目录内是 `snapshot_00000001.bin`（裸磁带字节，范围 = 当时已触及的  
-`[min_addr..max_addr]`）和 `index.tsv`（每张一行：`seq steps write_ops min_addr
-max_addr bytes file`）。快照点严格落在 N 的整数倍上，折叠操作跨过多个边界时会被  
-切段，因此折叠与 `--no-fold` 产生**逐字节相同**的快照序列。与只在退出时存一张的  
-`--dump-tape` 不同，快照是运行过程中的多张，用于观察内存如何逐步长出来。
-
-### 像素视图
-
-把磁带当成一块**标准 24 位 BMP 的像素数据区**来看：一个像素占三个连续字节，  
-依次是蓝、绿、红，所以 `--pixel 64x32` 是 64×32 个像素、吃 6144 个磁带单元，  
-正好是 BMP 像素数组的大小（54 字节文件头由工具生成，不在其中）。
-
-```powershell
-# 独立窗口实时看（Windows）—— 默自动放大，拖动窗口可缩放
-.\build\bf_run.exe --pixel 128x64 --pixel-window big.bf
-
-# 退出时导出成 BMP，随便找个看图软件
-.\build\bf_run.exe --pixel 256x128 --pixel-bmp build/mem.bmp big.bf
-```
-
-两种输出可以组合，画的是同一幅**彩色**图：磁带里三个字节直接决定一个像素的  
-蓝、绿、红，没有灰度化。`--pixel-base N` 指定画面左上角对应哪个磁带地址，  
-`--pixel-every N` 控制刷新间隔（磁带写操作数，默认 100 万）。
-
-窗口里位图始终是原始的 W×H，显示时按**整数倍最近邻**放大（1 个磁带像素 =  
-scale×scale 个屏幕方格），所以放大后是干净的色块，不会被插值糊掉。打开时会  
-自动选一个让画面足够大的倍数（磁带像素往往只有几十乘几十，1:1 根本看不清）。  
-窗口操作：**拖动边框**改变大小会自动重新铺满，**滚轮**或 **+/-** 手动调倍数，  
-**F** 回到自动铺满，**Esc** 或关窗只是隐藏窗口（程序继续跑完）。
-
-程序执行 `,` 等待输入时，窗口**不会假死**：阻塞读跑在后台线程，主线程边等边  
-处理窗口消息，所以卡在等 stdin 的时候仍然可以拖动、缩放、重绘。
-
-代价是慢：每帧要重扫磁带并重绘，刷新越密、画面越大越慢。像素视图允许**跳帧**  
-（每个操作最多画一次），所以不会因为刷新点密集而卡死。
-
-> 终端逐字符渲染已移除：颜色在多数控制台里不可靠、分辨率也太低，实际没法看。  
-> 要看实时画面请用 `--pixel-window`。
+`--dump-tape FILE` 在退出时把 `[min_addr..max_addr]` 范围内的磁带原始字节写入文件；  
+`--max-tape N` 限制磁带跨度，`--allow-negative` 允许指针移到负地址。`--stats-json`  
+在 stderr 输出机器可读的运行统计。
 
 ### 热力图（代码 / 内存访问 / 内存指针）
 
@@ -247,14 +213,14 @@ scale×scale 个屏幕方格），所以放大后是干净的色块，不会被�
 默认输出到程序同级的 `<程序名去扩展名>_heatmap/` 目录：
 
 ```powershell
-.\build\bf_run.exe --heatmap build/md5.bfc
+.\build\bfr.exe --heatmap build/md5.bfc
 # 生成 build/md5_heatmap/{code.bmp, memory.bmp, pointer.bmp}
 ```
 
 需要自定路径时可用单独选项：
 
 ```powershell
-.\build\bf_run.exe --heatmap-code build/code.bmp `
+.\build\bfr.exe --heatmap-code build/code.bmp `
                    --heatmap-mem  build/mem.bmp  `
                    --heatmap-ptr  build/ptr.bmp  `
                    --heatmap-data build/heat.tsv big.bf
@@ -282,7 +248,7 @@ scale×scale 个屏幕方格），所以放大后是干净的色块，不会被�
 
 ### 汇编级代码热力图（`compiler.py --asm-heatmap`）
 
-`bf_run` 的 `code.bmp` 是逐 BF 指令字符的热力，但生成代码与汇编之间没有直接
+`bfr` 的 `code.bmp` 是逐 BF 指令字符的热力，但生成代码与汇编之间没有直接
 对应关系。`--asm-heatmap` 利用 Python 编译链的**确定性**补上这层映射：
 
 1. `stage2/rv32i_to_s1.py` 为每条发射的 stage1 行记录归属标签
@@ -290,7 +256,7 @@ scale×scale 个屏幕方格），所以放大后是干净的色块，不会被�
 2. `stage1/s1_to_bf.py` 在翻译时记录每条 stage1 指令生成的 BF 字节区间
    `[start, end)`，相邻同归属合并；
 3. `compiler.py` 把 BF 区间按汇编指令归并成区域映射（`region_map.tsv`）；
-4. `bf_run` 用新增的 `--heatmap-region-map` / `--heatmap-region-data` 在运行
+4. `bfr` 用新增的 `--heatmap-region-map` / `--heatmap-region-data` 在运行
    结束后按区间聚合逐字符执行次数，**不需要输出巨大的逐字符 TSV**；
 5. `asm_heatmap.py` 生成自包含的 `report.html`（无需联网、无外部资源）。
 
@@ -300,7 +266,7 @@ scale×scale 个屏幕方格），所以放大后是干净的色块，不会被�
 # build/md5_heatmap/
 #   report.html          交互式报告：左侧汇编热力表，右侧 BF 热力缩略图
 #   asm_heatmap.json     机器可读模型（每条指令的 BF 区间、计数、统计）
-#   region_map.tsv       BF 区间 -> 区域号映射（bf_run 输入）
+#   region_map.tsv       BF 区间 -> 区域号映射（bfr 输入）
 #   region_counts.tsv    每个区域的聚合执行次数
 #   program.s            对应的汇编源文件
 ```
@@ -318,14 +284,14 @@ scale×scale 个屏幕方格），所以放大后是干净的色块，不会被�
 
 映射是编译确定性的：同一份源码重复编译得到逐字节相同的
 `region_map.tsv` 与 `region_counts.tsv`；BF 区间恰好无缝覆盖全部 BF 指令，
-区域计数之和恒等于 `bf_run` 统计的总步数（折叠与 `--no-fold` 一致）。
+区域计数之和恒等于 `bfr` 统计的总步数（折叠与 `--no-fold` 一致）。
 
-`bf_run` 也可单独使用区域映射：映射文件是 TSV，`#` 开头为注释，每行
+`bfr` 也可单独使用区域映射：映射文件是 TSV，`#` 开头为注释，每行
 `start<TAB>end<TAB>region`，区间左闭右开且必须恰好覆盖 `[0, n_cmd)`；
 输出为 `#region<TAB>id<TAB>exec` 与末尾 `#total`。
 
 ```powershell
-.\build\bf_run.exe --quiet --heatmap-region-map build/md5_heatmap/region_map.tsv `
+.\build\bfr.exe --quiet --heatmap-region-map build/md5_heatmap/region_map.tsv `
                    --heatmap-region-data build/md5_heatmap/region_counts.tsv `
                    build/md5.bfc
 ```
@@ -333,7 +299,7 @@ scale×scale 个屏幕方格），所以放大后是干净的色块，不会被�
 ### BF 编译解释（`compiler.py --explain`）
 
 `--explain` 与 `--asm-heatmap` 共用同一套确定性映射，但**不运行程序**、也不
-依赖 `bf_run`：编译完成后直接生成一个自包含的 HTML 报告，详细解释编译出来的
+依赖 `bfr`：编译完成后直接生成一个自包含的 HTML 报告，详细解释编译出来的
 BF 文件每一部分是什么、对应哪条汇编指令、做了什么：
 
 ```powershell

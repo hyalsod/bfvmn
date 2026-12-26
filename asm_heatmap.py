@@ -7,7 +7,7 @@
 
     BF 指令区间 [start, end)  <->  汇编指令（RV32I 地址 / .s 行）
 
-再由 ``bf_run --heatmap-region-map/--heatmap-region-data`` 按区间聚合
+再由 ``bfr --heatmap-region-map/--heatmap-region-data`` 按区间聚合
 逐字符执行次数，最后生成自包含的 ``report.html``：
 
 * 左侧按地址列出汇编指令、热力（BF 步数）、占比、生成代码长度与均次；
@@ -896,7 +896,7 @@ canvas#heatCanvas{display:block;width:100%;height:auto;aspect-ratio:1/1;border-r
       '<div class="section-label">代码热力区间</div>' +
       '<div class="ranges">' + rangeHtml + '</div>' +
       '<div class="note">网格按每行 ' + fmt(W) + ' 格（自动近似正方形）排列，行/列从 0 开始；' +
-      '起点格序号 = 行 × ' + fmt(W) + ' + 列。bf_run 的 code.bmp 使用同一网格（BMP 自底向上存储）。</div>';
+      '起点格序号 = 行 × ' + fmt(W) + ' + 列。bfr 的 code.bmp 使用同一网格（BMP 自底向上存储）。</div>';
   }
   function highlightListSelection(){
     listEl.querySelectorAll('.insn-row.selected').forEach(el => el.classList.remove('selected'));

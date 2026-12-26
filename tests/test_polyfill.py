@@ -5,13 +5,13 @@ from s1_to_bf import translate
 from ref_s1 import run as ref_run
 TMP=os.path.join(os.environ["TEMP"],"bfvmn_t"); os.makedirs(TMP,exist_ok=True)
 p=os.path.join(TMP,"t.bf"); opb=os.path.join(TMP,"o.bin")
-def bf_run(code, inp=b"", limit="60000000"):
+def bfr(code, inp=b"", limit="60000000"):
     open(p,"w").write(code)
     ip=os.path.join(TMP,"i.bin"); open(ip,"wb").write(inp)
     if os.path.exists(opb): os.remove(opb)
     with open(os.path.join(TMP,"e"),"wb") as e:
         try:
-            r=subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "bf_run.exe"),"--quiet","--max-tape","200000",
+            r=subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "bfr.exe"),"--quiet","--max-tape","200000",
                               "--max-steps",limit,"-i",ip,"-o",opb,p],
                              stdout=subprocess.DEVNULL, stderr=e, timeout=60)
         except subprocess.TimeoutExpired: return None,"TIMEOUT"
@@ -23,7 +23,7 @@ def chk(name,prog,inp=b""):
     global ok,fail
     try: exp=ref_run(prog,inp).out
     except Exception as ex: print(f"  (ref err {name}: {ex})"); return
-    code=translate(prog); got,err=bf_run(code,inp)
+    code=translate(prog); got,err=bfr(code,inp)
     if got==exp: ok+=1
     else:
         fail+=1; print(f"  FAIL {name}: exp={exp!r} got={got!r} {err or ''}")

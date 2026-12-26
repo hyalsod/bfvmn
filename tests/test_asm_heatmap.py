@@ -6,7 +6,7 @@
   1. rvasm 符号表导出 instructions（地址/大小/源行号/文本）；
   2. Python 编译链的映射确定性：BF 区间恰好覆盖全部 BF 指令、无空洞，
      同一源码重复编译得到逐字节相同的 region_map.tsv / region_counts.tsv；
-  3. bf_run 按区间聚合的计数与逐字符计数一致（折叠与 --no-fold 也一致）；
+  3. bfr 按区间聚合的计数与逐字符计数一致（折叠与 --no-fold 也一致）；
   4. --asm-heatmap 生成的 HTML 自包含报告、模型 JSON 与统计总步数自洽；
   5. 区域映射/选项错误的明确报错。
 """
@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 import build as bfbuild  # noqa: E402
 import rvasm  # noqa: E402
 
-BF_RUN = ROOT / "build" / "bf_run.exe"
+BFR = ROOT / "build" / "bfr.exe"
 SRC_C = """\
 int main_(void) {
     volatile int n = 4;
@@ -38,7 +38,7 @@ int main_(void) {
 
 
 def ensure_runner() -> Path:
-    return bfbuild.ensure(BF_RUN)
+    return bfbuild.ensure(BFR)
 
 
 def run_cli(argv, timeout=180):
@@ -87,7 +87,7 @@ class TestAssemblerListing(unittest.TestCase):
 
 
 class TestRegionAggregation(unittest.TestCase):
-    """bf_run --heatmap-region-map/--heatmap-region-data 精确聚合。"""
+    """bfr --heatmap-region-map/--heatmap-region-data 精确聚合。"""
 
     SRC = "+++[>++<-]>."
     CODE = [1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 1, 1]

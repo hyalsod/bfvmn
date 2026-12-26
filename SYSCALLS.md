@@ -2,7 +2,7 @@
 
 使用 `--linux-syscalls` 编译后，`ecall` 使用 Linux RISC-V（asm-generic RV32）
 约定：调用号放在 `a7`，参数放在 `a0` 起的寄存器中，结果写回 `a0`。错误返回负的
-Linux errno。编译结果仍是标准 Brainfuck；`bf_run --linux-syscalls` 解释它的
+Linux errno。编译结果仍是标准 Brainfuck；`bfr --linux-syscalls` 解释它的
 输入输出协议。不指定此选项时，原有的项目字节 I/O 约定保持不变。
 
 编译器在生成代码时知道每个调用号哪些参数是缓冲区，并把缓冲区内容随请求发给
@@ -24,13 +24,13 @@ python compiler.py examples/linux_sysinfo.c --entry main_ --linux-syscalls --run
 
 ```powershell
 python compiler.py examples/linux_echo.c --entry main_ --linux-syscalls -o build/echo.bfc
-build/bf_run.exe --linux-syscalls build/echo.bfc
+build/bfr.exe --linux-syscalls build/echo.bfc
 ```
 
 调试协议时添加 `--trace-syscalls`：
 
 ```powershell
-build/bf_run.exe --linux-syscalls --trace-syscalls build/echo.bfc
+build/bfr.exe --linux-syscalls --trace-syscalls build/echo.bfc
 ```
 
 跟踪信息写到标准错误，即使启用 `--quiet` 也会输出。每次调用显示原始请求

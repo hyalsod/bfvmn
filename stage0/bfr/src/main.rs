@@ -126,7 +126,7 @@ fn main() {
             None
         };
         let mut heat = Heat::new(
-            cfg.heat_code.is_some(),
+            cfg.heat_code.is_some() || cfg.heat_region_map.is_some(),
             cfg.heat_mem.is_some(),
             cfg.heat_ptr.is_some(),
             &loaded.ops,

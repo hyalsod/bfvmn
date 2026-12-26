@@ -8,7 +8,7 @@
     .s      --(stage2/rvasm.py)-->  平坦镜像 + 符号表
     镜像    --(stage2/rv32i_to_s1.py)-->  stage1 程序
     stage1  --(stage1/s1_to_bf.py)-->  标准 Brainfuck
-    标准 BF --(stage0/bf_run.c)-->  真实执行
+    标准 BF --(stage0/bfr)-->       真实执行
 
 ## 用法
 
@@ -200,9 +200,9 @@ def stage1_to_bfc(s1_path: Path, bfc_path: Path,
 
 
 def bf_text_to_bfc(code: str, bfc_path: Path) -> tuple[int, int]:
-    """把内存里的 BF 文本直接压成 .bfc（整份文本过一遍 LZMA，格式见 bf_run.c 第六节）。
+    """把内存里的 BF 文本直接压成 .bfc（整份文本过一遍 LZMA，格式见 stage0/bfc.py）。
 
-    bf_run 直接执行 .bfc，所以压缩对使用者是透明的：体积更小，语义与步数
+    bfr 直接执行 .bfc，所以压缩对使用者是透明的：体积更小，语义与步数
     完全一致。返回 (原始字节数, 压缩后字节数)。
     """
     sys.path.insert(0, str(HERE / "stage0"))
@@ -268,7 +268,7 @@ def main(argv: list[str]) -> int:
         # 才产出未压缩的 BF 文本。
         #
         # 未压缩产物动辄几百 MB，几乎没有理由默认生成它；而 .bfc 体积小几百倍、
-        # bf_run 直接能跑，语义与步数完全一致。所以把「大文件」变成需要主动
+        # bfr 直接能跑，语义与步数完全一致。所以把「大文件」变成需要主动
         # 要求的例外，而不是默认行为。
         #
         # 关键：压缩路径下 BF 文本全程留在内存，绝不先落盘再读回来压。
@@ -374,16 +374,8 @@ def main(argv: list[str]) -> int:
             sys.path.insert(0, str(HERE / "stage0"))
             import build as bfbuild
 
-            runner = HERE / "build" / "bf_run.exe"
+            runner = HERE / "build" / ("bfr.exe" if os.name == "nt" else "bfr")
             if bfbuild.needs_rebuild(runner):
-                # 正在运行的 Windows 可执行文件无法被替换，所以退到临时目录
-                # 编一份，避免拿到「旧构建 + 新语义」这种最难查的组合。
-                cc = os.environ.get("BFVMN_CC", "gcc")
-                if not shutil.which(cc):
-                    print("请用宿主机 C 编译器构建 bf_run（见 stage0/build.py）",
-                          file=sys.stderr)
-                    return 1
-                runner = tmpdir / "bf_run.exe"
                 bfbuild.build(runner, opt="-O3", stdout=sys.stderr)
             cmd = [str(runner), "--max-steps", args.max_steps]
             if args.linux_syscalls:

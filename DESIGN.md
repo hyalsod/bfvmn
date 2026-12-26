@@ -18,14 +18,14 @@
     │  stage1/s1_to_bf.py                         （polyfill：stage1 → stage0）
     ▼
   标准 Brainfuck                                  ← stage0 视界：8 位 cell
-    │  stage0/bf_run.c                            （解释器）
+    │  stage0/bfr                              （解释器）
     ▼
   执行
 ```
 
 | Stage | 语言 | 单元 | 内存模型 | 实现 |
 | --- | --- | --- | --- | --- |
-| stage0 | 标准 Brainfuck | 8 位 | 单磁带、单指针、向右无限 | `stage0/bf_run.c` |
+| stage0 | 标准 Brainfuck | 8 位 | 单磁带、单指针、向右无限 | `stage0/bfr` |
 | stage1 | 三磁带 32 位 BF + 字运算 | 32 位 × 3 条磁带 | 三条独立指针 | `stage1/s1_to_bf.py` 翻译到 stage0 |
 | stage2 | RV32I | 32 位寄存器 + 寄存器 | 平坦字节寻址 | `stage2/rv32i_to_s1.py` 编译到 stage1 |
 | 前端 | C | — | — | 真实 GCC（rv32i） |
@@ -35,7 +35,7 @@
 ### stage0：标准 Brainfuck
 
 8 位 cell（模 256 环绕），磁带向右可扩展。这是唯一的真实执行层。
-`bf_run.c` 按需增长磁带，默认上限 `1<<26` 字节。EOF 写入 0。
+`bfr` 按需增长磁带，默认上限 `1<<26` 字节。EOF 写入 0。
 
 ### stage1：三磁带 32 位 BF
 
@@ -100,7 +100,7 @@ RV32I 是任意 CFG，stage1 只有循环、没有 `goto`。做法：
 
 | 风险 | 对策 |
 | --- | --- |
-| polyfill 过大，BF 文件爆炸 | 生成器按宏复用；运行期折叠（`bf_run` 把相邻 `+ - > <` 折成计数操作） |
+| polyfill 过大，BF 文件爆炸 | 生成器按宏复用；运行期折叠（`bfr` 把相邻 `+ - > <` 折成计数操作） |
 | C 程序用到未实现的 RV32I 指令 | `rv32i_to_s1.py` 对未实现指令**报错并列出**，不静默生成错码 |
 | gcc 生成 `__mulsi3` 等 libgcc 调用 | `-nostdlib -ffreestanding`；用 `--arch rv32im` 让 32 位乘除内联为 M 指令 |
 | 执行太慢 | 分阶段可测：先用 stage1 参考解释器（快），再用 stage0；`--max-steps` 限步 |
@@ -109,7 +109,7 @@ RV32I 是任意 CFG，stage1 只有循环、没有 `goto`。做法：
 ## 6. 文件清单
 
 ```
-stage0/bf_run.c              stage0 原生解释器（折叠优化、步数统计）
+stage0/bfr/             stage0 原生解释器（优化解释器、JIT/AOT、热力图、syscall）
 stage1/SPEC.md               stage1 语言规范（权威）
 stage1/ref_s1.py             stage1 Python 参考解释器
 stage1/s1_to_bf.py           stage1 → stage0 polyfill

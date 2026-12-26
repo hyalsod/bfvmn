@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tests/test_heatmap.py —— bf_run 热力图（代码 / 内存 / 指针）测试。
+"""tests/test_heatmap.py —— bfr 热力图（代码 / 内存 / 指针）测试。
 
 验证：
   1. 原始计数精确符合手算（逐字符代码执行次数、内存访问次数、指针驻留步数）；
@@ -21,11 +21,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "stage0"))
 import build as bfbuild  # noqa: E402
 
-BF_RUN = ROOT / "build" / "bf_run.exe"
+BFR = ROOT / "build" / "bfr.exe"
 
 
 def ensure_runner() -> Path:
-    return bfbuild.ensure(BF_RUN)
+    return bfbuild.ensure(BFR)
 
 
 def run_cli(argv, timeout=120):

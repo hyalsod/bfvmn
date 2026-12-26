@@ -119,7 +119,9 @@ fn dead_store_pass(ops: &mut [RawOp]) {
                 }
                 if let Some(pos) = pending.iter().position(|e| e.0 == p) {
                     let (_, old_idx, old_w) = pending.swap_remove(pos);
+                    let old_val = ops[old_idx].val;
                     ops[old_idx] = tombstone();
+                    ops[i].val = old_val.wrapping_add(ops[i].val);
                     ops[i].w = ops[i].w.saturating_add(old_w);
                 }
                 pending.push((p, i, ops[i].w));
@@ -321,7 +323,7 @@ fn compact_raw(mut ops: Vec<RawOp>) -> Vec<RawOp> {
 }
 
 // ---------------------------------------------------------------------------
-// Loop classification (mirrors bf_run's classify_loop / byte / walk decoders)
+// Loop classification (clear / linear / byte / walk decoders)
 // ---------------------------------------------------------------------------
 
 fn classify_linear(
