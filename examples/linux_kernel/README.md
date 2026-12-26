@@ -38,8 +38,10 @@ PID 1 exiting panics the kernel.
 | [`scripts/build_sim_kernel.sh`](scripts/build_sim_kernel.sh) | embeds the rootfs and command line into `vmlinux.sim.bin` |
 | [`scripts/test_bash_qemu.sh`](scripts/test_bash_qemu.sh) | cross-checks the same userland under QEMU |
 | [`sim/rv32sim.c`](sim/rv32sim.c) | reference RV32IMA simulator with CLINT, PLIC and 8250 UART |
+| [`sim/spike_rv32sim.c`](sim/spike_rv32sim.c) | freestanding simulator for the BF-compiled path |
 | [`sim/virt.dtb`](sim/virt.dtb) | QEMU `virt` device tree consumed by the kernel |
 | [`scripts/test_sim.sh`](scripts/test_sim.sh) | builds and runs the simulator, checks for the `uname` line |
+| [`PLAN.md`](PLAN.md) | working plan for the Linux-on-BF milestone |
 | [`phase0/`](phase0) | Phase 0 ELF statistics and stage2 trial output |
 
 ## Kernel minimization

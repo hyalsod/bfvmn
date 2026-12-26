@@ -1,0 +1,111 @@
+sim-in-BF minimal feasibility spike
+===================================
+
+Source: examples/linux_kernel/sim/spike_rv32sim.c
+Guest: 211 RV32IM instructions (50-iteration loop with addi/sw/lw/bne,
+       then 'O', 'K', newline written to guest UART, then ebreak).
+Host:  freestanding RV32IM C subset: no libc, no malloc, no file I/O,
+       32-bit integers, 4 KiB guest RAM, 4 KiB workspace.
+
+Build command:
+  python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
+      -o /tmp/spike_rv32sim.bfc --arch rv32im --ram-bytes 4096 --keep
+
+Build measurements:
+  host .text                      1,656 bytes
+  host .rodata                      164 bytes
+  host .bss                       4,236 bytes
+  stage1 prog.s1                   81 KB
+  BF commands (uncompressed)  41,742,146 bytes (~41.7 MB)
+  compressed .bfc                 85,883 bytes
+  compile wall time                1.35 s
+  bfr parse + optimize             0.07 s
+  AOT cache file                  462 KB
+
+Run measurements (bfr --stats-json --no-cache --backend jit):
+  guest instructions executed        211
+  BF steps executed          178,768,237,223 (~1.79e11)
+  BF steps per guest insn        847,243,778 (~8.47e8)
+  run_seconds (JIT)                  0.110 s
+  wall_seconds (JIT)                 0.184 s
+  steps_per_second              1.62e12
+  output                               OK
+
+Interpreter backend: run_seconds 0.113 s, wall_seconds 0.187 s.
+AOT cache warm run:  wall_seconds 0.121 s.
+
+16 KiB guest RAM variant:
+  .text unchanged (1,656 bytes), .bfc 87,577 bytes (+1,694 bytes).
+
+Extrapolation:
+  The reference RV32IMA simulator needs between 95M and 100M guest
+  instructions to reach the bash `uname -a` output.  Using the measured
+  ~8.47e8 BF steps per guest instruction gives ~8.5e16 BF steps for 1e8
+  guest instructions.  At the measured 1.62e12 BF steps/s this is about
+  52,000 s (14.5 hours) even for this optimistic spike.
+
+  The spike only models 4 hot instruction types (addi/sw/lw/bne), has a
+  4 KiB guest RAM and no CSR/atomic/privileged/trap/PLIC/64-bit logic.
+  A full BF-friendly simulator would execute more host instructions per
+  guest instruction, so this 14.5 hour figure is a lower bound; a full
+  Linux boot is expected to take tens of hours to days.
+
+Conclusion:
+  Static BF size/compile time are small (86 KB .bfc for the spike; full
+  simulator likely still small), but the interpretation layer makes
+  runtime impractical for a full Linux boot.  Keep rv32sim as the
+  reference model; direct kernel lowering or a static kernel-to-C/runtime
+  hybrid is the viable performance path.
+
+Full spike_rv32sim (Linux image)
+================================
+
+Source: examples/linux_kernel/sim/spike_rv32sim.c (freestanding port of
+rv32sim.c; RV32IMA + Zicsr, M/S/U, CLINT, PLIC, 8250 UART, 4 MiB guest RAM).
+Input: kernel image (1,316,284 bytes) + 4 MiB DTB (5,036 bytes) packed as
+ASCII hex by scripts/make_spike_input.py (2,642,648 bytes).
+
+Native verification:
+  gcc -O2 -Wall -Wextra -DSPIKE_HOST spike_rv32sim.c
+  --hex spike_input.hex 120000000
+  Output includes:
+    Linux version 6.12.0 ...
+    Memory: 2496K/4096K available ...
+    Run /init as init process
+    Linux (none) 6.12.0 ... riscv32
+  Stops at pc=800ca0d0 priv=3 mtime=0000000007278eed.
+
+BF build:
+  python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
+      -o build/phase0/spike_rv32sim.bfc --arch rv32im --ram-bytes 4096
+  host .text                   8,844 bytes
+  host .bss                4,195,344 bytes (guest_ram 4 MiB)
+  host .rodata                     0 bytes
+  compile wall time              16.8 s
+  compressed .bfc              776,471 bytes
+  tape span                 71,461,252 bytes (use --max-tape 134217728)
+
+BF input load only (load_hex_stream, no guest execution):
+  BF steps                 6,530,827,493,981,157 (~6.53e15)
+  run_seconds                      73.5 s
+  steps_per_second            8.89e13
+  output                           L
+
+Full BF run with the real image:
+  bfr --stats-json --no-cache --backend jit --max-tape 134217728 \
+      --max-steps 50000000000000000 -i spike_input.hex spike_rv32sim.bfc
+  steps                    50,000,000,000,000,000 (~5.0e16)
+  run_seconds                      170.7 s
+  steps_per_second            2.93e14
+  output                           (none yet)
+  stop                             max_steps
+
+The 4 MiB guest RAM uses the new 24-bit f/F (%) indexed access from the
+compiler.  Each dynamic memory access costs roughly 1e9-4e9 counted BF
+steps, and aligned word accesses were used to avoid four byte accesses per
+fetch.  Input loading alone is 6.53e15 steps (~73.5 s); the guest then has
+about 4.35e16 steps available in the run above, which is not enough to reach
+the first kernel console message (first output appears between 400k and
+450k guest instructions in the native model).  A full BF boot is therefore
+expected to take hours; the native build is the correctness reference and
+the BF build is used for short smoke tests.

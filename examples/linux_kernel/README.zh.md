@@ -36,8 +36,10 @@ Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
 | [`scripts/build_sim_kernel.sh`](scripts/build_sim_kernel.sh) | 把 rootfs 和命令行嵌入 `vmlinux.sim.bin` |
 | [`scripts/test_bash_qemu.sh`](scripts/test_bash_qemu.sh) | 在 QEMU 下交叉验证同一用户态 |
 | [`sim/rv32sim.c`](sim/rv32sim.c) | 带 CLINT、PLIC 和 8250 UART 的 RV32IMA 参考模拟器 |
+| [`sim/spike_rv32sim.c`](sim/spike_rv32sim.c) | 面向 BF 编译路径的 freestanding 模拟器 |
 | [`sim/virt.dtb`](sim/virt.dtb) | 内核读取的 QEMU `virt` 设备树 |
 | [`scripts/test_sim.sh`](scripts/test_sim.sh) | 编译并运行模拟器，检查 `uname` 输出 |
+| [`PLAN.zh.md`](PLAN.zh.md) | Linux-on-BF 里程碑的工作规划 |
 | [`phase0/`](phase0) | Phase 0 的 ELF 统计与 stage2 试跑结果 |
 
 ## 内核裁剪
