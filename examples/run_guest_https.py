@@ -120,8 +120,13 @@ def main() -> int:
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+    ciphers = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256"
+    try:
+        # OpenSSL 3 defaults to security level 2, which rejects 1024-bit RSA keys.
+        context.set_ciphers(ciphers + ":@SECLEVEL=1")
+    except ssl.SSLError:
+        context.set_ciphers(ciphers)
     context.load_cert_chain(args.cert, args.key)
-    context.set_ciphers("ECDHE-RSA-AES128-GCM-SHA256")
     listener = socket.socket()
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind((args.host, args.port))

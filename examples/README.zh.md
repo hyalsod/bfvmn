@@ -467,11 +467,12 @@ BearSSL 源码路径后运行 `python tests/test_linux_https.py`。
 
 `examples/run_guest_https.py` 启动本地 TLS 1.2 测试服务器、运行客体并核对完整
 响应。客户端通过 stdout 报告信任锚、证书链、RSA/ECDSA 验签、EC 点乘、连接、
-TLS 握手、请求发送和响应完成等阶段；耗时密码运算只在开始和结束各输出一行。失败
-时打印 BearSSL 错误码，运行脚本把这些调试行加 `guest:` 前缀显示。构建选项
-`--rsa-progress N` 控制 RSA 验签内部进度：每完成 N 个指数窗口输出一行（默认 `1`；
-`0` 只保留开始 / 结束）。该选项只适用于使用 BearSSL 默认 i15 RSA 实现的构建，
-会增加输出开销。
+TLS 握手、请求发送和响应完成等阶段；耗时密码运算只在开始和结束各输出一行。
+客户端还输出信任锚的主题与密钥、每张证书的主题、密钥和 CA 标志，并在响应结束后
+输出一行 `https: trust chain:`，按顺序列出已验证证书及信任锚。失败时打印 BearSSL
+错误码，运行脚本把这些调试行加 `guest:` 前缀显示。构建选项 `--rsa-progress N`
+控制 RSA 验签内部进度：每完成 N 个指数窗口输出一行（默认 `1`；`0` 只保留开始 /
+结束）。该选项只适用于使用 BearSSL 默认 i15 RSA 实现的构建，会增加输出开销。
 
 使用本地 BearSSL 源码和测试证书一键重建并运行：
 
@@ -493,6 +494,12 @@ python examples/run_guest_https.py
 python examples/run_https.py local --aot
 python examples/run_https.py public https://www.bearssl.org/ --print-body
 ```
+
+`run_https.py local` 在 `build/guest-https-test/` 下生成或复用本地根 CA 和
+`localhost` 服务器证书。`--cert-type rsa|ec` 选择 RSA（默认）或 P-256 ECDSA
+密钥，`--rsa-bits 1024|2048|3072|4096` 设置 RSA 密钥位数（默认 2048）。RSA 与
+EC 文件分别使用 `rsa-` 和 `ec-` 前缀。客体镜像内嵌根 CA，因此证书、构建输入、
+主机、端口或路径变化时会重建 `build/https-debug.bfc`。
 
 ### https_client.c —— 原生 TCP socket 客户端
 

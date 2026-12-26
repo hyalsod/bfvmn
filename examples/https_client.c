@@ -224,6 +224,7 @@ static int https_get(const char *host, const char *port, const char *target,
     configure_tls(&client, &verifier, ca);
     configure_debug_x509(&debug_x509, &verifier, debug_write, NULL);
     configure_debug_crypto(&debug_crypto, &client, &verifier, debug_write, NULL);
+    https_debug_write_anchor(debug_write, NULL, ca->dn.data, ca->dn.len, &ca->pkey);
     br_ssl_engine_set_x509(&client.eng, &debug_x509.vtable);
     br_x509_minimal_set_time(&verifier, (uint32_t)(now / 86400) + 719528u,
                             (uint32_t)(now % 86400));
@@ -234,6 +235,9 @@ static int https_get(const char *host, const char *port, const char *target,
         ok = br_sslio_write_all(&io, request, (size_t)n) == 0 &&
              br_sslio_flush(&io) == 0 && copy_response(&io, &client.eng) &&
              fflush(stdout) == 0;
+        if (ok) {
+            https_debug_write_chain(&debug_x509, ca->dn.data, ca->dn.len);
+        }
     }
     closesocket(fd);
     if (!ok) fprintf(stderr, "HTTPS transfer failed (BearSSL error %d)\n",

@@ -500,11 +500,14 @@ certificates. Set `BFVMN_BEARSSL` to the BearSSL source path and run
 and checks the full response. The client reports stages on stdout (trust
 anchor, certificate chain, RSA/ECDSA verification, EC multiplication,
 connection, TLS handshake, request sent, response complete); expensive
-cryptographic operations print only start/end lines. Failures also print
-BearSSL error codes, and the runner prefixes debug lines with `guest:`. The
-build option `--rsa-progress N` prints one line per N RSA exponent windows
-(default `1`; `0` prints only start/end). It only applies to builds using
-BearSSL's default i15 RSA implementation and adds output overhead.
+cryptographic operations print only start/end lines. It also prints the trust
+anchor subject and key, each certificate's subject, key and CA flag, and after
+the response a `https: trust chain:` line listing the verified certificates
+followed by the trust anchor. Failures also print BearSSL error codes, and the
+runner prefixes debug lines with `guest:`. The build option `--rsa-progress N`
+prints one line per N RSA exponent windows (default `1`; `0` prints only
+start/end). It only applies to builds using BearSSL's default i15 RSA
+implementation and adds output overhead.
 
 Rebuild and run with local BearSSL source and test certificates:
 
@@ -526,6 +529,13 @@ wraps local and public requests:
 python examples/run_https.py local --aot
 python examples/run_https.py public https://www.bearssl.org/ --print-body
 ```
+
+`run_https.py local` creates or reuses the root CA and `localhost` server
+certificate under `build/guest-https-test/`. `--cert-type rsa|ec` selects RSA
+(default) or P-256 ECDSA keys, and `--rsa-bits 1024|2048|3072|4096` sets the RSA
+key size (default 2048). RSA and EC files use the `rsa-` and `ec-` prefixes.
+Because the guest image embeds the root CA, `build/https-debug.bfc` is rebuilt
+when the certificate, build inputs, host, port or path change.
 
 ### https_client.c — native TCP socket client
 

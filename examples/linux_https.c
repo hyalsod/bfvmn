@@ -187,6 +187,7 @@ int main_(void)
     trust.dn.len = dn_size;
     trust.flags = BR_X509_TA_CA;
     trust.pkey = *key;
+    https_debug_write_anchor(debug_write, 0, dn, dn_size, &trust.pkey);
     if (linux_clock_gettime(LINUX_CLOCK_REALTIME, &now) != 0 || now.tv_sec < 0 ||
         linux_getrandom(seed, sizeof(seed), 0) != sizeof(seed)) {
         DEBUG("https: clock or random source failed\n");
@@ -228,8 +229,12 @@ int main_(void)
         if (ok) {
             DEBUG("https: TLS handshake complete, request sent\n");
             ok = copy_response(&io);
-            if (ok) DEBUG("\nhttps: response complete\n");
-            else DEBUG("https: response parsing or transfer failed, BearSSL error ");
+            if (ok) {
+                DEBUG("\nhttps: response complete\n");
+                https_debug_write_chain(&debug_x509, dn, dn_size);
+            } else {
+                DEBUG("https: response parsing or transfer failed, BearSSL error ");
+            }
         } else {
             DEBUG("https: TLS handshake or request failed, BearSSL error ");
         }

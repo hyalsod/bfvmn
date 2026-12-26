@@ -31,6 +31,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BEARSSL_VERSION = "bearssl-0.6"
 BEARSSL_URL = "https://bearssl.org/bearssl-0.6.tar.gz"
 GCC_NAMES = ("riscv-none-elf-gcc", "riscv64-unknown-elf-gcc", "riscv32-esp-elf-gcc")
+CERT_TYPES = ("rsa", "ec")
+RSA_BITS_CHOICES = (1024, 2048, 3072, 4096)
+EC_CURVE_NAME = "P-256"
 BUILD_INPUTS = (
     "examples/build_linux_https.py",
     "examples/linux_https.c",
@@ -127,20 +130,32 @@ def find_runner() -> Path:
     raise SystemExit("stage0/build.py 未生成 bfr 可执行文件")
 
 
-def ensure_certs(directory: Path) -> tuple[Path, Path, Path]:
+def ensure_certs(directory: Path, cert_type: str = "rsa",
+                 rsa_bits: int = 2048) -> tuple[Path, Path, Path]:
     """Create or reuse the local CA, server certificate and key used by run_guest_https.py."""
     try:
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
         from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
     except ImportError as exc:
         raise SystemExit("local 模式需要 cryptography：pip install cryptography") from exc
 
+    if cert_type not in CERT_TYPES:
+        raise ValueError(f"unsupported certificate type: {cert_type}")
+    if cert_type == "rsa" and rsa_bits not in RSA_BITS_CHOICES:
+        raise ValueError(f"unsupported RSA key size: {rsa_bits}")
+
     directory.mkdir(parents=True, exist_ok=True)
-    root_der = directory / "rsa-root.der"
-    leaf_pem = directory / "rsa-leaf.pem"
-    leaf_key = directory / "rsa-leaf.key"
+    root_der = directory / f"{cert_type}-root.der"
+    leaf_pem = directory / f"{cert_type}-leaf.pem"
+    leaf_key = directory / f"{cert_type}-leaf.key"
+
+    def key_matches(key) -> bool:
+        if cert_type == "rsa":
+            return isinstance(key, rsa.RSAPublicKey) and key.key_size == rsa_bits
+        return (isinstance(key, ec.EllipticCurvePublicKey)
+                and isinstance(key.curve, ec.SECP256R1))
 
     def usable() -> bool:
         if not (root_der.is_file() and leaf_pem.is_file() and leaf_key.is_file()):
@@ -157,16 +172,25 @@ def ensure_certs(directory: Path) -> tuple[Path, Path, Path]:
             if "localhost" not in san.get_values_for_type(x509.DNSName):
                 return False
             leaf.verify_directly_issued_by(root)
-            return True
+            if not key_matches(root.public_key()) or not key_matches(leaf.public_key()):
+                return False
+            private = serialization.load_pem_private_key(leaf_key.read_bytes(), password=None)
+            return private.public_key() == leaf.public_key()
         except Exception:
             return False
 
     if usable():
         return root_der, leaf_pem, leaf_key
 
-    print("certs: 生成本地 CA 与 localhost 服务器证书", flush=True)
+    def make_key():
+        if cert_type == "rsa":
+            return rsa.generate_private_key(public_exponent=65537, key_size=rsa_bits)
+        return ec.generate_private_key(ec.SECP256R1())
+
+    description = f"{rsa_bits}-bit RSA" if cert_type == "rsa" else EC_CURVE_NAME
+    print(f"certs: 生成本地 CA 与 localhost 服务器证书（{description}）", flush=True)
     now = datetime.now(timezone.utc)
-    root_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    root_key = make_key()
     root_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "BFVMN Local Test Root")])
     root_cert = (
         x509.CertificateBuilder()
@@ -178,7 +202,7 @@ def ensure_certs(directory: Path) -> tuple[Path, Path, Path]:
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(root_key, hashes.SHA256())
     )
-    leaf_key_obj = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    leaf_key_obj = make_key()
     leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
     leaf_cert = (
         x509.CertificateBuilder()
@@ -219,12 +243,24 @@ def build_stamp() -> str:
     return digest.hexdigest()[:16]
 
 
+def extra_option(extra: list[str], name: str, default: str) -> str:
+    value = default
+    for index, item in enumerate(extra):
+        if item == name and index + 1 < len(extra):
+            value = extra[index + 1]
+        elif item.startswith(name + "="):
+            value = item.split("=", 1)[1]
+    return value
+
+
 def run_local(args: argparse.Namespace, extra: list[str]) -> int:
     bearssl = find_bearssl(args.bearssl)
     gcc = find_gcc()
     runner = find_runner()
-    ca, cert, key = ensure_certs(ROOT / "build" / "guest-https-test")
+    ca, cert, key = ensure_certs(ROOT / "build" / "guest-https-test",
+                                 args.cert_type, args.rsa_bits)
     program = ROOT / "build" / "https-debug.bfc"
+    stamp_path = program.with_name(program.name + ".stamp")
 
     command = [
         sys.executable, str(ROOT / "examples" / "run_guest_https.py"),
@@ -232,12 +268,27 @@ def run_local(args: argparse.Namespace, extra: list[str]) -> int:
         "--cert", str(cert), "--key", str(key), "--root-ca", str(ca),
         "--runner", str(runner),
     ]
+    expected_stamp = None
     if "--program" not in extra:
         command += ["--program", str(program)]
-        if "--rebuild" in extra or not program.is_file():
+        digest = hashlib.sha256()
+        digest.update(build_stamp().encode("ascii"))
+        digest.update(b"\0")
+        digest.update(ca.read_bytes())
+        for option, default in (("--host", "127.0.0.1"),
+                                ("--port", "18449"),
+                                ("--path", "/")):
+            digest.update(f"\0{option}={extra_option(extra, option, default)}".encode())
+        expected_stamp = digest.hexdigest()
+        stale = (not program.is_file() or not stamp_path.is_file()
+                 or stamp_path.read_text(encoding="ascii").strip() != expected_stamp)
+        if "--rebuild" in extra or stale:
             command.append("--rebuild")
     command += extra
-    return subprocess.run(command, cwd=ROOT, env=child_env(gcc)).returncode
+    result = subprocess.run(command, cwd=ROOT, env=child_env(gcc))
+    if result.returncode == 0 and expected_stamp is not None:
+        stamp_path.write_text(expected_stamp + "\n", encoding="ascii")
+    return result.returncode
 
 
 def load_ca_bytes(path: Path) -> bytes:
@@ -398,6 +449,10 @@ def main(argv: list[str] | None = None) -> int:
 
     local = subparsers.add_parser("local", help="配置环境后调用 run_guest_https.py")
     local.add_argument("--bearssl", type=Path, help="BearSSL 0.6 源码目录")
+    local.add_argument("--cert-type", choices=CERT_TYPES, default="rsa",
+                       help="本地服务器证书密钥类型（默认 rsa）")
+    local.add_argument("--rsa-bits", type=int, choices=RSA_BITS_CHOICES, default=2048,
+                       help="RSA 证书位数，仅 --cert-type rsa 生效（默认 2048）")
 
     public = subparsers.add_parser("public", help="配置环境并请求公网 HTTPS 站点")
     public.add_argument("url", help="https:// 开头的目标 URL")
