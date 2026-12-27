@@ -134,13 +134,31 @@ def looks_like_bfc(blob: bytes) -> bool:
     return len(blob) >= HEADER_SIZE and blob[:4] == MAGIC + bytes([VERSION])
 
 
+def _parse_header(header: bytes) -> int:
+    """Validate a .bfc header and return its declared BF byte count."""
+    if len(header) < HEADER_SIZE or header[:3] != MAGIC:
+        raise ValueError("not a .bfc file")
+    if header[3] != VERSION:
+        raise ValueError(f"unsupported .bfc version {header[3]}")
+    return struct.unpack_from("<Q", header, 8)[0]
+
+
+def get_info(blob: bytes) -> tuple[int, int]:
+    """Read .bfc sizes without decoding. Returns (compressed, uncompressed)."""
+    return len(blob), _parse_header(blob)
+
+
+def get_file_info(src: Path) -> tuple[int, int]:
+    """Read .bfc sizes from its header without decoding the payload."""
+    compressed = src.stat().st_size
+    with src.open("rb") as stream:
+        uncompressed = _parse_header(stream.read(HEADER_SIZE))
+    return compressed, uncompressed
+
+
 def decode(blob: bytes) -> tuple[bytes, int]:
     """Decode .bfc back to BF text. Returns (text, command count) for verification/tests."""
-    if len(blob) < HEADER_SIZE or blob[:3] != MAGIC:
-        raise ValueError("not a .bfc file")
-    if blob[3] != VERSION:
-        raise ValueError(f"unsupported .bfc version {blob[3]}")
-    want = struct.unpack_from("<Q", blob, 8)[0]
+    want = _parse_header(blob)
 
     # Empty programs are valid: like bfr, skip the payload and return directly
     if want == 0:
@@ -187,8 +205,11 @@ def main(argv: list[str]) -> int:
         description="把 .bf 压缩成 .bfc，或把 .bfc 解压成 .bf（7-Zip LZMA）")
     ap.add_argument("source", help="输入的 .bf 或 .bfc 文件")
     ap.add_argument("-o", "--output", help="输出文件（默认按输入文件替换扩展名）")
-    ap.add_argument("--decompress", action="store_true",
-                    help="解压输入的 .bfc，而不是压缩 .bf")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--decompress", action="store_true",
+                      help="解压输入的 .bfc，而不是压缩 .bf")
+    mode.add_argument("--info", action="store_true",
+                      help="只查看 .bfc 大小信息，不解压数据")
     ap.add_argument("--preset", type=int, default=LZMA_PRESET,
                     help=f"LZMA preset（默认 {LZMA_PRESET}；越大越慢越小）")
     ap.add_argument("--verify", action="store_true",
@@ -199,6 +220,22 @@ def main(argv: list[str]) -> int:
     if not src.exists():
         print(f"找不到 {src}", file=sys.stderr)
         return 2
+
+    if args.info:
+        try:
+            compressed, raw = get_file_info(src)
+        except OSError as exc:
+            print(f"读取失败：{exc}", file=sys.stderr)
+            return 1
+        except ValueError as exc:
+            print(f"查看失败：{exc}", file=sys.stderr)
+            return 1
+        ratio = (compressed / raw * 100.0) if raw else 0.0
+        print(f"{src}")
+        print(f"  压缩大小：{compressed} 字节")
+        print(f"  解压后大小：{raw} 字节")
+        print(f"  压缩率：{ratio:.3f}%")
+        return 0
 
     if args.decompress:
         dst = Path(args.output) if args.output else src.with_suffix(".bf")

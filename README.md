@@ -285,11 +285,14 @@ python compiler.py examples/md5.c -o build/md5.bfc   # default: compressed
 python compiler.py examples/md5.c --no-compress      # plain .bf
 .\build\bfr.exe build\md5.bfc < input.txt
 python stage0/bfc.py build/md5.bf --verify           # compress an existing .bf and verify
+python stage0/bfc.py --info build/md5.bfc            # show sizes without decoding
 python stage0/bfc.py --decompress build/md5.bfc      # restore build/md5.bf
 ```
 
-`stage0/bfc.py --decompress` validates the `.bfc` header and LZMA payload before
-writing the decoded BF text. Use `-o` to choose a different output path.
+`stage0/bfc.py --info` reads only the 24-byte `.bfc` header, so it reports the
+declared decoded size without decompressing the payload. `--decompress` validates
+the `.bfc` header and LZMA payload before writing the decoded BF text. Use `-o`
+to choose a different output path.
 
 Header layout (little-endian):
 

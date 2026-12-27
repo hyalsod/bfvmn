@@ -259,11 +259,13 @@ python compiler.py examples/md5.c -o build/md5.bfc   # 默认：压缩
 python compiler.py examples/md5.c --no-compress      # 未压缩 .bf
 .\build\bfr.exe build\md5.bfc < input.txt
 python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf 并校验
+python stage0/bfc.py --info build/md5.bfc            # 只查看大小，不解码
 python stage0/bfc.py --decompress build/md5.bfc      # 还原为 build/md5.bf
 ```
 
-`stage0/bfc.py --decompress` 会校验 `.bfc` 文件头和 LZMA 数据段，再写出解压后的
-BF 文本。使用 `-o` 可以指定其他输出路径。
+`stage0/bfc.py --info` 只读取 `.bfc` 的 24 字节文件头，不解压数据段，直接显示头部
+声明的解压后大小。`--decompress` 会校验 `.bfc` 文件头和 LZMA 数据段，再写出解压
+后的 BF 文本。使用 `-o` 可以指定其他输出路径。
 
 文件头布局（小端）：
 
