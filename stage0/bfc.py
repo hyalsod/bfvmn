@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Encoder for the Brainfuck compressed format (.bfc).
+"""Encoder and decoder for the Brainfuck compressed format (.bfc).
 
 The file is a 24-byte little-endian header followed by a raw 7-Zip LZMA1
 stream (no `.7z` container and no 13-byte `.lzma` header):
@@ -157,6 +157,12 @@ def decode(blob: bytes) -> tuple[bytes, int]:
     return data, sum(1 for b in data if b in CMDS)
 
 
+def decompress_bytes(blob: bytes) -> bytes:
+    """Decode a complete .bfc byte string and return its BF text."""
+    data, _ = decode(blob)
+    return data
+
+
 def compress_file(src: Path, dst: Path) -> tuple[int, int]:
     """Compress src (.bf) to dst (.bfc). Returns (raw bytes, compressed bytes)."""
     data = src.read_bytes()
@@ -165,23 +171,53 @@ def compress_file(src: Path, dst: Path) -> tuple[int, int]:
     return len(data), len(blob)
 
 
+def decompress_file(src: Path, dst: Path) -> tuple[int, int]:
+    """Decompress src (.bfc) to dst (.bf). Returns (compressed bytes, raw bytes)."""
+    blob = src.read_bytes()
+    data = decompress_bytes(blob)
+    dst.write_bytes(data)
+    return len(blob), len(data)
+
+
 def main(argv: list[str]) -> int:
     import argparse
     import sys
 
-    ap = argparse.ArgumentParser(description="把 .bf 压缩成 .bfc（7-Zip LZMA）")
-    ap.add_argument("source", help="输入的 .bf 文件")
-    ap.add_argument("-o", "--output", help="输出 .bfc（默认同名换扩展名）")
+    ap = argparse.ArgumentParser(
+        description="把 .bf 压缩成 .bfc，或把 .bfc 解压成 .bf（7-Zip LZMA）")
+    ap.add_argument("source", help="输入的 .bf 或 .bfc 文件")
+    ap.add_argument("-o", "--output", help="输出文件（默认按输入文件替换扩展名）")
+    ap.add_argument("--decompress", action="store_true",
+                    help="解压输入的 .bfc，而不是压缩 .bf")
     ap.add_argument("--preset", type=int, default=LZMA_PRESET,
                     help=f"LZMA preset（默认 {LZMA_PRESET}；越大越慢越小）")
     ap.add_argument("--verify", action="store_true",
-                    help="编码后解码回来逐字节比对，确认无损")
+                    help="逐字节校验输出，确认无损")
     args = ap.parse_args(argv)
 
     src = Path(args.source)
     if not src.exists():
         print(f"找不到 {src}", file=sys.stderr)
         return 2
+
+    if args.decompress:
+        dst = Path(args.output) if args.output else src.with_suffix(".bf")
+        try:
+            compressed, raw = decompress_file(src, dst)
+        except (OSError, ValueError) as exc:
+            print(f"解压失败：{exc}", file=sys.stderr)
+            return 1
+        print(f"{src} -> {dst}")
+        print(f"  {compressed} 字节 -> {raw} 字节")
+        if args.verify:
+            try:
+                ok = dst.read_bytes() == decompress_bytes(src.read_bytes())
+            except (OSError, ValueError):
+                ok = False
+            print("  verify:", "OK (逐字节一致)" if ok else "MISMATCH")
+            return 0 if ok else 1
+        return 0
+
     dst = Path(args.output) if args.output else src.with_suffix(".bfc")
 
     data = src.read_bytes()

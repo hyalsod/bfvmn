@@ -136,7 +136,7 @@ examples/linux_kernel/       最小 Linux 6.12 nommu 内核、busybox ash/uname 
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
   bfr/                       Rust 实现：优化解释器、x86-64 JIT、AOT 缓存、热力图、Linux 系统调用传输
-  bfc.py                     .bfc 编码器（解码器在 bfr 的 loader.rs 与 stage0/lzma/）
+  bfc.py                     .bfc 编码器与 Python 解码器
   build.py                   构建 build/bfr.exe（Unix 上为 bfr）
   lzma/                      7-Zip LZMA SDK 解码器（LzmaDec.c，public domain）
 
@@ -259,7 +259,11 @@ python compiler.py examples/md5.c -o build/md5.bfc   # 默认：压缩
 python compiler.py examples/md5.c --no-compress      # 未压缩 .bf
 .\build\bfr.exe build\md5.bfc < input.txt
 python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf 并校验
+python stage0/bfc.py --decompress build/md5.bfc      # 还原为 build/md5.bf
 ```
+
+`stage0/bfc.py --decompress` 会校验 `.bfc` 文件头和 LZMA 数据段，再写出解压后的
+BF 文本。使用 `-o` 可以指定其他输出路径。
 
 文件头布局（小端）：
 

@@ -151,7 +151,7 @@ examples/linux_kernel/       minimal Linux 6.12 nommu kernel, busybox ash/uname,
 stage0/                      standard Brainfuck (8-bit cells, the only real execution layer)
   bfr/                       Rust implementation: optimizing interpreter, x86-64 JIT, AOT cache,
                              heatmaps, Linux syscall transport
-  bfc.py                     .bfc encoder (decoder lives in bfr's loader.rs and stage0/lzma/)
+  bfc.py                     .bfc encoder and Python decoder
   build.py                   builds build/bfr.exe (and bfr on Unix)
   lzma/                      7-Zip LZMA SDK decoder (LzmaDec.c, public domain)
 
@@ -285,7 +285,11 @@ python compiler.py examples/md5.c -o build/md5.bfc   # default: compressed
 python compiler.py examples/md5.c --no-compress      # plain .bf
 .\build\bfr.exe build\md5.bfc < input.txt
 python stage0/bfc.py build/md5.bf --verify           # compress an existing .bf and verify
+python stage0/bfc.py --decompress build/md5.bfc      # restore build/md5.bf
 ```
+
+`stage0/bfc.py --decompress` validates the `.bfc` header and LZMA payload before
+writing the decoded BF text. Use `-o` to choose a different output path.
 
 Header layout (little-endian):
 
