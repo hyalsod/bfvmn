@@ -132,6 +132,19 @@ class LinuxSyscallTest(unittest.TestCase):
         self.assertIn(b"getpid nr=172", p.stderr)
         self.assertIn(b"a5=0x00000000", p.stderr)
 
+    def test_bfsc_init_trace(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "program.bf"
+            path.write_text(bf_output(b"\x1eBFSC_INIT\n") + ",." * 8, encoding="ascii")
+            p = subprocess.run([str(self.runner), "--quiet", "--linux-syscalls",
+                                "--trace-syscalls", "program.bf", "--", "alpha", "two words"],
+                               cwd=td, capture_output=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"[bfr:syscall] > \\x1eBFSC_INIT\\n\n", p.stderr)
+        self.assertIn(b"[bfr:syscall]   BFSC_INIT\n", p.stderr)
+        self.assertIn(b'< BFSC_INIT argc=3 argv=["program.bf", "alpha", "two words"]', p.stderr)
+        self.assertRegex(p.stderr, rb"reply_bytes=44 wire=42464931[0-9a-f]+\n")
+
     def test_extended_syscalls_c(self):
         try:
             find_gcc()

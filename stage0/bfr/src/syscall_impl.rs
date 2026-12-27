@@ -2716,6 +2716,22 @@ fn trace_frame(ls: &LinuxIo) {
     let _ = se.flush();
 }
 
+fn trace_quoted(out: &mut Vec<u8>, bytes: &[u8]) {
+    let hex = b"0123456789abcdef";
+    out.push(b'"');
+    for &c in bytes {
+        if c == b'\\' || c == b'"' {
+            out.push(b'\\');
+            out.push(c);
+        } else if (32..=126).contains(&c) {
+            out.push(c);
+        } else {
+            out.extend_from_slice(&[b'\\', b'x', hex[(c >> 4) as usize], hex[(c & 15) as usize]]);
+        }
+    }
+    out.push(b'"');
+}
+
 fn trace_text(s: &str) {
     let mut se = std::io::stderr();
     let _ = se.write_all(s.as_bytes());
@@ -2783,7 +2799,41 @@ fn sc_reply_init(ls: &mut LinuxIo) {
     ls.reply_pos = 0;
     ls.reply_len = ls.reply.len();
     if ls.trace {
-        trace_text(&format!("[bfr:syscall] < BFSC_INIT reply_bytes={}\n", ls.reply_len));
+        let mut line = b"[bfr:syscall] < BFSC_INIT".to_vec();
+        let r = &ls.init_reply;
+        if r.len() >= 8 && &r[..4] == b"BFI1" {
+            let argc = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+            line.extend_from_slice(format!(" argc={}", argc).as_bytes());
+            let mut pos = 8usize;
+            let mut shown = 0u32;
+            for i in 0..argc {
+                if pos + 4 > r.len() {
+                    break;
+                }
+                let len = u32::from_le_bytes([r[pos], r[pos + 1], r[pos + 2], r[pos + 3]]) as usize;
+                pos += 4;
+                if pos + len > r.len() {
+                    break;
+                }
+                line.extend_from_slice(if i == 0 { b" argv=[" } else { b", " });
+                trace_quoted(&mut line, &r[pos..pos + len]);
+                pos += len;
+                shown += 1;
+            }
+            if shown > 0 {
+                line.push(b']');
+            }
+        }
+        line.extend_from_slice(format!(" reply_bytes={} wire=", ls.reply_len).as_bytes());
+        let hex = b"0123456789abcdef";
+        for &b in &ls.reply {
+            line.push(hex[(b >> 4) as usize]);
+            line.push(hex[(b & 15) as usize]);
+        }
+        line.push(b'\n');
+        let mut se = std::io::stderr();
+        let _ = se.write_all(&line);
+        let _ = se.flush();
     }
 }
 
@@ -2811,6 +2861,9 @@ fn sc_execute(ls: &mut LinuxIo, ob: &mut OutBuf, input: &mut InBuf) {
     }
     let frame_len = ls.st.frame_len;
     if frame_len == 10 && &ls.st.frame[..10] == b"\x1eBFSC_INIT" {
+        if ls.trace {
+            trace_text("[bfr:syscall]   BFSC_INIT\n");
+        }
         sc_reply_init(ls);
         return;
     }

@@ -60,8 +60,10 @@ build/bfr.exe --linux-syscalls --trace-syscalls build/echo.bfc
 
 Trace lines are written to stderr even with `--quiet`. Each call shows the raw
 request (control bytes escaped as `\xNN`), call name and arguments, result and
-reply bytes. Exit calls do not return; the request is printed before a read
-that may block. `--trace-syscalls` requires `--linux-syscalls`.
+reply bytes. The `BFSC_INIT` reply line decodes `argc` and quoted `argv` entries
+in addition to the reply byte count and hex bytes. Exit calls do not return;
+the request is printed before a read that may block. `--trace-syscalls`
+requires `--linux-syscalls`.
 
 All wrappers, structures and constants are in
 [examples/linux_syscall.h](examples/linux_syscall.h). Compilation is freestanding;

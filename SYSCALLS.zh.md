@@ -50,8 +50,9 @@ build/bfr.exe --linux-syscalls --trace-syscalls build/echo.bfc
 ```
 
 跟踪信息写到 stderr，即使启用 `--quiet` 也输出。每次调用显示原始请求（控制字节
-以 `\xNN` 转义）、调用名及参数、返回值和回复字节。退出调用不返回；请求在可能阻塞
-的读操作前显示。`--trace-syscalls` 需要同时指定 `--linux-syscalls`。
+以 `\xNN` 转义）、调用名及参数、返回值和回复字节。`BFSC_INIT` 的回复行除字节数和
+回复的十六进制字节外，还会解码出 `argc` 和带引号的 `argv` 各项。退出调用不返回；
+请求在可能阻塞的读操作前显示。`--trace-syscalls` 需要同时指定 `--linux-syscalls`。
 
 所有包装函数、结构体和常量都在 [examples/linux_syscall.h](examples/linux_syscall.h)。
 本项目使用 freestanding 编译，标准库和启动代码由程序自行提供。使用
