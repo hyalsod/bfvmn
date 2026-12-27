@@ -95,8 +95,9 @@ build/bfr.exe --linux-syscalls --jit --no-cache --quiet \
 宿主程序接受 `kernel.bin dtb` 或 `--hex input.hex`。`--input FILE` 提供脚本
 console 字节，省略它时使用宿主终端。`--max-steps N` 是可选的诊断限制，默认
 无限运行。BF 构建从 `SPIKE_KERNEL_PATH` 和 `SPIKE_DTB_PATH` 指定的路径加载
-内核和 DTB，再从 Linux syscall transport 读取 console 字节。已验证的方式是
-通过运行器的 `--input` 传入文件；不传时 BF 运行器的标准输入读取是阻塞的。
+内核和 DTB，再从 Linux syscall transport 读取 console 字节。模拟器把 fd 0 设为
+非阻塞模式；宿主标准输入没有数据时运行器返回 `-EAGAIN`，因此 `--input FILE`
+和交互式宿主标准输入都可以使用。
 
 console 和 simulator 内核配置都打开了 `CONFIG_BFVMN_SPIKE_EXIT`。关闭该选项
 时内核不会生成 panic mailbox 写入。

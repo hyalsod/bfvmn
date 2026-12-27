@@ -210,6 +210,12 @@ prints `[bfr:syscall]` lines on stderr even with `--quiet`. JIT/AOT call the
 same engine through context helpers. See [../../SYSCALLS.md](../../SYSCALLS.md)
 for the supported call list and protocol details.
 
+When a host file descriptor is marked `O_NONBLOCK` with `fcntl(F_SETFL)`,
+`read()` returns `-EAGAIN` instead of blocking while a pipe or the console has
+no data ready. Console input is read as key events so each keypress is
+delivered immediately, while line editing and echo remain the guest tty's
+responsibility.
+
 When the program was compiled with `--linux-syscalls`, `bfr` can construct the
 initial `argc`/`argv` values for a direct `main_` entry. Put `--` after the
 program path to stop parsing runner options. The remaining values are passed

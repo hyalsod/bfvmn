@@ -235,22 +235,28 @@ mod plat {
     use std::ffi::c_void;
     use std::os::raw::{c_int, c_uint};
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Globalization::{
         MultiByteToWideChar, WideCharToMultiByte, CP_UTF8, MB_ERR_INVALID_CHARS,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, CreateHardLinkW, CreateSymbolicLinkW, DeleteFileW, GetFileAttributesW,
-        GetFinalPathNameByHandleW, GetFullPathNameW, MoveFileExW, RemoveDirectoryW,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES,
-        MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
-        SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+        GetFileType, GetFinalPathNameByHandleW, GetFullPathNameW, MoveFileExW, ReadFile,
+        RemoveDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TYPE_CHAR, FILE_TYPE_PIPE, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED,
+        MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetNumberOfConsoleInputEvents, ReadConsoleInputW, INPUT_RECORD, KEY_EVENT,
     };
     use windows_sys::Win32::System::Environment::GetCurrentDirectoryW;
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
     use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
     use windows_sys::Win32::System::Threading::{Sleep, SwitchToThread};
 
@@ -498,6 +504,116 @@ mod plat {
 
     pub fn read_fd(fd: i32, buf: &mut [u8]) -> i32 {
         unsafe { c_read(fd, buf.as_mut_ptr() as *mut c_void, buf.len() as c_uint) }
+    }
+
+    /// Non-blocking read for a CRT descriptor. Returns `Ok(None)` when a host
+    /// read would block, `Ok(Some(0))` at EOF, or the byte count copied into
+    /// `buf`. Console input is read as key events so one keypress is returned
+    /// immediately; line editing and echo are left to the guest tty.
+    pub fn read_fd_nonblock(fd: i32, buf: &mut [u8]) -> Result<Option<usize>, i32> {
+        if buf.is_empty() {
+            return Ok(Some(0));
+        }
+        let h = unsafe { c_get_osfhandle(fd) } as HANDLE;
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return Err(super::LX_EBADF);
+        }
+        let file_type = unsafe { GetFileType(h) };
+        if file_type == FILE_TYPE_PIPE {
+            let mut avail: u32 = 0;
+            if unsafe {
+                PeekNamedPipe(
+                    h,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                let e = unsafe { GetLastError() };
+                if e == ERROR_BROKEN_PIPE {
+                    return Ok(Some(0));
+                }
+                return Err(super::LX_EIO);
+            }
+            if avail == 0 {
+                return Ok(None);
+            }
+            let want = (avail as usize).min(buf.len()) as u32;
+            return read_file_handle(h, buf, want);
+        }
+        if file_type == FILE_TYPE_CHAR && is_console(h) {
+            return read_console(h, buf);
+        }
+        // Regular files and other character devices (for example NUL) do not
+        // block once opened; a zero-byte ReadFile result is EOF.
+        read_file_handle(h, buf, buf.len() as u32)
+    }
+
+    fn read_file_handle(h: HANDLE, buf: &mut [u8], want: u32) -> Result<Option<usize>, i32> {
+        let mut got: u32 = 0;
+        if unsafe { ReadFile(h, buf.as_mut_ptr(), want, &mut got, std::ptr::null_mut()) } == 0 {
+            let e = unsafe { GetLastError() };
+            if e == ERROR_BROKEN_PIPE {
+                return Ok(Some(0));
+            }
+            return Err(super::LX_EIO);
+        }
+        Ok(Some(got as usize))
+    }
+
+    fn is_console(h: HANDLE) -> bool {
+        let mut mode: u32 = 0;
+        unsafe { GetConsoleMode(h, &mut mode) != 0 }
+    }
+
+    fn read_console(h: HANDLE, buf: &mut [u8]) -> Result<Option<usize>, i32> {
+        let mut pending: u32 = 0;
+        if unsafe { GetNumberOfConsoleInputEvents(h, &mut pending) } == 0 {
+            return Err(super::LX_EIO);
+        }
+        let mut out = 0usize;
+        let mut budget = pending;
+        while budget > 0 && out < buf.len() {
+            let mut rec: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            let mut got: u32 = 0;
+            if unsafe { ReadConsoleInputW(h, &mut rec, 1, &mut got) } == 0 {
+                return Err(super::LX_EIO);
+            }
+            if got == 0 {
+                break;
+            }
+            budget -= 1;
+            if rec.EventType != KEY_EVENT as u16 {
+                continue;
+            }
+            let key = unsafe { rec.Event.KeyEvent };
+            if key.bKeyDown == 0 {
+                continue;
+            }
+            let ch = unsafe { key.uChar.UnicodeChar };
+            if ch == 0 {
+                continue;
+            }
+            let ch = if ch == b'\r' as u16 { b'\n' as u16 } else { ch };
+            if ch < 0x80 {
+                buf[out] = ch as u8;
+                out += 1;
+            } else if let Some(c) = char::from_u32(ch as u32) {
+                let mut tmp = [0u8; 4];
+                let s = c.encode_utf8(&mut tmp).as_bytes();
+                let take = s.len().min(buf.len() - out);
+                buf[out..out + take].copy_from_slice(&s[..take]);
+                out += take;
+            }
+        }
+        if out == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(out))
+        }
     }
 
     pub fn write_fd(fd: i32, buf: &[u8]) -> i32 {
@@ -1440,6 +1556,12 @@ fn sc_do_read(
             }
             n = plat::read_fd(hfd, &mut data[..count]);
             plat::lseek64(hfd, saved, 0);
+        } else if (st.fds[idx].flags & 2048) != 0 {
+            match plat::read_fd_nonblock(hfd, &mut data[..count]) {
+                Ok(Some(got)) => return (got as i32, got),
+                Ok(None) => return (-LX_EAGAIN, 0),
+                Err(e) => return (e, 0),
+            }
         } else {
             n = plat::read_fd(hfd, &mut data[..count]);
         }
@@ -1449,6 +1571,13 @@ fn sc_do_read(
         }
         if ob.flush().is_err() {
             return (-LX_EIO, 0);
+        }
+        if (st.fds[idx].flags & 2048) != 0 && input.is_stdin() {
+            match plat::read_fd_nonblock(0, &mut data[..count]) {
+                Ok(Some(got)) => return (got as i32, got),
+                Ok(None) => return (-LX_EAGAIN, 0),
+                Err(e) => return (e, 0),
+            }
         }
         match input.read_direct(&mut data[..count]) {
             Ok(got) => return (got as i32, got),

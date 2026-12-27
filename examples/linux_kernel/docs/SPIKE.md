@@ -109,8 +109,9 @@ The host-only invocation accepts either `kernel.bin dtb` or `--hex input.hex`.
 terminal. `--max-steps N` is an optional diagnostic limit and is unlimited by
 default. The BF build reads the kernel and DTB from the paths selected by
 `SPIKE_KERNEL_PATH` and `SPIKE_DTB_PATH`, then reads console bytes from the
-Linux syscall transport. The tested path passes a file with the runner's
-`--input`; without it, the BF runner's stdin read is blocking.
+Linux syscall transport. The simulator marks fd 0 as non-blocking; the runner
+returns `-EAGAIN` when host stdin has no data, so both `--input FILE` and an
+interactive host stdin work.
 
 `CONFIG_BFVMN_SPIKE_EXIT` is enabled by the console and simulator kernel
 configurations. If it is disabled, a panic mailbox write is not generated.

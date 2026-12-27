@@ -170,6 +170,10 @@ dup / fcntl、stat/getdents64、退出以及 socket（socketpair、TCP/UDP、sen
 启用 `--quiet` 也输出。JIT/AOT 通过上下文辅助函数调用同一引擎。支持的调用清单与
 协议细节见 [../../SYSCALLS.zh.md](../../SYSCALLS.zh.md)。
 
+宿主文件描述符通过 `fcntl(F_SETFL)` 设置 `O_NONBLOCK` 后，管道或控制台没有数据
+可读时 `read()` 返回 `-EAGAIN` 而不会阻塞。控制台输入按按键事件读取，每次按键
+立即交付，行编辑与回显仍由客体 tty 负责。
+
 使用 `--linux-syscalls` 编译的程序可以在直接进入 `main_` 时获得初始的
 `argc` / `argv`。把 `--` 放在程序路径后即可结束运行器选项解析，剩余值作为客体参数，
 程序路径本身作为 `argv[0]`。

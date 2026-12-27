@@ -228,6 +228,31 @@ class LinuxSyscallTest(unittest.TestCase):
                 for stream in (p.stdin, p.stdout, p.stderr):
                     stream.close()
 
+    def test_nonblocking_stdin_read(self):
+        # fcntl(0, F_SETFL, O_NONBLOCK) then read(0, buf, 1) twice: the first
+        # read returns the queued byte, the second reports -EAGAIN.
+        set_nb = bf_output(frame2(25, 0, 4, 2048)) + ",.[-]" * 8
+        read1 = bf_output(frame2(63, 0, 0x10000, 1))
+        program = set_nb + read1 + ",.[-]" * 11 + read1 + ",.[-]" * 8
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "nonblock.bf"
+            path.write_text(program, encoding="ascii")
+            p = subprocess.Popen([str(self.runner), "--quiet", "--linux-syscalls",
+                                  str(path)], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                p.stdin.write(b"A")
+                p.stdin.flush()
+                p.wait(timeout=20)
+                out, err = p.stdout.read(), p.stderr.read()
+                self.assertEqual((p.returncode, out),
+                                 (0, b"0000000000000001:41fffffff5"), err)
+            finally:
+                p.stdin.close()
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=10)
+
     def test_input_output_files(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td)
