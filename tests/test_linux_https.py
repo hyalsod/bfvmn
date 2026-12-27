@@ -13,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "stage0"))
+sys.path.insert(0, str(ROOT / "examples"))
 from build import ensure
 
 
@@ -23,6 +24,7 @@ class GuestHttpsTest(unittest.TestCase):
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.x509.oid import NameOID
+        from run_https import split_guest_output
 
         now = datetime.now(timezone.utc)
 
@@ -90,7 +92,12 @@ class GuestHttpsTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(observed, [f"GET /binary HTTP/1.0\r\nHost: localhost:{port}\r\n"
                                         "Connection: close\r\n\r\n".encode()])
-            self.assertEqual(result.stdout, response)
+            # Guest diagnostics share stdout with the binary HTTP response.
+            # Content-Length preserves the final newline and non-text bytes.
+            diagnostics, actual = split_guest_output(result.stdout)
+            self.assertEqual(actual, response)
+            for line in diagnostics:
+                self.assertTrue(line.startswith(b"https:") or not line.strip(), line)
 
 
 if __name__ == "__main__":
