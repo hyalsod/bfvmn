@@ -49,6 +49,27 @@ int _start(void) {
     unsigned char *bytes = (unsigned char *)block;
     u32 used = 0, lo = 0, hi = 0;
     for (;;) {
+#if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+        /* Read directly into the unused part of the block; a single read()
+           can cover a whole line and stops at the line terminator. */
+        long got = linux_read(0, bytes + used, 64 - used);
+        if (got <= 0) break;
+        u32 take = 0;
+        while (take < (u32)got) {
+            int ch = bytes[used + take];
+            if (!ch || ch == '\n' || ch == '\r') break;
+            ++take;
+        }
+        u32 old = lo;
+        lo += take * 8;
+        if (lo < old) ++hi;
+        used += take;
+        if (used == 64) {
+            compress(state, block);
+            used = 0;
+        }
+        if (take < (u32)got) break;
+#else
         int ch = vm_getbyte();
         if (!ch || ch == '\n' || ch == '\r') break;
         bytes[used++] = ch;
@@ -58,6 +79,7 @@ int _start(void) {
             compress(state, block);
             used = 0;
         }
+#endif
     }
     bytes[used++] = 0x80;
     if (used > 56) {
@@ -77,7 +99,12 @@ int _start(void) {
         hex[2*i] = digits[v >> 4];
         hex[2*i+1] = digits[v & 15];
     }
-    hex[32] = 0;
-    printf("%s\n", hex);
+    hex[32] = '\n';
+    hex[33] = 0;
+#if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+    linux_write(1, hex, 33);
+#else
+    printf("%s", hex);
+#endif
     return 0;
 }
