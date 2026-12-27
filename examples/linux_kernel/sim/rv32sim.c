@@ -102,6 +102,10 @@ typedef struct {
     bool uart_rx_pending;
     bool uart_thre_pending;
     uint8_t uart_rx_byte;
+    unsigned int uart_input_armed;
+    unsigned int uart_boot_match;
+    unsigned int uart_boot_seen;
+    unsigned int uart_prompt_pending;
 
     /* PLIC state: two contexts sharing the same source lines. */
     uint32_t plic_prio[96];
@@ -342,9 +346,40 @@ static void uart_putc(uint8_t ch)
         fflush(stdout);
 }
 
+static void uart_note_tx(uint8_t ch)
+{
+    static const char marker[] = "built-in shell (ash)";
+    unsigned int marker_len = (unsigned int)(sizeof(marker) - 1u);
+    if (cpu.uart_input_armed)
+        return;
+    if (!cpu.uart_boot_seen) {
+        if (ch == (uint8_t)marker[cpu.uart_boot_match])
+            cpu.uart_boot_match++;
+        else
+            cpu.uart_boot_match = (ch == (uint8_t)marker[0]) ? 1u : 0u;
+        if (cpu.uart_boot_match == marker_len)
+            cpu.uart_boot_seen = 1u;
+    } else if (cpu.uart_prompt_pending) {
+        /* Ash writes '# ' immediately before it starts reading a line.
+         * Waiting for the prompt avoids delivering scripted input while
+         * the shell is still replacing /init and configuring its tty. */
+        if (ch == ' ')
+            cpu.uart_input_armed = 1u;
+        cpu.uart_prompt_pending = 0u;
+    } else if (ch == '#') {
+        cpu.uart_prompt_pending = 1u;
+    }
+}
+
 static void uart_feed_rx(void)
 {
-    if (!cpu.uart_rx_pending && input_data && input_pos < input_len) {
+    uint32_t irq_bit = 1u << (UART_IRQ % 32u);
+    /* Do not replace a byte while the PLIC handler still owns the source.
+     * The 8250 driver completes the claim after it drains the FIFO. */
+    if (cpu.plic_claimed[0][UART_IRQ / 32u] & irq_bit)
+        return;
+    if (cpu.uart_input_armed && !cpu.uart_rx_pending &&
+        input_data && input_pos < input_len) {
         cpu.uart_rx_byte = (uint8_t)input_data[input_pos++];
         cpu.uart_rx_pending = true;
         uart_update();
@@ -363,7 +398,6 @@ static uint32_t uart_read8(CPU *c, uint32_t off)
     case 0: {
         uint32_t v = c->uart_rx_pending ? c->uart_rx_byte : 0;
         c->uart_rx_pending = false;
-        uart_feed_rx();
         uart_update();
         return v;
     }
@@ -404,6 +438,7 @@ static void uart_write8(CPU *c, uint32_t off, uint32_t val)
     }
     switch (off) {
     case 0:
+        uart_note_tx(ch);
         uart_putc(ch);
         c->uart_thre_pending = (c->uart_ier & 2u) ? true : false;
         break;
@@ -1057,9 +1092,12 @@ int main(int argc, char **argv)
     cpu.x[10] = 0;          /* a0 = hartid */
     cpu.x[11] = DTB_ADDR;   /* a1 = DTB */
     cpu.x[12] = 0;          /* a2 = 0 */
+    uart_feed_rx();
 
     uint64_t steps = 0;
     while (steps < max_insn) {
+        /* Poll scripted console input while the guest is idle in WFI. */
+        uart_feed_rx();
         /* Interrupts are taken between instructions. */
         uint32_t pending = get_mip(&cpu) & cpu.mie;
         if (pending && ((cpu.mstatus & MSTATUS_MIE) || cpu.priv < 3)) {

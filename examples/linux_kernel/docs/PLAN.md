@@ -12,8 +12,8 @@ The target is the real Linux kernel, not a Linux-ABI replacement. The current
 machine model is a single-hart RV32IMA core with M/S/U privilege, Zicsr,
 CLINT, PLIC and an 8250 UART, running a nommu RV32 Linux 6.12 kernel with a
 built-in initramfs. The reference model is
-[`sim/rv32sim.c`](../sim/rv32sim.c); it boots the image to
-`/bin/bash -c 'uname -a'`.
+[`sim/rv32sim.c`](../sim/rv32sim.c); it boots the image to an interactive
+BusyBox ash shell.
 
 The Brainfuck target has these constraints:
 
@@ -63,9 +63,23 @@ implementation for validating kernel/DTB input and UART behavior.
 - load progress and periodic guest progress lines use the `spike:` prefix
   on the BF output stream;
 - UART THR writes call `vm_putbyte`, so guest console output is BF stdout;
+- host and BF builds arm UART input after ash writes the first `# ` prompt,
+  preventing `/init` setup from consuming command bytes; the host build polls
+  terminal input while the BF build receives bytes through the syscall
+  transport;
+- the initramfs starts `/bin/sh -i`, and the native smoke test sends `pwd` and
+  `true` through the emulated console;
 - 64-bit CLINT/mcycle state is represented as pairs of 32-bit words;
-- execution stops after a fixed guest-instruction budget (120M for the
-  current image) and returns from `main_`.
+- the default execution has no guest-instruction timeout and returns when the
+  guest writes the structured exit mailbox; an explicit `--max-steps` value
+  remains available for diagnostics;
+- the current spike DTB exposes `test@100000` at `0x00100000`. Offset 0 keeps
+  the syscon values `0x5555` for poweroff and `0x7777` for reboot. Offset 4 is
+  the panic mailbox, with `0x42465001` for panic and `0x42465002` for an
+  explicit halt;
+- UART text remains console output and never changes the protocol stop state;
+- host and BF stop reports contain `reason`, `code`, `mmio`, `pc`, `priv` and
+  `mtime` fields. The first matching exit write wins.
 
 ### 2. Large-memory support in the compiler
 
@@ -81,11 +95,13 @@ stride generates long pointer runs even when few moves execute. See the
 
 ### 3. Validation
 
-The BF simulator loads the kernel and DTB through Linux syscalls and reaches
-`/init`, `uname -a` and the expected PID 1 panic. The UART bytes and the PC,
-privilege level and `mtime` at each 10,000-instruction report agree with
-the native run through 22,300,000 instructions. [SPIKE.md](SPIKE.md) gives
-the commands, timings and validation method.
+The native run feeds `pwd` and `true` after ash prints its first prompt, then
+sends `exit`. With `CONFIG_BFVMN_SPIKE_EXIT`, the panic notifier writes the
+panic mailbox and ends the run. `test_spike_poweroff.sh` and
+`test_spike_reboot.sh` exercise the two syscon values. The BF-side milestone
+compiles the same simulator to `.bfc` with Linux syscall transport. BF
+execution is deferred until a separate performance and console-input
+measurement.
 
 ### 4. Experimental direct kernel lowering
 

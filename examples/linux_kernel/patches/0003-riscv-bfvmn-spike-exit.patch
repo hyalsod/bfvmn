@@ -1,0 +1,68 @@
+From: bfvmn linux_kernel port
+Subject: [PATCH] riscv: add BFVMN spike panic exit mailbox
+
+The BFVMN RV32 simulator has an explicit exit mailbox at the test device
+address already used by the power reset syscon. Notify it from the panic
+notifier so a panic can terminate the simulator without parsing console text.
+
+---
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -1183,3 +1183,12 @@
+ source "arch/riscv/kvm/Kconfig"
+ 
+ source "drivers/acpi/Kconfig"
++
++config BFVMN_SPIKE_EXIT
++	bool "BFVMN spike exit mailbox"
++	depends on RISCV_M_MODE
++	default n
++	help
++	  Write a simulator-specific panic marker to the BFVMN test device.
++	  This is intended for the nommu test kernel only.  The mailbox is at
++	  physical address 0x00100004 in the current BFVMN spike DTB.
+--- a/arch/riscv/kernel/Makefile
++++ b/arch/riscv/kernel/Makefile
+@@ -3,6 +3,8 @@
+ # Makefile for the RISC-V Linux kernel
+ #
+ 
++obj-$(CONFIG_BFVMN_SPIKE_EXIT) += bfvmn_spike_exit.o
++
+ ifdef CONFIG_FTRACE
+ CFLAGS_REMOVE_ftrace.o	= $(CC_FLAGS_FTRACE)
+ CFLAGS_REMOVE_patch.o	= $(CC_FLAGS_FTRACE)
+--- /dev/null
++++ b/arch/riscv/kernel/bfvmn_spike_exit.c
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Notify the BFVMN spike simulator when the kernel enters panic handling. */
++
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/notifier.h>
++#include <linux/panic_notifier.h>
++
++#define BFVMN_EXIT_ADDR ((void __iomem *)0x00100004UL)
++#define BFVMN_EXIT_PANIC 0x42465001U
++
++static int bfvmn_spike_panic(struct notifier_block *nb, unsigned long action,
++			     void *data)
++{
++	(void)nb;
++	(void)action;
++	(void)data;
++	writel(BFVMN_EXIT_PANIC, BFVMN_EXIT_ADDR);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block bfvmn_spike_panic_nb = {
++	.notifier_call = bfvmn_spike_panic,
++};
++
++static int __init bfvmn_spike_exit_init(void)
++{
++	return atomic_notifier_chain_register(&panic_notifier_list,
++					     &bfvmn_spike_panic_nb);
++}
++subsys_initcall(bfvmn_spike_exit_init);

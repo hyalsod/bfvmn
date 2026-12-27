@@ -16,17 +16,21 @@ feasible route at present is the BF-compiled RV32IMA simulator
 image on the BF target. The native reference model remains the correctness
 oracle.
 
-In both the reference simulator and BF-compiled Spike, `/init` executes
-busybox `bash` and prints:
+The initramfs starts BusyBox `ash` as PID 1. The spike simulator connects the
+emulated 8250 console to the host terminal, so commands can be entered after
+the first prompt. A short input file is also supported. The default run ends
+when the guest writes a structured panic, poweroff, reboot or halt event. A
+small smoke test uses the `pwd` and `true` ash built-ins and then exits the
+shell:
 
 ```
 Run /init as init process
-Linux (none) 6.12.0 #2 Sat Dec 26 15:59:49 CST 2026 riscv32
-Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
+BusyBox v1.36.1 (...) built-in shell (ash)
+# pwd
+true
+/
+exit
 ```
-
-The panic is expected: `bash -c 'uname -a'` exits after printing `uname`, and
-PID 1 exiting panics the kernel.
 
 ## Quick start
 
@@ -44,17 +48,51 @@ This is the correctness reference and boots the kernel in about one second:
 bash examples/linux_kernel/scripts/test/test_sim.sh
 ```
 
+The spike simulator has a separate native smoke test. It uses the 4 MiB DTB,
+checks the ash prompt, `pwd` and `true`, then waits for the kernel panic caused
+by PID 1 exiting:
+
+```bash
+bash examples/linux_kernel/scripts/test/test_spike.sh
+```
+
 Or compile and run it directly:
 
 ```bash
 gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
 /tmp/rv32sim examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-  examples/linux_kernel/sim/virt.dtb --max-insn 200000000
+  examples/linux_kernel/sim/virt.dtb --max-insn 60000000 \
+  --input examples/linux_kernel/scripts/test/shell.input
 ```
 
-Expected output includes `Run /init as init process`,
-`Linux (none) 6.12.0 ... riscv32`, the PID 1 panic, and `[rv32sim] PASS`
-when using the wrapper script.
+To run the spike simulator with a live terminal, build it with `-DSPIKE_HOST`
+and omit `--input`. The optional `--max-steps N` argument is a diagnostic
+limit. It is unlimited by default.
+
+### Structured spike exit protocol
+
+The current `virt4m.dtb` contains `test@100000` at `0x00100000`. The syscon
+poweroff and reboot drivers write `0x5555` and `0x7777`, respectively, at
+offset 0. The simulator also accepts `0x42465001` at `0x00100004` as the
+panic mailbox value and `0x42465002` as an explicit halt value. The first
+matching write stops the guest. Host and BF reports include the stop
+`reason`, `code`, `mmio` address, `pc`, privilege level and `mtime`.
+
+UART text remains visible for logs and never changes the protocol stop state.
+The console and simulator kernel configurations enable `CONFIG_BFVMN_SPIKE_EXIT`,
+and the panic notifier performs one 32-bit write without depending on UART
+output or a user process.
+
+The reference model uses the 128 MiB `virt.dtb`. It waits for the first ash
+prompt before delivering the input file, then stops while the shell remains
+interactive. The wrapper checks the shell banner, both commands and the `/`
+result.
+
+`test_spike_poweroff.sh` and `test_spike_reboot.sh` verify the syscon mailbox
+values. Because this nommu kernel shares memory between a forked child and its
+parent, the input scripts use `exec poweroff -f` and `exec reboot -f` so the
+applet runs in PID 1 and invokes the reboot syscall directly. Without `-f`,
+BusyBox only signals PID 1, which produces a panic rather than a syscon write.
 
 ### 2. BF-compiled spike simulator (current feasible BF route)
 
@@ -66,23 +104,19 @@ python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
   --arch rv32im --ram-bytes 4096 --linux-syscalls
 ```
 
-Run it with the BF runner (Windows uses `build/bfr.exe`; WSL/Linux uses
-`stage0/bfr/target/release/bfr`):
+The BF runner can receive the same console script through `--input` (Windows
+uses `build/bfr.exe`; WSL/Linux uses `stage0/bfr/target/release/bfr`):
 
 ```bash
 build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 \
+  --input examples/linux_kernel/scripts/test/shell.input \
   examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
 ```
 
 `--linux-syscalls` makes the simulator open and read the kernel/DTB files
-directly; `spike:` progress lines show file loading and guest execution.
-In a Windows x86-64 JIT run with disk caching disabled, `bfr` reached `/init`
-in 183.64 s and printed `uname` in 192.62 s. Through 22,300,000 guest
-instructions the simulator averaged 121,434 guest steps/s after loading.
-See [docs/SPIKE.md](docs/SPIKE.md) for timing and validation. Use `Ctrl-C`
-after the expected PID 1 panic to skip the idle loop. The default budget
-is 120 million guest instructions. A nonzero `--max-steps` selects the
-interpreter and limits BF steps.
+directly; `spike:` progress lines show file loading and guest execution. This
+milestone only requires that the source compiles to `.bfc`. BF execution of
+the interactive input path is left for a later runtime measurement.
 
 ## Layout
 
@@ -161,15 +195,18 @@ instructions, userland is rebuilt for `rv32ima` + `ilp32`:
    `libgcc_min.c` supplies the integer helpers plus no-op float/long-double
    stubs that satisfy the linker; the shell path never calls floating point.
 3. busybox is configured with `CONFIG_ASH=y`, `CONFIG_BASH_IS_ASH=y`,
-   `CONFIG_FEATURE_SH_STANDALONE=y`, `CONFIG_FEATURE_PREFER_APPLETS=y`, and a
-   small applet set (`uname`, `echo`, `printf`, `cat`, `ls`, ...).
+   `CONFIG_FEATURE_SH_STANDALONE=y`, `CONFIG_FEATURE_PREFER_APPLETS=y`,
+   `CONFIG_BUSYBOX_EXEC_PATH="/bin/busybox"` (there is no `/proc`), and a
+   small applet set (`pwd`, `true`, `false`, `uname`, `echo`, `printf`, `cat`,
+   `ls`, ...).
 4. Static PIE is linked with `-static -pie` instead of `-static-pie`: the
    toolchain's `-static-pie` links against `libc.so` and leaves unresolved
    `R_RISCV_JUMP_SLOT` entries, while `-static -pie` links the static archive
    and emits only `R_RISCV_RELATIVE` relocations.
-5. `/init` is `exec /bin/bash -c 'uname -a'`. busybox `bash` is the ash
-   applet; a fully interactive multi-process shell is not yet validated in
-   this nommu configuration.
+5. `/init` is `exec /bin/sh -i`. `/bin/sh` is the BusyBox ash applet, and the
+   shell inherits the kernel console as its standard input, output and error.
+   The native smoke test validates the `pwd` and `true` commands, then exits
+   the shell so the kernel reports its terminal panic.
 
 ## Reference simulator
 
@@ -189,7 +226,8 @@ Build and run it from WSL/Linux:
 ```bash
 gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
 /tmp/rv32sim examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-    examples/linux_kernel/sim/virt.dtb --max-insn 200000000
+    examples/linux_kernel/sim/virt.dtb --max-insn 60000000 \
+    --input examples/linux_kernel/scripts/test/shell.input
 ```
 
 Or run the verification wrapper:
@@ -198,10 +236,11 @@ Or run the verification wrapper:
 bash examples/linux_kernel/scripts/test/test_sim.sh
 ```
 
-The wrapper compiles the model, boots the image, and checks for the
-`Linux ... riscv32` line. The simulator exits after `--max-insn` instructions
-(default 200,000,000) and prints a one-line stop report to stderr. `--debug`
-prints trap transitions to stderr; `--input FILE` feeds bytes to the UART.
+The wrapper compiles the model, boots the image, and checks the ash banner,
+the scripted commands and the `/` output. The simulator exits after the
+requested `--max-insn` instructions and prints a one-line stop report to
+stderr. `--debug` prints trap transitions to stderr. `--input FILE` feeds
+bytes to the UART after the first `# ` prompt.
 
 `virt.dtb` is generated by `qemu-system-riscv32 -M virt,dumpdtb=... -m 128M
 -smp 1`. The kernel parses it for memory, CLINT, PLIC, UART and CPU nodes.
@@ -243,8 +282,9 @@ QEMU for comparison.
   simulator is the current feasible route.
 - The reference simulator intentionally implements only 32-bit instructions
   and soft-float; compressed instructions and F/D arithmetic are absent.
-- Interactive busybox shell commands that fork/exec a second flat binary are
-  not validated on this nommu kernel; `/init` uses a single `exec` into bash.
+- The native smoke test covers ash built-ins that do not create a second
+  process. Commands that fork or exec another flat binary still need separate
+  validation on this nommu kernel.
 - Long double and single/double float libgcc helpers are stubs and must not be
   executed; they exist only to satisfy static links of musl's printf/strtod
   code.

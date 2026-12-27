@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assemble a tiny initramfs: busybox (flat) + /init script + device nodes.
-# The kernel runs /init; /init execs /bin/bash so a shell is available on
-# the console.  Input/output is expected on /dev/console (serial console).
+# The kernel runs /init; /init replaces itself with an interactive ash shell
+# on /dev/console.  Input/output is expected on the serial console.
 set -euo pipefail
 
 ROOT="${ROOT:-/root/phase0/rootfs}"
@@ -9,17 +9,21 @@ OUT="${1:-/root/phase0/rootfs.cpio}"
 
 mkdir -p "$ROOT/bin" "$ROOT/dev" "$ROOT/proc" "$ROOT/sys" "$ROOT/tmp"
 rm -f "$ROOT/bin/sh" "$ROOT/bin/bash" "$ROOT/bin/uname" \
-      "$ROOT/bin/echo" "$ROOT/bin/cat" "$ROOT/bin/ls"
+      "$ROOT/bin/echo" "$ROOT/bin/cat" "$ROOT/bin/ls" \
+      "$ROOT/bin/pwd" "$ROOT/bin/true" "$ROOT/bin/false"
 ln -sf busybox "$ROOT/bin/sh"
 ln -sf busybox "$ROOT/bin/bash"
 ln -sf busybox "$ROOT/bin/uname"
 ln -sf busybox "$ROOT/bin/echo"
 ln -sf busybox "$ROOT/bin/cat"
 ln -sf busybox "$ROOT/bin/ls"
+ln -sf busybox "$ROOT/bin/pwd"
+ln -sf busybox "$ROOT/bin/true"
+ln -sf busybox "$ROOT/bin/false"
 
 cat > "$ROOT/init" <<'EOF'
 #!/bin/sh
-exec /bin/bash -c 'uname -a'
+exec /bin/sh -i </dev/console >/dev/console 2>&1
 EOF
 chmod 755 "$ROOT/init"
 

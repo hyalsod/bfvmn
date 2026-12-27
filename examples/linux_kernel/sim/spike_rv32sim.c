@@ -18,15 +18,21 @@
  *   the default paths are relative to the repository root.
  *   Load and guest progress lines are written through vm_putbyte() (or
  *   Linux write(1)), prefixed with "spike: ".
+ *   Console input is enabled after ash writes its first "# " prompt. The host
+ *   build polls the terminal or an optional input file, while the BF build
+ *   receives bytes through the Linux syscall transport.
  *   Between timer deadlines, counters are committed in batches. MMIO
  *   and SYSTEM instructions synchronize before observing machine state.
- *   UART THR writes call vm_putbyte().  The simulation stops after
- *   MAX_GUEST_STEPS instructions and main_ returns.
+ *   UART THR writes call vm_putbyte(). The simulation runs until the guest
+ *   writes the structured exit mailbox, unless an explicit host diagnostic
+ *   instruction limit is supplied.
  *
  * Host build (-DSPIKE_HOST):
  *   gcc -O2 -DSPIKE_HOST spike_rv32sim.c -o spike_rv32sim_host
- *   spike_rv32sim_host kernel.bin dtb [max_steps]
- *   spike_rv32sim_host --hex spike_input.hex [max_steps]
+ *   spike_rv32sim_host kernel.bin dtb [--interactive] [--input FILE]
+ *       [--max-steps N]
+ *   spike_rv32sim_host --hex spike_input.hex [--interactive] [--input FILE]
+ *       [--max-steps N]
  *   Guest UART output goes to stdout; diagnostics go to stderr.
  *
  * All 64-bit state is kept as low/high 32-bit word pairs because the bfvmn
@@ -41,9 +47,28 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <conio.h>
+#include <io.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/select.h>
+#include <termios.h>
+#include <unistd.h>
+#endif
 
 /* Host input is a hex stream file; EOF is reported as 0 like the BF VM. */
 static FILE *host_hex_file;
+static unsigned char *host_input_data;
+static unsigned int host_input_len;
+static unsigned int host_input_pos;
+static unsigned int host_input_eof;
+#ifndef _WIN32
+static int host_stdin_flags = -1;
+static struct termios host_stdin_termios;
+static int host_stdin_termios_saved;
+#endif
 
 static int vm_getbyte(void) {
     int c;
@@ -59,9 +84,80 @@ static void vm_putbyte(int byte) {
     if (ch == '\n')
         fflush(stdout);
 }
+
+/* Put the host terminal in a byte-at-a-time, no-echo mode. The guest tty
+ * remains responsible for canonical input, echo and signal handling, so a
+ * command is displayed exactly once and Ctrl-C reaches the guest shell. */
+static void host_prepare_stdin(void) {
+#ifdef _WIN32
+    /* _getch() already bypasses console echo and waits for individual keys. */
+#else
+    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (flags >= 0) {
+        host_stdin_flags = flags;
+        fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
+    }
+    if (tcgetattr(STDIN_FILENO, &host_stdin_termios) == 0) {
+        struct termios raw = host_stdin_termios;
+        raw.c_lflag &= (tcflag_t)~(ICANON | ECHO | ISIG);
+        raw.c_iflag &= (tcflag_t)~(IXON | ICRNL);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0)
+            host_stdin_termios_saved = 1;
+    }
+#endif
+}
+
+static void host_restore_stdin(void) {
+#ifndef _WIN32
+    if (host_stdin_termios_saved)
+        tcsetattr(STDIN_FILENO, TCSANOW, &host_stdin_termios);
+    if (host_stdin_flags >= 0)
+        fcntl(STDIN_FILENO, F_SETFL, host_stdin_flags);
+#endif
+}
+
+static int host_read_stdin(unsigned char *byte) {
+#ifdef _WIN32
+    int fd = _fileno(stdin);
+    if (_isatty(fd)) {
+        int c;
+        if (!_kbhit())
+            return 0;
+        c = _getch();
+        if (c == 0 || c == 0xe0) {
+            if (_kbhit())
+                (void)_getch();
+            return 0;
+        }
+        *byte = (unsigned char)c;
+        return 1;
+    }
+    return _read(fd, byte, 1) == 1;
+#else
+    fd_set readfds;
+    struct timeval timeout;
+    ssize_t n;
+    FD_ZERO(&readfds);
+    FD_SET(STDIN_FILENO, &readfds);
+    timeout.tv_sec = 0;
+    timeout.tv_usec = 0;
+    if (select(STDIN_FILENO + 1, &readfds, NULL, NULL, &timeout) <= 0)
+        return 0;
+    n = read(STDIN_FILENO, byte, 1);
+    if (n == 1)
+        return 1;
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
+        host_input_eof = 1u;
+    return 0;
+#endif
+}
 #else
 #include "../../vm_stdio.h"
 #endif
+
+#include "exit_protocol.h"
 
 #ifndef SPIKE_KERNEL_PATH
 #define SPIKE_KERNEL_PATH "examples/linux_kernel/build/phase0/vmlinux.sim.bin"
@@ -75,11 +171,18 @@ static void vm_putbyte(int byte) {
 #else
 #define SPIKE_PROGRESS_STEPS 10000u
 #endif
+#define SPIKE_INPUT_POLL_STEPS 100000u
 
 #define RAM_BASE 0x80000000u
 #define RAM_SIZE (4u * 1024u * 1024u)
 #define DTB_ADDR (RAM_BASE + RAM_SIZE - 0x200000u)
-#define MAX_GUEST_STEPS 120000000u
+
+#define SPIKE_STOP_NONE 0u
+#define SPIKE_STOP_PANIC 1u
+#define SPIKE_STOP_POWERDOWN 2u
+#define SPIKE_STOP_HALTED 3u
+#define SPIKE_STOP_LIMIT 4u
+#define SPIKE_STOP_REBOOT 5u
 
 /* ---- progress logging ---- */
 
@@ -229,12 +332,27 @@ static unsigned int uart_dlm;
 static unsigned int uart_rx_pending;
 static unsigned int uart_thre_pending;
 static unsigned int uart_rx_byte;
+static unsigned int uart_input_armed;
+static unsigned int uart_boot_match;
+static unsigned int uart_boot_seen;
+static unsigned int uart_prompt_pending;
+static unsigned int stop_reason;
+static unsigned int stop_code;
+static unsigned int stop_mmio_addr;
 
 static unsigned int plic_prio[96];
 static unsigned int plic_enable[2][32];
 static unsigned int plic_claimed[2][3];
 static unsigned int plic_threshold[2];
 static unsigned int plic_ext_pending;
+
+#ifdef SPIKE_HOST
+static void uart_feed_rx(void);
+#elif defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+static unsigned char uart_input_byte;
+static unsigned int uart_input_eof;
+static void uart_feed_rx(void);
+#endif
 
 /* 4 MiB guest RAM stored as 32-bit words so aligned fetches and input
  * loading touch one indexed cell instead of four byte accesses. */
@@ -496,7 +614,75 @@ static void plic_write32(unsigned int addr, unsigned int val) {
 
 /* ---- 8250 UART ---- */
 
+/* Arm scripted input only after ash has printed its first prompt. */
+static void uart_note_tx(unsigned int ch) {
+    static const char marker[] = "built-in shell (ash)";
+    unsigned int marker_len = (unsigned int)(sizeof(marker) - 1u);
+    if (uart_input_armed)
+        return;
+    if (!uart_boot_seen) {
+        if (ch == (unsigned int)(unsigned char)marker[uart_boot_match])
+            uart_boot_match++;
+        else
+            uart_boot_match = (ch == (unsigned int)(unsigned char)marker[0]) ? 1u : 0u;
+        if (uart_boot_match == marker_len)
+            uart_boot_seen = 1u;
+    } else if (uart_prompt_pending) {
+        /* Ash writes '# ' immediately before it starts reading a line.
+         * Delay scripted input until that prompt so /init replacement and
+         * tty setup cannot consume the first bytes of a command. */
+        if (ch == (unsigned int)' ')
+            uart_input_armed = 1u;
+        uart_prompt_pending = 0u;
+    } else if (ch == (unsigned int)'#') {
+        uart_prompt_pending = 1u;
+    }
+}
+
+/* Preserve the first guest-visible termination event.  A panic path can
+ * print additional messages or reach a poweroff path after notifying us, and
+ * the first mailbox write is the state that identifies the guest action. */
+static void record_stop(unsigned int reason, unsigned int code,
+                        unsigned int addr) {
+    if (!stop_reason) {
+        stop_reason = reason;
+        stop_code = code;
+        stop_mmio_addr = addr;
+    }
+}
+
+static void uart_feed_rx(void) {
+    unsigned int irq_bit = 1u << (UART_IRQ % 32u);
+    /* Keep one byte in flight until the PLIC claim has been completed. */
+    if (plic_claimed[0][UART_IRQ / 32u] & irq_bit)
+        return;
+#ifdef SPIKE_HOST
+    if (uart_input_armed && !uart_rx_pending && host_input_data &&
+        host_input_pos < host_input_len) {
+        uart_rx_byte = host_input_data[host_input_pos++];
+        uart_rx_pending = 1u;
+    } else if (uart_input_armed && !uart_rx_pending && !host_input_eof) {
+        unsigned char byte;
+        if (host_read_stdin(&byte)) {
+            uart_rx_byte = byte;
+            uart_rx_pending = 1u;
+        }
+    }
+#elif defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+    if (uart_input_armed && !uart_rx_pending && !uart_input_eof) {
+        long n = linux_read(0, &uart_input_byte, 1);
+        if (n == 1)
+            uart_rx_byte = uart_input_byte;
+        else if (n == 0)
+            uart_input_eof = 1u;
+        if (n == 1)
+            uart_rx_pending = 1u;
+    }
+#endif
+}
+
 static void uart_update(void) {
+    uart_feed_rx();
     plic_update();
 }
 
@@ -510,7 +696,7 @@ static unsigned int uart_read8(unsigned int off) {
     if (off == 0u) {
         unsigned int v = uart_rx_pending ? uart_rx_byte : 0u;
         uart_rx_pending = 0u;
-        uart_update();
+        plic_update();
         return v;
     }
     if (off == 1u)
@@ -552,7 +738,14 @@ static void uart_write8(unsigned int off, unsigned int val) {
         }
     }
     if (off == 0u) {
+        uart_note_tx(ch);
         vm_putbyte((int)ch);
+#ifdef SPIKE_HOST
+        /* The ash prompt has no newline. Make it visible before polling the
+         * terminal for the first command byte. */
+        if (uart_input_armed && ch == (unsigned int)' ')
+            fflush(stdout);
+#endif
         uart_thre_pending = (uart_ier & 2u) ? 1u : 0u;
     } else if (off == 1u) {
         uart_ier = ch;
@@ -628,6 +821,20 @@ static void mmio_write(unsigned int addr, unsigned int size, unsigned int val) {
     if (addr >= UART_BASE && addr - UART_BASE <= UART_SIZE - size) {
         if (size == 1u)
             uart_write8(addr - UART_BASE, val);
+        return;
+    }
+    if (size == 4u && addr >= BFVMN_TEST_BASE &&
+        addr - BFVMN_TEST_BASE < BFVMN_TEST_SIZE) {
+        if (addr == BFVMN_TEST_BASE && val == BFVMN_TEST_POWEROFF)
+            record_stop(SPIKE_STOP_POWERDOWN, val, addr);
+        else if (addr == BFVMN_TEST_BASE && val == BFVMN_TEST_REBOOT)
+            record_stop(SPIKE_STOP_REBOOT, val, addr);
+        else if (addr == BFVMN_TEST_BASE + BFVMN_EXIT_OFFSET &&
+                 val == BFVMN_EXIT_PANIC)
+            record_stop(SPIKE_STOP_PANIC, val, addr);
+        else if (addr == BFVMN_TEST_BASE + BFVMN_EXIT_OFFSET &&
+                 val == BFVMN_EXIT_HALTED)
+            record_stop(SPIKE_STOP_HALTED, val, addr);
         return;
     }
 }
@@ -1191,6 +1398,13 @@ static void reset_cpu(void) {
     regs[10] = 0u;          /* a0 = hartid */
     regs[11] = DTB_ADDR;    /* a1 = DTB */
     regs[12] = 0u;          /* a2 = 0 */
+    uart_input_armed = 0u;
+    uart_boot_match = 0u;
+    uart_boot_seen = 0u;
+    uart_prompt_pending = 0u;
+    stop_reason = SPIKE_STOP_NONE;
+    stop_code = 0u;
+    stop_mmio_addr = 0u;
 }
 
 /* Keep formatting temporaries out of the instruction loop's stack frame. */
@@ -1208,6 +1422,9 @@ static __attribute__((noinline)) void log_progress(unsigned int cur_pc) {
     spike_log_flush();
 }
 
+/* Run until the kernel announces panic/poweroff, or until an explicit
+ * non-zero instruction limit is reached. A zero limit means interactive mode
+ * and deliberately has no idle-shell timeout. */
 static unsigned int run_guest(unsigned int max_steps) {
     unsigned int next_progress = SPIKE_PROGRESS_STEPS;
     unsigned int cur_pc = pc;
@@ -1218,6 +1435,7 @@ static unsigned int run_guest(unsigned int max_steps) {
         unsigned int insn;
         if (!ticks_left) {
             unsigned int pending;
+            uart_update();
             sync_counters();
             if (guest_steps == next_progress) {
                 log_progress(cur_pc);
@@ -1225,7 +1443,12 @@ static unsigned int run_guest(unsigned int max_steps) {
                 if (next_progress < guest_steps)
                     next_progress = 0xffffffffu;
             }
-            if (guest_steps == max_steps) {
+            if (stop_reason) {
+                pc = cur_pc;
+                return guest_steps;
+            }
+            if (max_steps && guest_steps >= max_steps) {
+                stop_reason = SPIKE_STOP_LIMIT;
                 pc = cur_pc;
                 return guest_steps;
             }
@@ -1237,7 +1460,15 @@ static unsigned int run_guest(unsigned int max_steps) {
                     continue;
                 }
             }
-            schedule_check(next_progress < max_steps ? next_progress : max_steps);
+            {
+                unsigned int limit = next_progress;
+                if (uart_input_armed &&
+                    SPIKE_INPUT_POLL_STEPS < limit - guest_steps)
+                    limit = guest_steps + SPIKE_INPUT_POLL_STEPS;
+                if (max_steps && max_steps < limit)
+                    limit = max_steps;
+                schedule_check(limit);
+            }
         }
         if (cur_pc & 3u) {
             cur_pc = trap(cur_pc, CAUSE_MISALIGNED_FETCH, cur_pc, 0);
@@ -1250,7 +1481,26 @@ static unsigned int run_guest(unsigned int max_steps) {
         insn = ram_read(cur_pc - RAM_BASE, 4u);
         cur_pc = exec_insn(insn, cur_pc);
         ticks_left--;
+        if (stop_reason) {
+            sync_counters();
+            pc = cur_pc;
+            return guest_steps;
+        }
     }
+}
+
+static const char *stop_reason_name(void) {
+    if (stop_reason == SPIKE_STOP_PANIC)
+        return "kernel panic";
+    if (stop_reason == SPIKE_STOP_POWERDOWN)
+        return "power down";
+    if (stop_reason == SPIKE_STOP_REBOOT)
+        return "reboot";
+    if (stop_reason == SPIKE_STOP_HALTED)
+        return "system halted";
+    if (stop_reason == SPIKE_STOP_LIMIT)
+        return "instruction limit";
+    return "unknown";
 }
 
 /* ---- input loading ---- */
@@ -1499,24 +1749,88 @@ static unsigned int host_load_file(const char *path, unsigned int off,
     return n;
 }
 
+static int host_load_input(const char *path) {
+    FILE *f;
+    long size;
+    if (strcmp(path, "-") == 0) {
+        host_input_eof = 0u;
+        return 1;
+    }
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    size = ftell(f);
+    if (size < 0 || size > 65536L) {
+        fclose(f);
+        return 0;
+    }
+    host_input_eof = 1u;
+    rewind(f);
+    if (size > 0) {
+        host_input_data = (unsigned char *)malloc((unsigned int)size);
+        if (!host_input_data) {
+            fclose(f);
+            return 0;
+        }
+        host_input_len = (unsigned int)fread(host_input_data, 1,
+                                             (unsigned int)size, f);
+    }
+    fclose(f);
+    return 1;
+}
+
 int main(int argc, char **argv) {
-    unsigned int max_steps = MAX_GUEST_STEPS;
+    unsigned int max_steps = 0u;
     unsigned int steps;
+    const char *input_path = NULL;
+    int argi;
     if (argc >= 3 && strcmp(argv[1], "--hex") == 0) {
         host_hex_file = fopen(argv[2], "rb");
         if (!host_hex_file) {
             fprintf(stderr, "cannot open %s\n", argv[2]);
             return 1;
         }
-        if (argc >= 4)
-            max_steps = (unsigned int)strtoul(argv[3], NULL, 0);
+        argi = 3;
+        while (argi < argc) {
+            if (strcmp(argv[argi], "--input") == 0 && argi + 1 < argc)
+                input_path = argv[++argi];
+            else if ((strcmp(argv[argi], "--max-steps") == 0 ||
+                      strcmp(argv[argi], "--max-insn") == 0) &&
+                     argi + 1 < argc)
+                max_steps = (unsigned int)strtoul(argv[++argi], NULL, 0);
+            else if (strcmp(argv[argi], "--interactive") == 0)
+                ;
+            else if (argv[argi][0] != '-')
+                max_steps = (unsigned int)strtoul(argv[argi], NULL, 0);
+            else
+                goto usage;
+            argi++;
+        }
         reset_cpu();
         load_hex_stream();
         fclose(host_hex_file);
         host_hex_file = NULL;
     } else if (argc >= 3) {
-        if (argc >= 4)
-            max_steps = (unsigned int)strtoul(argv[3], NULL, 0);
+        argi = 3;
+        while (argi < argc) {
+            if (strcmp(argv[argi], "--input") == 0 && argi + 1 < argc)
+                input_path = argv[++argi];
+            else if ((strcmp(argv[argi], "--max-steps") == 0 ||
+                      strcmp(argv[argi], "--max-insn") == 0) &&
+                     argi + 1 < argc)
+                max_steps = (unsigned int)strtoul(argv[++argi], NULL, 0);
+            else if (strcmp(argv[argi], "--interactive") == 0)
+                ;
+            else if (argv[argi][0] != '-')
+                max_steps = (unsigned int)strtoul(argv[argi], NULL, 0);
+            else
+                goto usage;
+            argi++;
+        }
         reset_cpu();
         if (!host_load_file(argv[1], 0u, DTB_ADDR - RAM_BASE))
             return 1;
@@ -1524,27 +1838,66 @@ int main(int argc, char **argv) {
             return 1;
     } else {
         fprintf(stderr,
-                "usage: %s kernel.bin dtb [max_steps]\n"
-                "       %s --hex input.hex [max_steps]\n",
+                "usage: %s kernel.bin dtb [--interactive] [--input FILE] "
+                "[--max-steps N]\n"
+                "       %s --hex input.hex [--interactive] [--input FILE] "
+                "[--max-steps N]\n",
                 argv[0], argv[0]);
         return 2;
     }
+    if (input_path && !host_load_input(input_path)) {
+        fprintf(stderr, "cannot load input %s\n", input_path);
+        return 1;
+    }
+    if (!host_input_eof) {
+        atexit(host_restore_stdin);
+        host_prepare_stdin();
+    }
+    uart_update();
     spike_log_reset();
-    spike_log_str("spike: starting guest max_steps=");
-    spike_log_dec(max_steps);
+    spike_log_str("spike: starting guest ");
+    if (max_steps) {
+        spike_log_str("max_steps=");
+        spike_log_dec(max_steps);
+    } else {
+        spike_log_str("until kernel stop");
+    }
     spike_log_flush();
     steps = run_guest(max_steps);
+    fflush(stdout);
     fprintf(stderr,
-            "[spike_rv32sim] stopped after %u instructions, pc=%08x priv=%u "
+            "[spike_rv32sim] stopped after %u instructions\n"
+            "reason=%s\n"
+            "code=%08x\n"
+            "mmio=%08x\n"
+            "pc=%08x\n"
+            "priv=%u\n"
             "mtime=%08x%08x\n",
-            steps, pc, priv, mtime_hi, mtime_lo);
+            steps, stop_reason_name(), stop_code, stop_mmio_addr, pc, priv,
+            mtime_hi, mtime_lo);
     return 0;
+
+usage:
+    fprintf(stderr,
+            "usage: %s kernel.bin dtb [--interactive] [--input FILE] "
+            "[--max-steps N]\n"
+            "       %s --hex input.hex [--interactive] [--input FILE] "
+            "[--max-steps N]\n"
+            "       --input - reads console bytes from stdin; without it, "
+            "stdin is interactive\n",
+            argv[0], argv[0]);
+    return 2;
 }
 #else
 int main_(void) {
     unsigned int steps;
     reset_cpu();
 #if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+    {
+        long flags = linux_fcntl(0, LINUX_F_GETFL, 0);
+        if (flags >= 0)
+            linux_fcntl(0, LINUX_F_SETFL, flags | LINUX_O_NONBLOCK);
+    }
     spike_log_reset();
     spike_log_str("spike: loading kernel via Linux syscalls");
     spike_log_flush();
@@ -1561,17 +1914,23 @@ int main_(void) {
         spike_log_flush();
         linux_exit(1);
     }
+    uart_update();
 #else
     load_hex_stream();
 #endif
     spike_log_reset();
-    spike_log_str("spike: starting guest max_steps=");
-    spike_log_dec(MAX_GUEST_STEPS);
+    spike_log_str("spike: starting guest until kernel stop");
     spike_log_flush();
-    steps = run_guest(MAX_GUEST_STEPS);
+    steps = run_guest(0u);
     spike_log_reset();
     spike_log_str("spike: stopped steps=");
     spike_log_dec(steps);
+    spike_log_str(" reason=");
+    spike_log_str(stop_reason_name());
+    spike_log_str(" code=");
+    spike_log_hex32(stop_code);
+    spike_log_str(" mmio=");
+    spike_log_hex32(stop_mmio_addr);
     spike_log_str(" pc=");
     spike_log_hex32(pc);
     spike_log_str(" priv=");

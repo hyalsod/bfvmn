@@ -1,115 +1,122 @@
-# spike_rv32sim native run and BF timing
+# spike_rv32sim native run and BF build
 
 [简体中文](SPIKE.zh.md)
 
-The [RV32IMA simulator](../sim/spike_rv32sim.c) runs the same kernel image
-and DTB as a native executable and as a Brainfuck program. The native run
-supplies boot milestones. The BF run checks the console and machine state
-through 22,300,000 guest instructions, including the output of `uname -a`.
+[`sim/spike_rv32sim.c`](../sim/spike_rv32sim.c) is the freestanding RV32IMA
+simulator used by the BF route. A host build is useful for checking the kernel,
+DTB and console model before compiling the same source to Brainfuck.
 
-## Native build and run
+## Native shell run
 
-The native build uses the host file loader (`fread`) and the reference
-RV32IMA machine model:
+The host build uses `fread` for the kernel and DTB. With no `--input` option,
+the simulator connects its emulated UART to the host terminal. The terminal is
+put into byte mode so ash receives command bytes and remains responsible for
+echoing and line editing:
 
 ```bash
 gcc -O2 -Wall -Wextra -DSPIKE_HOST \
-  examples/linux_kernel/sim/spike_rv32sim.c -o /tmp/spike_rv32sim_host.exe
+  examples/linux_kernel/sim/spike_rv32sim.c -o /tmp/spike_rv32sim_host
 
-/tmp/spike_rv32sim_host.exe \
+/tmp/spike_rv32sim_host \
   examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-  examples/linux_kernel/build/phase0/virt4m.dtb 120000000
+  examples/linux_kernel/build/phase0/virt4m.dtb \
+  --interactive
 ```
 
-Input sizes:
+`spike_rv32sim` uses the 4 MiB `virt4m.dtb`. The 128 MiB reference model uses
+`sim/virt.dtb` instead. A scripted console can be supplied with
+`--input FILE`. Bytes from that file, or from the terminal, are held until the
+simulator observes BusyBox ash writing its first `# ` prompt. The native
+output then contains the `Run /init as init process` line, the ash banner, the
+command echoes and the `/` result from `pwd`.
 
-- kernel image `vmlinux.sim.bin`: 1,316,284 bytes;
-- DTB `virt4m.dtb`: 5,036 bytes.
+The default run has no instruction timeout. It returns after the guest writes
+the structured exit mailbox. Use `--max-steps N` for a diagnostic limit. A
+value of zero keeps the default unlimited behavior.
 
-The 120,000,000-instruction run prints `Run /init as init process`, the
-`uname` line (`Linux (none) 6.12.0 ... riscv32`), and the expected
-`Kernel panic - not syncing: Attempted to kill init!` after PID 1 exits.
+The current `virt4m.dtb` maps the test device at `0x00100000`. Linux syscon
+poweroff writes `0x5555` at offset 0 and reboot writes `0x7777` at the same
+offset. The panic notifier writes `0x42465001` at offset 4. The simulator
+records the first matching write and reports it with the PC, privilege level
+and mtime. A host report has this form:
 
-## Loading cost and boot milestones
+```text
+[spike_rv32sim] stopped after N instructions
+reason=kernel panic
+code=42465001
+mmio=00100004
+pc=...
+priv=...
+mtime=...
+```
 
-In the native build, loading the kernel and DTB is done by host `fread`
-before `run_guest()` starts, so it consumes **0 guest/spike instructions**.
-The guest starts directly at `0x80000000`.
+UART output remains visible on stdout and never changes the protocol stop
+state. The BF build emits the same fields on its `spike: stopped` line.
+`--max-steps` remains a diagnostic limit and is reported as
+`reason=instruction limit`. A kernel without `CONFIG_BFVMN_SPIKE_EXIT` does
+not generate the panic mailbox write.
 
-Measured guest-instruction milestones (deterministic for this image and DTB):
+The reference simulator has the same prompt-gated input behavior. Run its
+wrapper with `bash examples/linux_kernel/scripts/test/test_sim.sh` when the
+128 MiB image is available.
 
-| Milestone | Guest instructions |
-| --- | ---: |
-| First kernel console output (`Linux version ...`) | 427,332 |
-| `Run /init as init process` | 21,376,269 |
-| `Linux (none) 6.12.0 ... riscv32` (`uname` output) | 22,270,640 |
-| `Kernel panic - not syncing: Attempted to kill init!` | 22,284,533 |
-| Fixed execution budget stop (idle loop, `pc=800ca0d0`) | 120,000,000 |
+The complete native smoke test for this simulator is:
 
-At the 120,000,000-instruction stop, the state is
-`pc=800ca0d0 priv=3 mtime=0000000007278eed`.
+```bash
+bash examples/linux_kernel/scripts/test/test_spike.sh
+```
 
-## BF `--linux-syscalls` build
+It compiles with `-DSPIKE_HOST`, boots the shell image, checks `pwd` and
+`true`, then sends `exit`. PID 1 exiting invokes the panic notifier and writes
+the mailbox value that ends the test without a timeout. The poweroff and
+reboot variants are available as `test_spike_poweroff.sh` and
+`test_spike_reboot.sh`. Their inputs use `exec poweroff -f` and
+`exec reboot -f` because this nommu kernel shares memory between a forked
+child and its parent; `-f` makes BusyBox call the reboot syscall directly so
+the syscon driver performs the mailbox write. All four wrappers run the
+simulator under `timeout` so a broken exit path fails instead of hanging.
 
-The BF build can load the same two files directly through Linux syscalls
-(`openat`/`read`/`close`) instead of reading the ASCII hex stream:
+## BF compilation
+
+Compile the simulator with the Linux syscall transport:
 
 ```bash
 python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
   -o examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc \
   --arch rv32im --ram-bytes 4096 --linux-syscalls
-
-./build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
 ```
 
-The simulator compiles to 1,043,289 bytes of `.bfc` encoding 5,141,217,182
-BF commands. The compiler keeps literals close to the start of the tape and
-uses five strides for the 24-bit word index into guest RAM. See the
-[lowering cost model](../../../LOWERING.md).
+`--linux-syscalls` makes the BF program load the kernel and DTB through
+`openat`, `read` and `close`. The startup transport also provides the guest
+`argv` area used by the simulator. The console input file can be passed to
+the runner with `--input` when a runtime measurement is needed:
 
-The simulator keeps the live PC local to the fetch loop. It counts down to
-the next timer transition, progress report or execution limit. At each
-boundary it adds the elapsed ticks to `mtime` and the enabled CPU counters.
-MMIO and SYSTEM instructions commit earlier ticks before accessing device
-or CSR state, then force an interrupt check before the next fetch. For
-example, a CSR write that inhibits `mcycle` affects the retiring instruction
-while all earlier instructions retain the prior setting.
+```bash
+build/bfr.exe --linux-syscalls --jit --no-cache --quiet \
+  --max-tape 134217728 \
+  --input examples/linux_kernel/scripts/test/shell.input \
+  examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
+```
 
-## BF boot timing
+This milestone performs the `.bfc` compilation as the BF-side check. It does
+not use BF execution as a shell validation. Native execution remains the
+acceptance test for the prompt, `pwd` and `true` path.
 
-A Windows x86-64 release run used JIT with the disk cache disabled. A host
-timer started immediately before launching `bfr` and timestamped complete
-stdout lines. The build took 20.68 s separately. The simulator reports
-every 64 KiB during loading and every 10,000 guest instructions thereafter.
-Each guest step counts one RV32 instruction executed by Spike. The runner's
-`--max-steps` option counts BF commands and selects the interpreter.
+## Input and machine-model boundaries
 
-| Output observed | Seconds from launch |
-| --- | ---: |
-| `spike: starting guest` after loading kernel and DTB | 9.190 |
-| `spike: guest steps=100000` | 10.077 |
-| `Linux version 6.12.0` in the line containing the 430,000 report | 12.704 |
-| `spike: guest steps=500000` | 13.333 |
-| `Run /init as init process` | 183.645 |
-| `Linux (none) 6.12.0 ... riscv32` | 192.616 |
-| PID 1 exit panic | 192.712 |
-| `spike: guest steps=22300000` | 192.829 |
+The host-only invocation accepts either `kernel.bin dtb` or `--hex input.hex`.
+`--input FILE` supplies scripted console bytes. Omitting it uses the host
+terminal. `--max-steps N` is an optional diagnostic limit and is unlimited by
+default. The BF build reads the kernel and DTB from the paths selected by
+`SPIKE_KERNEL_PATH` and `SPIKE_DTB_PATH`, then reads console bytes from the
+Linux syscall transport. The tested path passes a file with the runner's
+`--input`; without it, the BF runner's stdin read is blocking.
 
-The default and limited builds ran concurrently on the same machine. The
-table records the default run through the 22,300,000 report. The average rate from
-`starting guest` was `22,300,000 / (192.8292 - 9.1903)`, or **121,434 guest
-steps/s**. The default 120,000,000-instruction budget includes the idle
-loop after PID 1 exits.
+`CONFIG_BFVMN_SPIKE_EXIT` is enabled by the console and simulator kernel
+configurations. If it is disabled, a panic mailbox write is not generated.
 
-For the separate limited run, set `MAX_GUEST_STEPS` to `22300000u`, rebuild
-and add `--stats-json` to the runner command. The simulator reported the
-stop state and returned status 0. The runner measured about `2.835e+15`
-equivalent BF steps/s, including BF execution during file loading.
-
-For comparison, build the native simulator with `SPIKE_PROGRESS_STEPS` set
-to `10000u` and run it with a budget of `22300000`. All 2,230 reports matched
-on step count, PC, privilege and `mtime`. The final report was
-`pc=800ca558 priv=3 mtime=000000000154c64d`. A progress line can interrupt
-a UART line. Remove the `spike:` reports including their line endings and
-undo the Windows C runtime's stdout newline conversion for the native run.
-The two UART streams matched byte for byte (3,003 bytes).
+The model implements RV32IMA, M/U traps, CLINT, PLIC and the 8250 UART needed
+by this nommu image. It does not implement compressed instructions, floating
+point execution, an MMU, SMP, storage or networking. The native smoke test
+uses ash built-ins. Commands that fork or exec another flat binary require
+separate validation.

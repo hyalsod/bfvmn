@@ -13,16 +13,19 @@
 （[`sim/spike_rv32sim.c`](sim/spike_rv32sim.c)），由它在 BF 目标上解释执行内核
 镜像；原生参考模型仍是正确性基准。
 
-在参考模拟器和编译为 BF 的 Spike 中，`/init` 会执行 busybox `bash` 并输出：
+initramfs 会把 BusyBox `ash` 作为 PID 1 启动。spike 模拟器把模拟的 8250
+console 连接到宿主终端，看到第一个提示符后即可输入命令，也支持短脚本文件。
+默认运行会在 guest 写入结构化的 panic、关机、重启或 halt 事件时结束。当前
+冒烟测试使用 `pwd` 和 `true` 这两个 ash 内建命令，然后退出 shell：
 
 ```
 Run /init as init process
-Linux (none) 6.12.0 #2 Sat Dec 26 15:59:49 CST 2026 riscv32
-Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
+BusyBox v1.36.1 (...) built-in shell (ash)
+# pwd
+true
+/
+exit
 ```
-
-这里的内核 panic 是预期行为：`bash -c 'uname -a'` 打印完 `uname` 后退出，PID 1
-退出会让内核 panic。
 
 ## 快速启动
 
@@ -40,17 +43,46 @@ Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
 bash examples/linux_kernel/scripts/test/test_sim.sh
 ```
 
+spike 模拟器有单独的原生冒烟测试。它使用 4 MiB DTB，检查 ash 提示符、`pwd`
+和 `true`，然后等待 PID 1 退出所产生的内核 panic：
+
+```bash
+bash examples/linux_kernel/scripts/test/test_spike.sh
+```
+
 也可以直接编译并运行：
 
 ```bash
 gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
 /tmp/rv32sim examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-  examples/linux_kernel/sim/virt.dtb --max-insn 200000000
+  examples/linux_kernel/sim/virt.dtb --max-insn 60000000 \
+  --input examples/linux_kernel/scripts/test/shell.input
 ```
 
-预期输出包含 `Run /init as init process`、
-`Linux (none) 6.12.0 ... riscv32`、PID 1 退出 panic；使用封装脚本时还会输出
-`[rv32sim] PASS`。
+要让 spike 模拟器连接实时终端，请使用 `-DSPIKE_HOST` 构建并省略
+`--input`。可选的 `--max-steps N` 只用于诊断限制，默认无限运行。
+
+### spike 结构化退出协议
+
+当前 `virt4m.dtb` 在 `0x00100000` 提供 `test@100000`。syscon 关机和重启驱动
+分别在偏移 0 写入 `0x5555` 与 `0x7777`。模拟器还接受
+`0x00100004` 处的 `0x42465001` panic mailbox 值，以及表示显式 halt 的
+`0x42465002`。第一个匹配写入会停止 guest。宿主和 BF 报告都包含停止的
+`reason`、`code`、`mmio` 地址、`pc`、特权级和 `mtime`。
+
+UART 文本继续显示为日志，不会改变协议停止状态。console 和 simulator 内核
+配置都会打开 `CONFIG_BFVMN_SPIKE_EXIT`，panic 通知器只执行一次 32 位写入，
+不依赖 UART 输出或用户进程。
+
+参考模型使用 128 MiB 的 `virt.dtb`。它会等到 ash 第一个提示符出现后再发送输入
+文件，然后在 shell 保持交互状态时停止。封装脚本检查 shell banner、两个命令及
+`/` 输出。
+
+`test_spike_poweroff.sh` 和 `test_spike_reboot.sh` 验证 syscon mailbox 值。由于
+该 nommu 内核中 fork 出的子进程与父进程共享内存，输入脚本使用
+`exec poweroff -f` 和 `exec reboot -f`，让 applet 直接在 PID 1 中运行并调用
+reboot 系统调用。不带 `-f` 时 BusyBox 只会向 PID 1 发信号，得到的是 panic 而不是
+syscon 写入。
 
 ### 2. BF 编译的 spike 模拟器（当前可行的 BF 路线）
 
@@ -62,21 +94,18 @@ python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
   --arch rv32im --ram-bytes 4096 --linux-syscalls
 ```
 
-再用 BF 运行器启动（Windows 使用 `build/bfr.exe`，WSL/Linux 使用
-`stage0/bfr/target/release/bfr`）：
+BF 运行器可以通过 `--input` 接收同一份 console 脚本（Windows 使用
+`build/bfr.exe`，WSL/Linux 使用 `stage0/bfr/target/release/bfr`）：
 
 ```bash
 build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 \
+  --input examples/linux_kernel/scripts/test/shell.input \
   examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
 ```
 
 `--linux-syscalls` 让模拟器直接打开并读取内核和 DTB 文件，`spike:` 进度日志
-会显示文件加载和 guest 执行进度。Windows x86-64 上开启 JIT、禁用磁盘缓存时，
-从启动 `bfr` 到 `/init` 用时 183.64 秒，到 `uname` 输出用时 192.62 秒。加载结束后，
-前 22,300,000 条客体指令平均每秒执行 121,434 条。计时和验证方法见
-[docs/SPIKE.zh.md](docs/SPIKE.zh.md)。默认执行预算为 1.2 亿条客体指令，看到预期的
-PID 1 退出 panic 后可以按 `Ctrl-C` 跳过空闲循环。非零的 `--max-steps` 会选择解释器
-并限制 BF 步数。
+会显示文件加载和 guest 执行进度。本里程碑只要求源程序成功编译为 `.bfc`，交互
+输入路径的 BF 运行测量留到后续工作。
 
 ## 目录结构
 
@@ -148,13 +177,16 @@ musl.cc 交叉编译器默认是带 C 扩展的 `ilp32d`。由于最小内核没
 2. 预编译工具链只有硬浮点 `libgcc.a`。`libgcc_min.c` 提供整数助手，以及
    满足链接的无操作浮点/long double 占位函数；shell 路径不会执行浮点运算。
 3. busybox 启用 `CONFIG_ASH=y`、`CONFIG_BASH_IS_ASH=y`、
-   `CONFIG_FEATURE_SH_STANDALONE=y`、`CONFIG_FEATURE_PREFER_APPLETS=y`，并只
-   保留少量 applet（`uname`、`echo`、`printf`、`cat`、`ls` 等）。
+   `CONFIG_FEATURE_SH_STANDALONE=y`、`CONFIG_FEATURE_PREFER_APPLETS=y`、
+   `CONFIG_BUSYBOX_EXEC_PATH="/bin/busybox"`（系统没有 `/proc`），并只
+   保留少量 applet（`pwd`、`true`、`false`、`uname`、`echo`、`printf`、`cat`、
+   `ls` 等）。
 4. 静态 PIE 使用 `-static -pie` 而不是 `-static-pie` 链接：工具链的
    `-static-pie` 会链接到 `libc.so` 并留下未解析的 `R_RISCV_JUMP_SLOT`；
    `-static -pie` 链接静态库，只产生 `R_RISCV_RELATIVE` 重定位。
-5. `/init` 内容为 `exec /bin/bash -c 'uname -a'`。busybox 的 `bash` 是 ash
-   applet；当前 nommu 配置下还没有验证完全交互式的多进程 shell。
+5. `/init` 内容为 `exec /bin/sh -i`。`/bin/sh` 是 BusyBox ash applet，shell
+   继承内核 console 作为标准输入、输出和错误。原生冒烟测试会验证 `pwd` 和
+   `true`，然后退出 shell，让内核报告结束运行的 panic。
 
 ## 参考模拟器
 
@@ -174,7 +206,8 @@ musl.cc 交叉编译器默认是带 C 扩展的 `ilp32d`。由于最小内核没
 ```bash
 gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
 /tmp/rv32sim examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-    examples/linux_kernel/sim/virt.dtb --max-insn 200000000
+    examples/linux_kernel/sim/virt.dtb --max-insn 60000000 \
+    --input examples/linux_kernel/scripts/test/shell.input
 ```
 
 或运行验证脚本：
@@ -183,9 +216,9 @@ gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
 bash examples/linux_kernel/scripts/test/test_sim.sh
 ```
 
-脚本会编译模型、启动镜像并检查 `Linux ... riscv32` 行。模拟器执行完
-`--max-insn` 条指令后退出（默认 200,000,000），并在 stderr 打印一行停止
-统计。`--debug` 会把 trap 切换打印到 stderr；`--input FILE` 向 UART 输入
+脚本会编译模型、启动镜像并检查 ash banner、脚本命令和 `/` 输出。模拟器执行完
+指定的 `--max-insn` 条指令后退出，并在 stderr 打印一行停止统计。`--debug` 会把
+trap 切换打印到 stderr；`--input FILE` 会在第一个 `# ` 提示符之后向 UART 输入
 字节。
 
 `virt.dtb` 由 `qemu-system-riscv32 -M virt,dumpdtb=... -m 128M -smp 1`
@@ -224,8 +257,8 @@ bash examples/linux_kernel/scripts/test/test_sim.sh
   [`scripts/experimental/`](scripts/experimental)；当前最可行的路线是编译到
   BF 的 spike 模拟器。
 - 参考模拟器有意只实现 32 位指令和软浮点，不包含压缩指令和 F/D 浮点运算。
-- 在当前 nommu 内核上，需要 fork/exec 第二个 flat 二进制的交互式 busybox
-  shell 命令尚未验证；`/init` 采用单次 `exec` 进入 bash。
+- 原生冒烟测试覆盖不创建第二个进程的 ash 内建命令。需要 fork 或 exec 另一个
+  flat 二进制的命令仍需在当前 nommu 内核上单独验证。
 - long double 以及单/双精度浮点 libgcc 助手都是占位实现，不能被执行；它们
   只用于满足 musl printf/strtod 代码的静态链接。
 - 没有 MMU、SMP、块层、网络栈和通用驱动支持；定时器模型按指令数确定性

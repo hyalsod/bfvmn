@@ -10,8 +10,8 @@
 目标是真实的 Linux 内核，而不是一个 Linux-ABI 替代品。当前机器模型是
 单核 RV32IMA，支持 M/S/U 特权级、Zicsr、CLINT、PLIC 和 8250 UART，
 运行带内置 initramfs 的 nommu RV32 Linux 6.12 内核。参考模型是
-[`sim/rv32sim.c`](../sim/rv32sim.c)，它可以把镜像启动到
-`/bin/bash -c 'uname -a'`。
+[`sim/rv32sim.c`](../sim/rv32sim.c)，它可以把镜像启动到交互式 BusyBox ash
+shell。
 
 Brainfuck 目标有以下约束：
 
@@ -54,8 +54,20 @@ Brainfuck 目标有以下约束：
   4096 字节；
 - 加载进度和周期性 guest 进度日志以 `spike:` 前缀写到 BF 输出流；
 - UART THR 写入调用 `vm_putbyte`，因此 guest 控制台输出就是 BF stdout；
+- 原生和 BF 构建会等 ash 写出第一个 `# ` 提示符后再启用 UART 输入，避免
+   `/init` 初始化阶段消费命令字节；原生版本轮询宿主终端，BF 版本通过 syscall
+   transport 接收字节；
+- initramfs 以 `/bin/sh -i` 启动，原生冒烟测试通过模拟 console 发送 `pwd` 和
+  `true`；
 - 64 位 CLINT/mcycle 状态用两个 32 位字表示；
-- 执行固定 guest 指令预算（当前镜像为 1.2 亿条）后从 `main_` 返回。
+- 默认不设置 guest 指令超时，在 guest 写入结构化退出 mailbox 时从 `main_`
+   返回；仍可用显式 `--max-steps` 做诊断限制；
+- 当前 spike DTB 在 `0x00100000` 提供 `test@100000`。偏移 0 保留 syscon
+   的 `0x5555` 关机值和 `0x7777` 重启值。偏移 4 是 panic mailbox，使用
+   `0x42465001` 表示 panic，`0x42465002` 表示显式 halt；
+- UART 文本继续作为 console 输出，不改变协议停止状态；
+- 宿主和 BF 停止报告都包含 `reason`、`code`、`mmio`、`pc`、`priv` 和
+   `mtime` 字段，第一个匹配的退出写入优先。
 
 ### 2. 编译器大内存支持
 
@@ -70,10 +82,11 @@ Brainfuck 目标有以下约束：
 
 ### 3. 验证
 
-BF 模拟器通过 Linux 系统调用读取内核和 DTB，执行到 `/init`、`uname -a` 和预期的
-PID 1 退出 panic。在前 22,300,000 条指令中，UART 输出和每 10,000 条客体指令
-报告的 PC、特权级、`mtime` 均与原生运行一致。命令、耗时和核对方法见
-[SPIKE.zh.md](SPIKE.zh.md)。
+原生运行会在 ash 第一个提示符后输入 `pwd` 和 `true`，然后发送 `exit`。
+启用 `CONFIG_BFVMN_SPIKE_EXIT` 后，panic 通知器会写入 panic mailbox 并结束
+运行。`test_spike_poweroff.sh` 和 `test_spike_reboot.sh` 分别覆盖两个 syscon
+值。BF 侧里程碑把同一模拟器使用 Linux syscall transport 编译为 `.bfc`。BF
+运行会留到单独的性能和 console 输入测量中。
 
 ### 4. 实验性直接内核降低
 
