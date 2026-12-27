@@ -503,6 +503,11 @@ class RV32Compiler(LinuxSyscallsMixin):
     #: Longest ``Y`` initialization run, bounding single stage1 lines for
     #: large images.
     INIT_CHUNK_WORDS = 1024
+    # Linux startup memory is separate from the ordinary RAM/workspace range.
+    INIT_STACK_LOWER = 256
+    INIT_STACK_UPPER = 256
+    INIT_ARG_BYTES = 4096
+    INIT_MAX_ARGC = 61
     DISPATCH_LIMIT = 64
     DISPATCH_GROUP = 4   # bound the number of full-address equality tests
     STATIC_CELL_MAX = 1024  # max stage1 cell index for static load/store
@@ -615,13 +620,39 @@ class RV32Compiler(LinuxSyscallsMixin):
             for start in range(0, len(addrs), self.MEM_BANK_WORDS):
                 chunk = addrs[start:start + self.MEM_BANK_WORDS]
                 # 24-bit indexed banks need a base cell at least 65536 so the
-                # top-level walk's stride-rewind stays non-negative.
-                if len(chunk) > 65536 and next_cell < 65536:
+                # top-level walk's stride-rewind stays non-negative.  A short
+                # run that starts just below the boundary must move as well,
+                # otherwise an @ bank would reach cells that require the 24-bit
+                # form halfway through the run.
+                if next_cell < 65536 and next_cell + len(chunk) > 65536:
                     next_cell = 65536
                 base = next_cell
                 for i, a in enumerate(chunk):
                     cells[a] = base + i
                 next_cell = base + len(chunk)
+
+        # Initial stack pointer is the top of RAM, with 64 bytes reserved for
+        # the outermost frame.
+        if self.linux_syscalls:
+            # Keep existing RAM/workspace capacity intact while adding argv.
+            # Place the startup area after every image section as well. A
+            # sparse image can otherwise have a data section immediately
+            # after RAM even when it does not overlap the RAM range itself.
+            image_end = max((end for _, end in ranges), default=0)
+            init_base = (max(self.ram_base + ram_bytes, image_end) + 0xfff) & ~0xfff
+            if init_base + self.INIT_STACK_LOWER + self.INIT_STACK_UPPER + self.INIT_ARG_BYTES > 1 << 32:
+                raise LowerError("Linux 启动参数区超出 RV32 地址空间")
+            self.init_base = init_base
+            self.init_stack_base = init_base
+            self.init_stack_bytes = self.INIT_STACK_LOWER + self.INIT_STACK_UPPER
+            self.init_arg_base = init_base + self.init_stack_bytes
+            self.sp_init = init_base + self.INIT_STACK_LOWER
+        else:
+            self.init_base = None
+            self.init_stack_base = None
+            self.init_stack_bytes = 0
+            self.init_arg_base = None
+            self.sp_init = (self.ram_base + ram_bytes - 64) & ~15
 
         ram_words = ram_bytes // 4
         ram_addrs = [self.ram_base + 4 * i for i in range(ram_words)]
@@ -629,6 +660,16 @@ class RV32Compiler(LinuxSyscallsMixin):
             self.memory_values[addr] = 0
             self.read_masks[addr] = MASK32
             self.write_masks[addr] = MASK32
+        if self.linux_syscalls:
+            init_addrs = range(
+                self.init_base,
+                self.init_base + self.init_stack_bytes + self.INIT_ARG_BYTES,
+                4,
+            )
+            for addr in init_addrs:
+                self.memory_values[addr] = 0
+                self.read_masks[addr] = MASK32
+                self.write_masks[addr] = MASK32
         if not self.kernel_mode:
             alloc_run(ram_addrs, self.memory_cells)
         # Writable image sections use separate cells; addresses remain the ones the assembler gave.
@@ -673,12 +714,6 @@ class RV32Compiler(LinuxSyscallsMixin):
                                       if w not in exec_words}
         self._bank_cache: dict[
             str, tuple[list[MemoryBank], list[int], list[int], list[int]]] = {}
-        # Initial stack pointer: the **top** of RAM (the stack grows downward,
-        # but gcc's in-frame offsets are positive `xx(sp)`, so sp should point
-        # to a top position that leaves space below).
-        # Leave 64 bytes for the outermost frame.
-        self.sp_init = (self.ram_base + ram_bytes - 64) & ~15
-
     # ---------------- basic block partitioning ----------------
     def build_blocks(self, extra_leaders: set[int] | None = None) -> None:
         """Split the image into basic blocks at jump targets."""
@@ -729,6 +764,131 @@ class RV32Compiler(LinuxSyscallsMixin):
         return self.block_ids.get(addr)
 
     # ---------------- generation ----------------
+    def gen_linux_init(self) -> None:
+        """Request argv from bfr and construct a Linux-style initial stack.
+
+        The request uses the private BFSC_INIT transport marker. The binary
+        reply contains BFI1, argc, and length-prefixed argument bytes. Strings
+        live in the extra mapped startup region, while argc, argv pointers,
+        and the terminating envp word are placed above sp.
+        """
+        e = self.e
+        # These cells overlap syscall scratch state intentionally. Startup is
+        # emitted and completed before the dispatch loop or any ecall service.
+        INIT_ARGC, INIT_IDX = 121, 122
+        INIT_CURSOR, INIT_AV = 123, 124
+        INIT_LEN, INIT_TMP = 125, 126
+        INIT_ORIG = 127
+        # Keep the compiler-side cap identical to bfr's command-line cap.  A
+        # lower value also leaves room for argv[argc] and envp[0] in the upper
+        # half of the initial stack if a malformed private reply is supplied.
+        max_argc = min((self.INIT_STACK_UPPER - 8) // 4, self.INIT_MAX_ARGC)
+
+        def read_u32(dst: int) -> None:
+            e.zero(dst)
+            for shift in (0, 8, 16, 24):
+                e.inp(INIT_TMP)
+                e.at(0, INIT_TMP)
+                e.raw("A1#0x000000ff")
+                if shift:
+                    e.shl(INIT_TMP, shift)
+                e.add_to(dst, INIT_TMP)
+
+        init_bank = self.memory_cells[self.init_base]
+        init_bank_form = "%" if init_bank >= 65536 else "@"
+        init_word_base = self.init_base >> 2
+
+        def write_byte(addr_cell: int, value_cell: int) -> None:
+            # The startup region is one contiguous mapped bank. Use its direct
+            # indirect cell access instead of the general address-selection
+            # tree, keeping generated startup code small.
+            e.copy(e.MEM_ADDR, addr_cell)
+            e.copy(e.MEM_BYTE, value_cell)
+            e.at(0, e.MEM_BYTE)
+            e.raw("A1#0x000000ff")
+            e.copy(e.MEM_WINDEX, e.MEM_ADDR)
+            e.shr(e.MEM_WINDEX, 2)
+            e.copy(e.MEM_INDEX, e.MEM_WINDEX)
+            e.addi(e.MEM_INDEX, -init_word_base)
+            e.at(0, e.MEM_INDEX)
+            e.raw(f"f1{init_bank_form}{init_bank}")
+            e.copy(e.MEM_WORD, e.MEM_INDEX_OP)
+            e.setc(e.MEM_MASK, 0xff)
+            self._shift_mem_lanes((e.MEM_BYTE, e.MEM_MASK), True)
+            e.not_(e.MEM_MASK)
+            e.and_to(e.MEM_WORD, e.MEM_MASK)
+            e.add_to(e.MEM_WORD, e.MEM_BYTE)
+            # F1 stores the value in the cell immediately to the right of
+            # the index.  Keep the computed word there before issuing the
+            # indexed store.
+            e.copy(e.MEM_INDEX_OP, e.MEM_WORD)
+            e.at(0, e.MEM_INDEX)
+            e.raw(f"F1{init_bank_form}{init_bank}")
+
+        def write_word(addr_cell: int, value_cell: int) -> None:
+            e.copy(self.SC_CURSOR, addr_cell)
+            e.copy(INIT_TMP, value_cell)
+            for _ in range(4):
+                e.copy(self.SC_BYTE, INIT_TMP)
+                write_byte(self.SC_CURSOR, self.SC_BYTE)
+                e.addi(self.SC_CURSOR, 1)
+                e.shr(INIT_TMP, 8)
+
+        e.set_owner("linux:init")
+        for byte in b"\x1eBFSC_INIT\n":
+            e.setc(e.T0, byte)
+            e.out(e.T0)
+        # The marker is followed by the private binary startup reply header.
+        for _ in range(4):
+            e.inp(INIT_TMP)
+        read_u32(INIT_ARGC)
+        # bfr validates this bound before constructing the reply. Clamp a
+        # malformed private reply so it cannot walk beyond argv's stack area.
+        e.copy(INIT_TMP, INIT_ARGC)
+        e.at(0, INIT_TMP)
+        e.raw(f"L1#{max_argc + 1} X1#1")
+        e.flag_open(INIT_TMP)
+        e.zero(INIT_TMP)
+        e.setc(INIT_ARGC, max_argc)
+        e.flag_close(INIT_TMP)
+        e.copy(INIT_ORIG, INIT_ARGC)
+        e.setc(INIT_IDX, 0)
+        e.setc(INIT_CURSOR, self.init_arg_base)
+        e.setc(INIT_AV, self.sp_init + 4)
+        e.loop_open(INIT_ARGC)
+        read_u32(INIT_LEN)
+        e.copy(INIT_TMP, INIT_CURSOR)
+        write_word(INIT_AV, INIT_TMP)
+        e.loop_open(INIT_LEN)
+        e.inp(self.SC_BYTE)
+        write_byte(INIT_CURSOR, self.SC_BYTE)
+        e.addi(INIT_CURSOR, 1)
+        e.addi(INIT_LEN, -1)
+        e.loop_close(INIT_LEN)
+        e.zero(self.SC_BYTE)
+        write_byte(INIT_CURSOR, self.SC_BYTE)
+        e.addi(INIT_CURSOR, 1)
+        e.addi(INIT_AV, 4)
+        e.addi(INIT_ARGC, -1)
+        e.loop_close(INIT_ARGC)
+        # argv[argc] and envp[0] are both NULL.
+        e.zero(INIT_TMP)
+        write_word(INIT_AV, INIT_TMP)
+        e.addi(INIT_AV, 4)
+        write_word(INIT_AV, INIT_TMP)
+        # argc is at sp for a normal _start entry. main receives the same
+        # values directly in a0/a1/a2 for the compiler's direct-main entry.
+        e.setc(INIT_TMP, self.sp_init)
+        write_word(INIT_TMP, INIT_ORIG)
+        e.copy(e.reg(10), INIT_ORIG)
+        e.setc(e.reg(11), self.sp_init + 4)
+        e.copy(INIT_TMP, INIT_ORIG)
+        e.addi(INIT_TMP, 1)
+        e.shl(INIT_TMP, 2)
+        e.setc(e.T0, self.sp_init + 4)
+        e.add_to(e.T0, INIT_TMP)
+        e.copy(e.reg(12), e.T0)
+
     def gen(self) -> str:
         # Dynamic memory accesses call a shared service.  No instruction may run
         # until the service returns, so split blocks after these instructions;
@@ -810,6 +970,8 @@ class RV32Compiler(LinuxSyscallsMixin):
             run_words += 1
         if run:
             e.raw(f"Y1@{start}:{run.hex()}")
+        if self.linux_syscalls:
+            self.gen_linux_init()
         e.setc(e.RUN, 1)
         e.setc(e.NEXT, self.entry)
         # Outer dispatch loop: exits naturally once halt clears RUN

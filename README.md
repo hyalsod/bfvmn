@@ -186,6 +186,9 @@ to Brainfuck. By default the Brainfuck text is compressed into `.bfc`; pass
 # Compile and run
 python compiler.py demo.c --entry main_ --run
 
+# Pass guest argv through bfr (requires Linux syscall mode)
+python compiler.py examples/linux_echo.c --entry main_ --linux-syscalls --run -- alpha "two words"
+
 # Compressed output (default)
 python compiler.py examples/md5.c -o build/md5.bfc
 
@@ -207,6 +210,10 @@ python compiler.py demo.c --entry main_ --ram-bytes 4096 --run
 python compiler.py examples/check_longlong.c --entry main_ --explain -o build/ll.bfc
 # report: build/ll_explain.html
 ```
+
+When `--linux-syscalls --run` is selected, place a second `--` after the
+compiler options to pass guest arguments to `bfr`. The generated program path
+is used as `argv[0]`, and the remaining values become `argv[1..]`.
 
 `--keep` keeps intermediate files in `<source_stem>_build/` next to the source
 (`prog.s`, `prog.bin`, `prog.sym.json`, `prog.s1`); this is what the

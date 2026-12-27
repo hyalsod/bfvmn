@@ -20,7 +20,7 @@ printf 'abc' | ./target/release/bfr ../../build/md5.bf
 
 ## 命令行
 
-`bfr [options] program.(bf|bfc) [input-file]`
+`bfr [options] program.(bf|bfc) [input-file] [-- guest-argument ...]`
 
 | 选项 | 含义 |
 | --- | --- |
@@ -38,6 +38,7 @@ printf 'abc' | ./target/release/bfr ../../build/md5.bf
 | `-o, --output FILE` | 把程序输出写入 FILE |
 | `--dump-tape FILE` | 退出时把磁带 `[min..max]` 原始字节写入 FILE |
 | `--linux-syscalls` | 启用 Linux RV32 系统调用传输（BFSC1/BFSC2） |
+| `--` | 结束 `bfr` 选项；与 `--linux-syscalls` 一起使用时，后续值作为客体 `argv[1..]` |
 | `--trace-syscalls` | 在 stderr 跟踪系统调用请求 / 回复（需要 `--linux-syscalls`） |
 | `--heatmap` | 启用代码 + 内存 + 指针热力图 |
 | `--heatmap-code FILE` | 代码执行次数 BMP |
@@ -168,6 +169,17 @@ dup / fcntl、stat/getdents64、退出以及 socket（socketpair、TCP/UDP、sen
 选项、shutdown）调用。`--trace-syscalls` 在 stderr 输出 `[bfr:syscall]` 行，即使
 启用 `--quiet` 也输出。JIT/AOT 通过上下文辅助函数调用同一引擎。支持的调用清单与
 协议细节见 [../../SYSCALLS.zh.md](../../SYSCALLS.zh.md)。
+
+使用 `--linux-syscalls` 编译的程序可以在直接进入 `main_` 时获得初始的
+`argc` / `argv`。把 `--` 放在程序路径后即可结束运行器选项解析，剩余值作为客体参数，
+程序路径本身作为 `argv[0]`。
+
+```sh
+./target/release/bfr --linux-syscalls build/args.bfc -- alpha 'two words'
+```
+
+启动区最多支持总计 61 个参数，参数字符串（含结尾 NUL）合计最多 4096 字节。
+客体提供自有 `_start` 入口时，同样的值会出现在约定的初始栈中。
 
 ## 关于 LLVM
 

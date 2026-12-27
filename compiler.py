@@ -211,11 +211,22 @@ def bf_text_to_bfc(code: str, bfc_path: Path) -> tuple[int, int]:
 
 
 def main(argv: list[str]) -> int:
+    # Keep the compiler's options separate from arguments intended for the
+    # generated guest.  argparse treats a bare ``--`` as the end of its own
+    # options, so split it before parsing and pass the remainder to bfr only
+    # when --run is active.
+    argv = list(argv)
+    guest_args: list[str] = []
+    if "--" in argv:
+        separator = argv.index("--")
+        guest_args = argv[separator + 1:]
+        argv = argv[:separator]
     ap = argparse.ArgumentParser(description="C → Brainfuck 编译器")
     ap.add_argument("source", help="C 源文件")
     ap.add_argument("-o", "--output",
                     help="输出文件（.bfc 压缩 / .bf 未压缩；扩展名可省）")
-    ap.add_argument("--run", action="store_true", help="编译后直接运行")
+    ap.add_argument("--run", action="store_true",
+                    help="编译后直接运行；可用 -- 传递 Linux 客体参数")
     ap.add_argument("--keep", action="store_true", help="保留中间文件")
     ap.add_argument("--entry", default=None,
                     help="入口符号（默认依次查找 _start、main、main_）")
@@ -240,6 +251,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--explain-out", default=None,
                     help="--explain 输出的 HTML 路径（默认 <输出程序名>_explain.html）")
     args = ap.parse_args(argv)
+    if guest_args and not args.run:
+        ap.error("-- 后的客体参数需要 --run")
+    if guest_args and not args.linux_syscalls:
+        ap.error("客体参数需要 --linux-syscalls")
     if args.asm_heatmap_dir and not args.asm_heatmap:
         ap.error("--asm-heatmap-dir requires --asm-heatmap")
     if args.explain_out and not args.explain:
@@ -374,7 +389,10 @@ def main(argv: list[str]) -> int:
                 cmd.append("--linux-syscalls")
 
             if not args.asm_heatmap:
-                r = subprocess.run([*cmd, str(prog_path)])
+                run_cmd = [*cmd, str(prog_path)]
+                if guest_args:
+                    run_cmd.extend(["--", *guest_args])
+                r = subprocess.run(run_cmd)
                 return r.returncode
 
             # ---- ASM-level heatmap: deterministic mapping, execution counts, HTML report ----
@@ -397,6 +415,8 @@ def main(argv: list[str]) -> int:
                        "--heatmap-region-map", str(map_path),
                        "--heatmap-region-data", str(counts_path),
                        str(prog_path)]
+            if guest_args:
+                run_cmd.extend(["--", *guest_args])
             r = subprocess.run(run_cmd, stderr=subprocess.PIPE, text=True,
                                encoding="utf-8", errors="replace")
             stats: dict = {}

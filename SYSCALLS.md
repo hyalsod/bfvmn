@@ -15,6 +15,24 @@ time, random and network operations and returns data in the BF input stream,
 which the compiler writes back into guest memory through the ordinary mapped
 memory write service. The host never accesses guest memory directly.
 
+## Guest startup arguments
+
+`bfr --linux-syscalls program.bfc -- arg1 arg2` supplies the values expected by
+a direct `main_(int argc, char **argv)` entry. The program path becomes
+`argv[0]`, the values after `--` become `argv[1]` onward, and a null pointer
+terminates both `argv` and the empty `envp` list. Programs with their own
+`_start` entry receive the same pointers through the initial stack.
+
+The compiler emits a private startup request before the first guest block. It
+uses the frame `RS "BFSC_INIT" LF`, where `RS` is byte `0x1e`. The runner replies
+with a binary `BFI1` header, a little-endian `argc`, and one little-endian length
+followed by bytes for each argument. This request is consumed by the startup
+sequence and is separate from Linux `ecall` numbers.
+
+The runner accepts at most 61 arguments in total and 4096 bytes of argument
+strings including their terminating NUL bytes. The startup memory is mapped
+alongside the ordinary guest RAM and remains available to later syscalls.
+
 ## Usage
 
 ```powershell

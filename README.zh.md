@@ -169,6 +169,9 @@ Brainfuck 文本压缩成 `.bfc`；加 `--no-compress` 或把输出名写成 `.b
 # 编译并直接运行
 python compiler.py demo.c --entry main_ --run
 
+# 通过 bfr 传递客体 argv（需要 Linux 系统调用模式）
+python compiler.py examples/linux_echo.c --entry main_ --linux-syscalls --run -- alpha "two words"
+
 # 压缩输出（默认）
 python compiler.py examples/md5.c -o build/md5.bfc
 
@@ -190,6 +193,9 @@ python compiler.py demo.c --entry main_ --ram-bytes 4096 --run
 python compiler.py examples/check_longlong.c --entry main_ --explain -o build/ll.bfc
 # 报告：build/ll_explain.html
 ```
+
+选择 `--linux-syscalls --run` 时，可以在编译器选项后放置一个 `--`，把后续值传给
+`bfr`。生成的程序路径作为 `argv[0]`，其余值依次作为 `argv[1..]`。
 
 `--keep` 把中间文件保留在源文件旁的 `<源文件名>_build/`（`prog.s`、`prog.bin`、
 `prog.sym.json`、`prog.s1`），下面的逐层验证会用到这些文件。编译进度和运行统计

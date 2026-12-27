@@ -4,9 +4,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import compiler
 from compiler import find_gcc, resolve_entry
 from rv32i_to_s1 import LowerError, RV32Compiler
 from rvasm import assemble
@@ -126,6 +129,113 @@ resume:
         self.assertEqual(known.linux_syscall_numbers(), {64, 93})
         self.assertIsNone(dynamic.linux_syscall_numbers())
         self.assertLess(len(compact), len(general) // 2)
+
+    def test_linux_startup_builds_argc_argv(self):
+        asm = assemble("""
+main:
+    mv t0, a0
+    mv t1, a1
+    lw t2, 0(a1)
+    lw t3, 4(a1)
+    ret
+""")
+        compiler = RV32Compiler(asm.image, asm.symbols, asm.entry_addr,
+                                sections=asm.symbol_json["sections"],
+                                linux_syscalls=True)
+        args = [b"guest", b"alpha", b"beta"]
+        reply = b"BFI1" + len(args).to_bytes(4, "little")
+        for arg in args:
+            reply += len(arg).to_bytes(4, "little") + arg
+        result = run(compiler.gen(), reply, limit=5_000_000)
+        tape = result.tapes[0]
+        self.assertEqual(tape[5], 3)  # t0 = argc
+        self.assertEqual(tape[6], compiler.sp_init + 4)  # t1 = argv
+        self.assertEqual(tape[7], compiler.init_arg_base)  # t2 = argv[0]
+        self.assertEqual(tape[28], compiler.init_arg_base + len(args[0]) + 1)
+        self.assertEqual(tape[compiler.memory_cells[compiler.init_arg_base]],
+                         int.from_bytes(b"gues", "little"))
+
+    def test_linux_startup_populates_initial_stack(self):
+        asm = assemble("""
+_start:
+    lw t0, 0(sp)
+    addi t1, sp, 4
+    lw t2, 0(t1)
+    lw t3, 4(t1)
+    lw t4, 8(t1)
+    lw t5, 12(t1)
+    ret
+""")
+        compiler = RV32Compiler(asm.image, asm.symbols, 0,
+                                sections=asm.symbol_json["sections"],
+                                linux_syscalls=True)
+        args = [b"guest", b"alpha"]
+        reply = b"BFI1" + len(args).to_bytes(4, "little")
+        for arg in args:
+            reply += len(arg).to_bytes(4, "little") + arg
+        tape = run(compiler.gen(), reply, limit=5_000_000).tapes[0]
+        self.assertEqual(tape[5], 2)
+        self.assertEqual(tape[6], compiler.sp_init + 4)
+        self.assertEqual(tape[7], compiler.init_arg_base)
+        self.assertEqual(tape[28], compiler.init_arg_base + len(args[0]) + 1)
+        self.assertEqual(tape[29], 0)  # argv[argc]
+        self.assertEqual(tape[30], 0)  # envp[0]
+
+    def test_linux_startup_bank_does_not_cross_16bit_index_limit(self):
+        asm = assemble("main:\n    ret\n")
+        sections = dict(asm.symbol_json["sections"])
+        # Leave the writable image run ending immediately below the 16-bit
+        # indirect-addressing boundary.  The startup bank must then move to
+        # the 24-bit region as a whole.
+        sections[".bss"] = {
+            "addr": 0x1000,
+            "size": (65530 - 320) * 4,
+            "flags": "aw",
+            "nobits": True,
+        }
+        compiler = RV32Compiler(asm.image, asm.symbols, asm.entry_addr or 0,
+                                sections=sections, linux_syscalls=True)
+        init_words = (compiler.init_stack_bytes + compiler.INIT_ARG_BYTES) // 4
+        init_cell = compiler.memory_cells[compiler.init_base]
+        self.assertGreaterEqual(init_cell, 65536)
+        self.assertLessEqual(init_cell + init_words, 1 << 24)
+
+    def test_cli_forwards_guest_arguments_to_bfr(self):
+        src = ROOT / "demo.c"
+        out = ROOT / "build" / "test_compiler_guest_args.bfc"
+        tmpdir = ROOT / "build" / "test_compiler_guest_args_tmp"
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        calls = []
+
+        def fake_stage1_to_bfc(_s1_path, bfc_path, *_args, **_kwargs):
+            Path(bfc_path).write_bytes(b"fake")
+            return 4, 4
+
+        def fake_run(command, **_kwargs):
+            calls.append(list(command))
+            return SimpleNamespace(returncode=23)
+
+        fake_build = ModuleType("build")
+        fake_build.needs_rebuild = lambda _runner: False
+        with patch.object(compiler.tempfile, "mkdtemp", return_value=str(tmpdir)), \
+             patch.object(compiler, "compile_c_to_asm"), \
+             patch.object(compiler, "asm_to_image"), \
+             patch.object(compiler, "image_to_stage1", return_value=[]), \
+             patch.object(compiler, "stage1_to_bfc", side_effect=fake_stage1_to_bfc), \
+             patch.object(compiler.subprocess, "run", side_effect=fake_run), \
+             patch.dict(sys.modules, {"build": fake_build}):
+            try:
+                rc = compiler.main([
+                    str(src), "-o", str(out), "--linux-syscalls", "--run",
+                    "--", "alpha", "two words",
+                ])
+            finally:
+                out.unlink(missing_ok=True)
+
+        self.assertEqual(rc, 23)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][-4:], [str(out), "--", "alpha", "two words"])
+        self.assertIn("--linux-syscalls", calls[0])
 
     def test_cli_default_and_missing_entries(self):
         try:

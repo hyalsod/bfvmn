@@ -130,7 +130,11 @@ fn main() {
             }
         };
         let mut sys = if cfg.linux_syscalls {
-            Some(LinuxIo::new(cfg.trace_syscalls))
+            Some(LinuxIo::with_args(
+                cfg.trace_syscalls,
+                &cfg.prog_path,
+                &cfg.guest_args,
+            ))
         } else {
             None
         };
@@ -266,7 +270,11 @@ fn main() {
         }
     };
     let mut sys = if cfg.linux_syscalls {
-        Some(LinuxIo::new(cfg.trace_syscalls))
+        Some(LinuxIo::with_args(
+            cfg.trace_syscalls,
+            &cfg.prog_path,
+            &cfg.guest_args,
+        ))
     } else {
         None
     };

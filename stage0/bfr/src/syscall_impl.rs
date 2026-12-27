@@ -2649,6 +2649,15 @@ fn sc_reply2(ls: &mut LinuxIo, value: i32, data: Option<&[u8]>) {
     }
 }
 
+fn sc_reply_init(ls: &mut LinuxIo) {
+    ls.reply = ls.init_reply.clone();
+    ls.reply_pos = 0;
+    ls.reply_len = ls.reply.len();
+    if ls.trace {
+        trace_text(&format!("[bfr:syscall] < BFSC_INIT reply_bytes={}\n", ls.reply_len));
+    }
+}
+
 fn sc_do_exit(ls: &mut LinuxIo, status: u32) {
     ls.exited = true;
     ls.exit_status = (status & 255) as i32;
@@ -2672,6 +2681,10 @@ fn sc_execute(ls: &mut LinuxIo, ob: &mut OutBuf, input: &mut InBuf) {
         return;
     }
     let frame_len = ls.st.frame_len;
+    if frame_len == 10 && &ls.st.frame[..10] == b"\x1eBFSC_INIT" {
+        sc_reply_init(ls);
+        return;
+    }
     if frame_len >= 64 && &ls.st.frame[..7] == b"\x1eBFSC2 " {
         if ls.st.frame[63] != b':' {
             sc_reply2(ls, -LX_EINVAL, None);

@@ -22,7 +22,7 @@ native code in the cache when enabled.
 
 ## Command line
 
-`bfr [options] program.(bf|bfc) [input-file]`
+`bfr [options] program.(bf|bfc) [input-file] [-- guest-argument ...]`
 
 | Option | Meaning |
 | --- | --- |
@@ -40,6 +40,7 @@ native code in the cache when enabled.
 | `-o, --output FILE` | write program output to FILE |
 | `--dump-tape FILE` | write tape `[min..max]` as raw bytes at exit |
 | `--linux-syscalls` | enable Linux RV32 syscall transport (BFSC1/BFSC2) |
+| `--` | end `bfr` options; with `--linux-syscalls`, following values become guest `argv[1..]` |
 | `--trace-syscalls` | trace syscall requests/replies on stderr (requires `--linux-syscalls`) |
 | `--heatmap` | enable code + memory + pointer heatmaps |
 | `--heatmap-code FILE` | code execution-count BMP |
@@ -208,6 +209,20 @@ file/directory, pipe/dup/fcntl, stat/getdents64, exit and socket calls
 prints `[bfr:syscall]` lines on stderr even with `--quiet`. JIT/AOT call the
 same engine through context helpers. See [../../SYSCALLS.md](../../SYSCALLS.md)
 for the supported call list and protocol details.
+
+When the program was compiled with `--linux-syscalls`, `bfr` can construct the
+initial `argc`/`argv` values for a direct `main_` entry. Put `--` after the
+program path to stop parsing runner options. The remaining values are passed
+as guest arguments, while the program path is used as `argv[0]`.
+
+```sh
+./target/release/bfr --linux-syscalls build/args.bfc -- alpha 'two words'
+```
+
+The startup area accepts at most 61 total arguments and 4096 bytes of argument
+strings, including their terminating NUL bytes. The same values are available
+through the conventional initial stack when the guest provides its own
+`_start` entry.
 
 ## About LLVM
 

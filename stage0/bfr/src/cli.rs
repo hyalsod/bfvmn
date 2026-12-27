@@ -6,6 +6,9 @@
 
 use std::path::PathBuf;
 
+pub const MAX_GUEST_ARGC: usize = 61;
+pub const MAX_GUEST_ARG_BYTES: usize = 4096;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Auto,
@@ -31,6 +34,7 @@ pub struct Config {
     pub stats_json: bool,
     pub check_only: bool,
     pub linux_syscalls: bool,
+    pub guest_args: Vec<String>,
     pub trace_syscalls: bool,
     pub heatmap_all: bool,
     pub heat_code: Option<String>,
@@ -62,6 +66,7 @@ impl Default for Config {
             stats_json: false,
             check_only: false,
             linux_syscalls: false,
+            guest_args: Vec::new(),
             trace_syscalls: false,
             heatmap_all: false,
             heat_code: None,
@@ -82,7 +87,7 @@ pub fn usage() -> String {
 bfr - optimizing standard Brainfuck executor (Rust)\n\
 \n\
 Usage:\n\
-  bfr [options] program.(bf|bfc) [input-file]\n\
+  bfr [options] program.(bf|bfc) [input-file] [-- guest-argument ...]\n\
 \n\
 Options:\n\
   -o, --output FILE       write program output to FILE\n\
@@ -107,6 +112,7 @@ Options:\n\
       --heatmap-region-map FILE   BF range -> region map TSV\n\
       --heatmap-region-data FILE  per-region counts TSV\n\
       --linux-syscalls    enable Linux RV32 syscall transport (BFSC1/BFSC2)\n\
+      --                  end bfr options; following values become guest argv\n\
       --trace-syscalls    trace syscall requests/replies on stderr\n\
       --stats-json        print statistics as JSON on stderr\n\
       --quiet             suppress human-readable statistics\n\
@@ -165,9 +171,21 @@ fn is_option(s: &str) -> bool {
 pub fn parse_args(args: &[String]) -> Config {
     let mut cfg = Config::default();
     let mut pos: Vec<String> = Vec::new();
+    let mut guest_args: Vec<String> = Vec::new();
+    let mut after_separator = false;
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
+        if after_separator {
+            guest_args.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_separator = true;
+            i += 1;
+            continue;
+        }
         if arg == "--help" || arg == "-h" {
             print!("{}", usage());
             std::process::exit(0);
@@ -332,6 +350,27 @@ pub fn parse_args(args: &[String]) -> Config {
         die("no program file given");
     }
     cfg.prog_path = pos[0].clone();
+    if after_separator && !cfg.linux_syscalls {
+        die("-- guest arguments require --linux-syscalls");
+    }
+    if guest_args.len() + 1 > MAX_GUEST_ARGC {
+        die(&format!(
+            "too many guest arguments (maximum argc is {})",
+            MAX_GUEST_ARGC
+        ));
+    }
+    if cfg.linux_syscalls {
+        let guest_bytes: usize = cfg.prog_path.as_bytes().len()
+            + guest_args.iter().map(|s| s.as_bytes().len()).sum::<usize>()
+            + guest_args.len() + 1;
+        if guest_bytes > MAX_GUEST_ARG_BYTES {
+            die(&format!(
+                "guest arguments exceed the {}-byte startup area",
+                MAX_GUEST_ARG_BYTES
+            ));
+        }
+    }
+    cfg.guest_args = guest_args;
     if pos.len() == 2 {
         if cfg.input_path.is_some() {
             die("input file given twice");
@@ -382,4 +421,33 @@ pub fn parse_args(args: &[String]) -> Config {
         die("--heatmap-region-map and --heatmap-region-data must be given together");
     }
     cfg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_args, Backend};
+
+    #[test]
+    fn guest_arguments_follow_separator() {
+        let args = [
+            "--linux-syscalls".to_string(),
+            "guest.bfc".to_string(),
+            "--".to_string(),
+            "-x".to_string(),
+            "two words".to_string(),
+        ];
+        let cfg = parse_args(&args);
+        assert_eq!(cfg.prog_path, "guest.bfc");
+        assert_eq!(cfg.guest_args, ["-x", "two words"]);
+        assert!(cfg.linux_syscalls);
+        assert_eq!(cfg.backend, Backend::Auto);
+    }
+
+    #[test]
+    fn no_separator_keeps_guest_arguments_empty() {
+        let args = ["guest.bf".to_string()];
+        let cfg = parse_args(&args);
+        assert!(cfg.guest_args.is_empty());
+        assert!(!cfg.linux_syscalls);
+    }
 }
