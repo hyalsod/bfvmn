@@ -69,39 +69,23 @@ implementation for validating kernel/DTB input and UART behavior.
 
 ### 2. Large-memory support in the compiler
 
-A 4 MiB guest RAM has 1,048,576 32-bit words. The original `f`/`F` indexed
-access is limited to 16-bit offsets (65536 words per bank), so a large RAM
-would split into many banks with far-apart base cells and produce enormous
-BF programs. The compiler now supports a 24-bit indexed form:
+A 4 MiB guest RAM contains 1,048,576 words. The 24-bit `fN%k` and `FN%k`
+operations let the simulator address it as one bank. Stage2 selects this form
+above 65,536 words and places the bank at slot 65,536 or higher to keep the
+rewind on the tape. Each bank can contain up to `1 << 24` words.
 
-- stage1 `fN%k` / `FN%k` uses a 24-bit index mask (0xFFFFFF) and a third walk
-  level with stride `65536 * SLOT`; existing `fN@k` / `FN@k` keep the 16-bit
-  mask and their existing code shape;
-- stage2 raises `MEM_BANK_WORDS` to `1 << 24` and emits `%` for banks larger
-  than 65536 words; large banks start at cell 65536 so the top-level rewind
-  stays non-negative;
-- the resulting 4 MiB test array compiles in about 15 s to a 455 KB `.bfc`
-  and runs with a tape span of about 71 MB (`--max-tape 134217728`).
+The walk uses strides of 65,536, 256, 16 and 1 slots. Splitting the low byte
+into two digits bounds the last two stages at 15 moves each. The large first
+stride generates long pointer runs even when few moves execute. See the
+[lowering cost model](../../../LOWERING.md).
 
 ### 3. Validation
 
-1. Native build of `spike_rv32sim.c` boots the 4 MiB DTB image and prints
-   `Run /init as init process` and the `uname -a` line.
-2. BF-compiled build is checked with a short host step budget to confirm
-   early kernel output; a full BF boot is expected to be very slow and is
-   not a gate for the spike.
-3. Record size, compile time and measured throughput in
-   [`reports/sim_bf_spike.txt`](reports/sim_bf_spike.txt) or a follow-up
-   report.
-
-Current status: the native build reaches `uname -a` within 120M guest
-instructions. The BF build compiled with `--linux-syscalls` loads the kernel
-and DTB directly, emits load and guest progress logs, and has about 1.5
-minutes of parse/load time before guest execution starts. See
-[`SPIKE.md`](SPIKE.md) for measured milestones and timing estimates. A full
-BF boot is expected to take hours and remains a long-running background
-experiment; the BF path is verified for compilation, file loading, progress
-logging and toy-guest UART output.
+The native simulator reaches `uname -a` within its 120 million instruction
+budget. The BF test reads the kernel and DTB through Linux syscalls and checks
+for UART output. In a timed JIT run, the kernel version appeared by the
+430,000-instruction report. [SPIKE.md](SPIKE.md) records elapsed time through
+500,000 guest instructions and the native milestones for the same image.
 
 ### 4. Experimental direct kernel lowering
 
@@ -120,51 +104,42 @@ python examples/linux_kernel/scripts/experimental/build_kernel_bf.py \
   examples/linux_kernel/build/phase0/kernel.bfc
 ```
 
-The 4 MiB image currently lowers to 229,311 RISC-V instructions, a 23.1 MB
-stage1 file and a 24.0 MB `.bfc` with 6,738,289,882 BF commands and
-242,716,533 folded ops. Stage2 generation takes about 8 s and stage1-to-BF
-streaming takes about 72 s. The main size reductions are:
+The 4 MiB image contained 229,311 RISC-V instructions. One Windows x86-64
+build generated 26,829,738 stage1 characters in 11.9 s (`stage2 gen`). Streaming
+translation and compression (`stage1->BF`) took 53.6 s for 6,161,798,947 BF
+commands and a 19,009,857-byte `.bfc`. These timings cover the two generation
+phases reported by the script. The generated code shares work across blocks.
 
-- `NEXT` holds a block address; direct and indirect jumps both target the
-  shared dispatch tree, so the separate indirect-jump tree is gone;
-- dispatch leaves scan up to 16 block guards linearly, removing most
-  binary-tree partition nodes;
-- the kernel build maps guest RAM and compiler RAM as one contiguous writable
-  bank, so the memory service has one `%` bank instead of many high-base banks;
-- block-local constant tracking keeps only nearby cells on the static
-  load/store fast path; far cells use the shared bank walk;
-- indexed memory copies use a low temporary cell to avoid repeated
-  low-to-high pointer sweeps in the emitted BF source;
-- stage1 cell copies clear all destination bytes first and keep the copy
-  temporary next to the source, reducing low/high pointer crossings;
-- all RV32A read-modify-write opcodes share one bank-store expansion.
+- `NEXT` holds the block address for both direct and indirect jumps.
+- The dispatch tree partitions addresses by one byte at a time. Each leaf
+  checks at most four full block addresses.
+- The kernel build maps guest RAM and compiler RAM as one contiguous
+  writable bank, so the memory service handles a single `%` bank.
+- Block-local constant tracking lets nearby cells use static loads and
+  stores. Distant cells use the shared bank walk.
+- Indexed memory copies use a low temporary cell to reduce long pointer
+  moves. Stage1 cell copies keep the temporary next to the source.
+- All RV32A read-modify-write opcodes share one bank-store expansion.
 
 ### 5. Execution backend status
 
-`bfr`'s JIT/AOT native backend does not currently accelerate this program:
+A nonzero `--max-steps` selects the interpreter. To time JIT startup and
+execution, use the simulator command in [SPIKE.md](SPIKE.md) and stop at a
+chosen guest progress line. JIT tracks dispatches in 256-operation windows
+with an initial threshold of 65,536 dispatches. AOT selects regions before
+execution when the whole program exceeds its size estimate limit. The
+[runner manual](../../../stage0/bfr/README.md) gives both code budgets and
+cache rules.
 
-- `--max-steps N` with `N != 0` disables native compilation outright;
-- AOT compiles the whole program only when the estimated image fits 32 MB;
-  larger programs statically compile explicit loops (backward `JZ`/`JNZ`),
-  cache loops and nearby glue as hot regions within a 48 MB budget, and the
-  interpreter runs the rest;
-- JIT starts in the interpreter and compiles a candidate hot region after its
-  start pc has been entered 512 times, so only regions exercised by the run
-  become native code; compiled hot regions are persisted in `.bfr_cache` and
-  reused on later JIT runs;
-- the kernel program still has 242,716,533 folded ops, and optimizer memory
-  for it remains a practical limit;
-- as a result, direct kernel runs have not produced kernel output yet.
-
-Reducing optimizer memory and IR size would be required before attempting a
-full direct-kernel boot. The BF-compiled simulator spike remains the current
-feasible path for validating kernel/DTB input and UART behavior.
+Direct lowering still requires the optimizer to process the full kernel IR
+before execution. The simulator uses a smaller RV32 program and implements
+the traps and interrupts needed for the guest to boot.
 
 ## Files
 
 - [`../sim/rv32sim.c`](../sim/rv32sim.c): native reference model;
 - [`../sim/spike_rv32sim.c`](../sim/spike_rv32sim.c): BF-compatible simulator;
-- [`SPIKE.md`](SPIKE.md): native run milestones and BF timing estimates;
+- [`SPIKE.md`](SPIKE.md) gives native milestones and BF timings.
 - [`reports/sim_bf_spike.txt`](reports/sim_bf_spike.txt): spike measurements;
 - [`../scripts/tools/make_spike_input.py`](../scripts/tools/make_spike_input.py):
   packs the kernel and DTB into the simulator's hex input stream;

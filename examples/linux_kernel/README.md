@@ -8,8 +8,8 @@ a tiny soft-float busybox userland, and boots the image on a small reference
 RV32IMA machine model.
 
 Directly lowering the whole kernel to Brainfuck is currently not practical:
-the 4 MiB image produces a large native/BF program (about 24 MB `.bfc` and
-6.7 billion BF commands) whose optimizer memory, runtime and missing
+the 4 MiB image produces a large native/BF program (about 19.0 MB `.bfc` and
+6.16 billion BF commands) whose optimizer memory, runtime and missing
 trap/interrupt/privilege/userland semantics prevent a full boot. The most
 feasible route at present is the BF-compiled RV32IMA simulator
 ([`sim/spike_rv32sim.c`](sim/spike_rv32sim.c)), which interprets the kernel
@@ -75,16 +75,18 @@ build/bfr.exe --linux-syscalls --max-tape 134217728 \
 
 `--linux-syscalls` makes the simulator open and read the kernel/DTB files
 directly; `spike:` progress lines show file loading and guest execution.
-A full BF boot takes hours; see [docs/SPIKE.md](docs/SPIKE.md) for measured
-milestones and timing estimates. Use `--max-steps N` to stop earlier or
-`Ctrl-C` to interrupt a long run.
+On x86-64, add `--jit` for native hot regions. A Windows sample reached
+500,000 guest instructions in 71.4 s from launch, including the first kernel
+console output. See [docs/SPIKE.md](docs/SPIKE.md) for the command and timing
+boundaries. Use `Ctrl-C` to interrupt a JIT run. A nonzero `--max-steps`
+selects the interpreter and limits BF steps.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
 | [`docs/PLAN.md`](docs/PLAN.md) | route decision, constraints and work items |
-| [`docs/SPIKE.md`](docs/SPIKE.md) | spike native run, boot milestones and BF timing estimates |
+| [`docs/SPIKE.md`](docs/SPIKE.md) | spike native run, boot milestones and BF measurements |
 | [`docs/reports/`](docs/reports) | Phase 0 ELF statistics, stage2 trial and spike measurements |
 | [`configs/minimal-nommu-rv32.config`](configs/minimal-nommu-rv32.config) | smallest kernel, no console or printk |
 | [`configs/minimal-console-nommu-rv32.config`](configs/minimal-console-nommu-rv32.config) | adds 8250 console, printk, TTY, initrd and flat/script loaders |
@@ -231,7 +233,7 @@ QEMU for comparison.
 ## Known limits and next steps
 
 - Direct kernel lowering is currently not technically practical. The 4 MiB
-  image lowers to about 24 MB of `.bfc` with 6.7 billion BF commands, and
+  image lowers to about 19.0 MB of `.bfc` with 6.16 billion BF commands, and
   trap/interrupt/privilege/userland semantics and optimizer memory remain
   blockers for a full boot. The experimental scripts stay under
   [`scripts/experimental/`](scripts/experimental); the BF-compiled spike

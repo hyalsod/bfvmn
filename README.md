@@ -15,43 +15,45 @@ repository, from C source to Brainfuck, and run on `bfr`.
 
 ### MD5
 
-[`examples/md5.c`](examples/md5.c) is a full RFC 1321 MD5 implementation. It is
-compiled through GCC, the RV32I backend and the stage1 polyfill into
-[`examples/md5.bfc`](examples/md5.bfc) (113,339 bytes, 5,306,022 BF commands,
-1,165,449 folded operations). The program reads one line from stdin and prints
-the lowercase hex digest:
+[The MD5 example](examples/md5.c) implements RFC 1321. The Linux syscall
+build reads one line from stdin and prints the lowercase hex digest.
 
 ```powershell
-'abc' | .\build\bfr.exe --linux-syscalls --quiet .\examples\md5.bfc
+python compiler.py examples/md5.c --linux-syscalls -o build/md5.bfc
+'abc' | ./build/bfr.exe --linux-syscalls --quiet ./build/md5.bfc
 # 900150983cd24fb0d6963f7d28e17f72
 ```
 
-The screenshot shows a run on the optimizing interpreter: 5,277,386
-dispatched operations and 816,033,725 BF steps, about 0.48 s on the development
-machine (17.07 G steps/s). The first run writes `md5.bfr_cache` next to the
-program; later runs load the optimized IR from it.
+The measured build occupies 70,566 bytes and expands to 35,794,739 BF
+commands. For the three bytes `abc` without a line ending, the optimizing
+interpreter dispatched 1,744,061 operations covering 5,735,249,213 BF steps.
+Median total time on Windows x86-64 was 39.4 ms with caching disabled and
+9.4 ms with a warm IR cache. See [the measurements](FINDINGS.md) for the
+exact input and timing procedure.
 
 ![MD5 in bfr](docs/md5.png)
 
 ### HTTPS client
 
-[`examples/linux_https.c`](examples/linux_https.c) and BearSSL 0.6 are compiled
-as an RV32IM image and lowered to Brainfuck (`build/https-debug.bfc`,
-2,534,973 bytes, 616,426,478 BF commands). The TLS 1.2 handshake, certificate
-chain and hostname verification, HTTP/1.0 GET and response parsing run in the
-guest. Only TCP and host time/random bytes go through the Linux RV32 syscall
-transport (`socket`, `connect`, `sendto`, `read`, `clock_gettime`,
-`getrandom`).
+[The HTTPS client](examples/linux_https.c) and BearSSL 0.6 compile to an
+RV32IM image and then to Brainfuck. The guest performs the TLS 1.2 handshake,
+verifies the certificate chain and hostname, sends an HTTP/1.0 GET and parses
+the response. Linux RV32 syscalls provide TCP, time and random bytes.
 
 ```powershell
-python examples/run_guest_https.py --rebuild   # rebuild and run local TLS test
-python examples/run_https.py local --aot       # local test with AOT backend
+python examples/run_https.py local --cert-type ec --jit --no-trace-syscalls --rebuild
+python examples/run_https.py local --cert-type ec --jit --no-trace-syscalls
 python examples/run_https.py public https://www.bearssl.org/ --print-body
 ```
 
-`build_linux_https.py` embeds the target host, IPv4 address, port, path and
-DER root certificate at build time. The screenshot shows the syscall trace
-while the guest completes the TLS handshake and sends the request.
+The local EC test produced a 1,900,792-byte `build/https-debug.bfc` with
+549,087,103 BF commands. On Windows x86-64, the full command took 34.762 s
+for one rebuild with a cold cache and a median of 15.112 s across three
+runs reusing the guest and native code. Each run returned the same 47-byte
+response. [FINDINGS.md](FINDINGS.md) gives the BFR execution times.
+
+The guest embeds the host, IPv4 address, port, path and DER root certificate.
+Omit `--no-trace-syscalls` to see the syscall trace shown below.
 
 ![HTTPS client syscall trace](docs/https_cliect.png)
 
@@ -61,11 +63,11 @@ while the guest completes the TLS handshake and sends the request.
 Linux 6.12 `!MMU` RV32IMA kernel with a busybox initramfs. The current BF route
 compiles the freestanding RV32IMA simulator
 [`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) into
-[`spike_rv32sim_linux.bfc`](examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc)
-(3,106,264 bytes). With `--linux-syscalls` the simulator loads
+`spike_rv32sim_linux.bfc` (3,230,049 bytes). With `--linux-syscalls` it loads
 `vmlinux.sim.bin` and `virt4m.dtb` through Linux syscalls and interprets the
-guest on the BF target. The kernel reaches `/init`, runs `bash -c 'uname -a'`
-and prints:
+guest on the BF target. In the native reference run, the kernel reaches
+`/init` and runs `bash -c 'uname -a'`. The console shows the expected panic
+when the process exits.
 
 ```
 Run /init as init process
@@ -77,18 +79,16 @@ Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
 python compiler.py examples/linux_kernel/sim/spike_rv32sim.c `
   -o examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc `
   --arch rv32im --ram-bytes 4096 --linux-syscalls
-.\build\bfr.exe --linux-syscalls --max-tape 134217728 `
+.\build\bfr.exe --linux-syscalls --jit --no-cache --max-tape 134217728 `
   .\examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc
 ```
 
-Adding `--jit` or `--aot` compiles hot loops into native code at runtime; the
-screenshot shows a run with the JIT backend. Directly lowering the whole
-kernel to Brainfuck remains experimental: the 4 MiB image lowers to about
-24 MB of `.bfc` with 6.7 billion BF commands and does not yet complete a boot.
-The BF-compiled simulator is the current feasible route; the native reference
-simulator boots the same image in about one second. See
-[`examples/linux_kernel/docs/SPIKE.md`](examples/linux_kernel/docs/SPIKE.md)
-for milestones and timing.
+With `--jit`, the simulator reached the first kernel console output within
+430,000 guest instructions in a Windows x86-64 sample. Direct lowering of
+the 4 MiB kernel image produces a separate 19.0 MB `.bfc` with 6.16 billion
+BF commands. The simulator handles the traps and interrupts needed to boot.
+See [the Linux measurements](examples/linux_kernel/docs/SPIKE.md) for
+native milestones and the timed BF run.
 
 ![Linux kernel booting on bfr](docs/a_running_linux.png)
 
@@ -242,10 +242,12 @@ optimizer passes; `--no-cache` disables `.bfr_cache` reads and writes.
 Backends:
 
 - `--interp` / `--backend interp`: optimizing interpreter (default).
-- `--jit` / `--fast` / `--backend jit`: x86-64 JIT backend.
-- `--aot` / `--backend aot`: AOT backend. It reuses JIT code generation and stores
-  native code in the cache. Unsupported or very large programs fall back to the
-  optimizing interpreter.
+- `--jit` / `--fast` / `--backend jit` counts dispatches in 256-operation
+  windows and compiles hot windows to x86-64 code during execution.
+- `--aot` / `--backend aot` compiles the program before execution. For large
+  programs it selects regions and runs the remaining code in the interpreter.
+
+Both native backends use the interpreter when `--max-steps` is nonzero.
 
 The `.bfr_cache` file stores the optimized IR and optional native code with LZ4
 block compression, keyed by the source content hash and fold/optimize flags.
@@ -259,10 +261,7 @@ Plain Brainfuck output is large (tens of megabytes for real programs), so
 `compiler.py` writes `.bfc` by default; `bfr` executes both formats. The file is
 a 24-byte header followed by a raw 7-Zip LZMA1 stream (no `.7z` container). The
 encoder uses Python's standard `lzma` module (`FORMAT_RAW` + `FILTER_LZMA1`,
-preset 3, 1 MiB dictionary). Preset 3 is used instead of the slowest preset
-because it compresses in a fraction of a second with a small memory footprint
-while still achieving much better ratios than LZ4; the dictionary size is
-stored in the header, so the decoder does not depend on encoder settings. The
+preset 3, 1 MiB dictionary). The header records the dictionary size. The
 decoder is the 7-Zip LZMA SDK `LzmaDec.c` in `stage0/lzma/`, built into `bfr`
 by `stage0/bfr/build.rs`.
 
@@ -289,10 +288,10 @@ Properties:
 - Step counts do not depend on compression: `.bfc` and `.bf` produce identical
   `steps`, `dispatched_ops`, `program_commands`, tape range and output
   (`tests/test_bfc.py` checks each of these).
-- Translation and compression are streaming. The compiler feeds the LZMA
-  compressor about 1 MiB at a time; the full BF text is never held in memory.
-  The compressed result is small enough to be collected in memory and written
-  once.
+- Translation and compression overlap. The compiler sends chunks to one LZMA
+  worker in order, with up to eight outstanding chunks. The buffer normally
+  flushes at 1 MiB. A long pointer move can produce a larger chunk. The
+  compiler collects compressed output in memory and writes it once.
 - The decoder checks the declared length and requires the LZMA stream to reach
   its end marker; truncated or corrupt files are reported as corruption instead
   of being misdiagnosed as unmatched brackets.

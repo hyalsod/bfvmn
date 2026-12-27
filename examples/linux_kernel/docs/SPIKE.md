@@ -2,11 +2,10 @@
 
 [简体中文](SPIKE.zh.md)
 
-This document records the native run of `examples/linux_kernel/sim/spike_rv32sim.c`
-with the 4 MiB Linux image and DTB, the guest-instruction milestones of the
-boot, and a rough timing projection for the BF-compiled `--linux-syscalls`
-build. The BF-compiled simulator is currently the feasible route for booting
-the Linux image; direct kernel lowering remains experimental.
+The [RV32IMA simulator](../sim/spike_rv32sim.c) runs the same kernel image
+and DTB as a native executable and as a Brainfuck program. The native run
+supplies boot milestones. The BF measurements cover file loading and the
+first 500,000 guest instructions.
 
 ## Native build and run
 
@@ -61,34 +60,29 @@ python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
   -o examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc \
   --arch rv32im --ram-bytes 4096 --linux-syscalls
 
-./stage0/bfr/target/release/bfr.exe --linux-syscalls \
-  --max-tape 134217728 examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
+./build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
 ```
 
-The resulting `.bfc` is about 3.1 MB. Loading logs progress every 64 KiB;
-guest execution logs every 10,000 guest instructions with the `spike:`
-prefix. In a partial BF run, 131,072 bytes of the kernel loaded within
-`2e15` BF steps (5.5 seconds of run time, about 32 seconds of bfr parse
-time). Extrapolating to the full kernel plus DTB gives roughly `2e16` BF
-steps, or about one minute of BF execution before the guest starts.
+The simulator compiled to 3,230,049 bytes of `.bfc` containing 20,927,105,562
+BF commands. Long runs of pointer moves account for much of the decoded text.
+The simulator reports loading progress every 64 KiB and guest progress every
+10,000 instructions. The latter count refers to RV32 instructions executed by
+the simulator.
 
-## BF timing projection
+## BF startup and early kernel execution
 
-The observed BF run had executed 150,000 guest instructions by the time of
-this estimate, about 6 minutes after launch. That corresponds to roughly
-400 guest instructions per second; the table below uses 400 guest
-instructions per second as a conservative rate. If the sustained rate is
-closer to 500 guest instructions per second, scale the times by 0.8.
+For one Windows x86-64 release run, a host timer started immediately before
+launching `bfr` and recorded elapsed time as each line reached the output
+pipe. C compilation was complete before the timer started. The run used JIT
+with the disk cache disabled and stopped at the 500,000-instruction report.
 
-| Milestone | Total time from guest start | Remaining after 150,000 steps |
-| --- | ---: | ---: |
-| First kernel console output (427,332) | about 18 minutes | about 12 minutes |
-| `Run /init as init process` (21,376,269) | about 14.8 hours | about 14.7 hours |
-| `uname` output (22,270,640) | about 15.5 hours | about 15.4 hours |
-| Kernel panic (22,284,533) | about 15.5 hours | about 15.4 hours |
-| 120,000,000-instruction budget | about 83 hours (3.5 days) | about 83 hours |
+| First observed output | Seconds from launch |
+| --- | ---: |
+| `spike: starting guest` after loading kernel and DTB | 37.870 |
+| `spike: guest steps=100000` | 42.241 |
+| `Linux version 6.12.0` in the line containing the 430,000 report | 66.209 |
+| `spike: guest steps=500000` | 71.409 |
 
-These are estimates: the guest rate changes with the executed kernel paths,
-and the BF build has about 1.5 minutes of parse and load time before the
-first guest instruction. The native instruction counts are exact for this
-kernel image and DTB.
+The first 500,000 instructions took 33.539 s after guest startup. The rate
+varies with the kernel path. The native table above gives the instruction
+counts for later milestones such as `/init` and `uname`.

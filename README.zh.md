@@ -12,38 +12,41 @@
 
 ### MD5
 
-[`examples/md5.c`](examples/md5.c) 是完整的 RFC 1321 MD5 实现，经 GCC、RV32I
-后端和 stage1 polyfill 编译为 [`examples/md5.bfc`](examples/md5.bfc)（113,339
-字节，5,306,022 条 BF 命令，1,165,449 个折叠操作）。程序从 stdin 读入一行，
-输出小写十六进制摘要：
+[MD5 示例](examples/md5.c) 实现 RFC 1321。Linux 系统调用模式下，程序从 stdin
+读入一行，输出小写十六进制摘要。
 
 ```powershell
-'abc' | .\build\bfr.exe --linux-syscalls --quiet .\examples\md5.bfc
+python compiler.py examples/md5.c --linux-syscalls -o build/md5.bfc
+'abc' | ./build/bfr.exe --linux-syscalls --quiet ./build/md5.bfc
 # 900150983cd24fb0d6963f7d28e17f72
 ```
 
-截图为优化解释器上的一次运行：派发 5,277,386 个优化操作、执行 816,033,725 个
-BF 步，在开发机上耗时约 0.48 秒（17.07 G steps/s）。首次运行会在程序旁写入
-`md5.bfr_cache`，后续运行直接加载优化后的 IR。
+实测构建产物为 70,566 字节，解压后有 35,794,739 条 BF 指令。只输入 `abc` 三个
+字节、末尾不加换行时，优化解释器派发了 1,744,061 次操作，执行 5,735,249,213 步。
+Windows x86-64 上禁用缓存与命中 IR 缓存的总耗时中位数分别为 39.4 毫秒和
+9.4 毫秒。精确输入和计时方法见[性能实测](FINDINGS.zh.md)。
 
 ![bfr 运行 MD5](docs/md5.png)
 
 ### HTTPS 客户端
 
-[`examples/linux_https.c`](examples/linux_https.c) 与 BearSSL 0.6 一起编译为
-RV32IM 镜像并降低为 Brainfuck（`build/https-debug.bfc`，2,534,973 字节，
-616,426,478 条 BF 命令）。TLS 1.2 握手、证书链和域名校验、HTTP/1.0 GET 以及
-响应解析都在客体中执行；只有 TCP 和宿主时间/随机字节通过 Linux RV32 系统调用
-传输（`socket`、`connect`、`sendto`、`read`、`clock_gettime`、`getrandom`）。
+[HTTPS 客户端](examples/linux_https.c) 与 BearSSL 0.6 一起编译为 RV32IM 镜像，
+再降低为 Brainfuck。客体负责 TLS 1.2 握手、证书链与域名校验、HTTP/1.0 GET 和
+响应解析。Linux RV32 系统调用提供 TCP、时间和随机字节。
 
 ```powershell
-python examples/run_guest_https.py --rebuild   # 重建并运行本地 TLS 测试
-python examples/run_https.py local --aot       # 本地测试，使用 AOT 后端
+python examples/run_https.py local --cert-type ec --jit --no-trace-syscalls --rebuild
+python examples/run_https.py local --cert-type ec --jit --no-trace-syscalls
 python examples/run_https.py public https://www.bearssl.org/ --print-body
 ```
 
-`build_linux_https.py` 在构建时嵌入目标主机、IPv4 地址、端口、路径和 DER 根
-证书。截图显示客体完成 TLS 握手并发送请求时的系统调用跟踪。
+本地 EC 测试生成的 `build/https-debug.bfc` 为 1,900,792 字节，包含 549,087,103 条
+BF 指令。在 Windows x86-64 上，从 C 重建并使用冷缓存时，完整命令单次耗时
+34.762 秒。复用客体和原生代码时，三次运行的完整命令耗时中位数为 15.112 秒。
+四次均返回相同的 47 字节响应。BFR 执行时间见[性能实测](FINDINGS.zh.md)。
+
+客体在构建时嵌入主机名、IPv4 地址、端口、路径和 DER 根证书。去掉
+`--no-trace-syscalls` 即可查看下图所示的系统调用跟踪。
 
 ![HTTPS 客户端系统调用跟踪](docs/https_cliect.png)
 
@@ -53,10 +56,9 @@ python examples/run_https.py public https://www.bearssl.org/ --print-body
 Linux 6.12 `!MMU` RV32IMA 内核带着 busybox initramfs 运行。当前 BF 路线把
 freestanding RV32IMA 模拟器
 [`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) 编译为
-[`spike_rv32sim_linux.bfc`](examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc)
-（3,106,264 字节）。加上 `--linux-syscalls` 后，模拟器通过 Linux 系统调用加载
-`vmlinux.sim.bin` 和 `virt4m.dtb`，在 BF 目标上解释执行客体。内核启动到
-`/init`，运行 `bash -c 'uname -a'` 并输出：
+`spike_rv32sim_linux.bfc`（3,230,049 字节）。加上 `--linux-syscalls` 后，模拟器加载
+`vmlinux.sim.bin` 和 `virt4m.dtb`，在 BF 目标上解释执行客体。原生参考运行中，内核
+启动到 `/init` 并运行 `bash -c 'uname -a'`。进程退出后，控制台显示预期的内核 panic。
 
 ```
 Run /init as init process
@@ -68,15 +70,14 @@ Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
 python compiler.py examples/linux_kernel/sim/spike_rv32sim.c `
   -o examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc `
   --arch rv32im --ram-bytes 4096 --linux-syscalls
-.\build\bfr.exe --linux-syscalls --max-tape 134217728 `
+.\build\bfr.exe --linux-syscalls --jit --no-cache --max-tape 134217728 `
   .\examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc
 ```
 
-加 `--jit` 或 `--aot` 会在运行时把热点循环编译为原生代码；截图为 JIT 后端的
-运行。把整个内核直接降低为 Brainfuck 仍是实验路线：4 MiB 镜像会生成约 24 MB
-的 `.bfc` 和 67 亿条 BF 命令，目前还不能完成启动。BF 编译的模拟器是当前可行
-路线；原生参考模拟器约一秒即可启动同一镜像。里程碑与时间估算见
-[`examples/linux_kernel/docs/SPIKE.zh.md`](examples/linux_kernel/docs/SPIKE.zh.md)。
+在 Windows x86-64 上的一次 `--jit` 实测中，模拟器在执行到 430,000 条 guest 指令时
+已收到首条内核控制台输出。另一条实验路线直接降低 4 MiB 内核镜像，生成约
+19.0 MB 的 `.bfc`，含约 61.6 亿条 BF 指令。模拟器负责处理启动所需的陷阱和中断。
+原生运行里程碑和 BF 实测见 [Linux 性能记录](examples/linux_kernel/docs/SPIKE.zh.md)。
 
 ![Linux 内核在 bfr 上启动](docs/a_running_linux.png)
 
@@ -218,9 +219,12 @@ python compiler.py examples/md5.c -o build/md5.bfc
 执行后端：
 
 - `--interp` / `--backend interp`：优化解释器（默认）。
-- `--jit` / `--fast` / `--backend jit`：x86-64 JIT 后端。
-- `--aot` / `--backend aot`：AOT 后端，复用 JIT 代码生成并把原生代码写入缓存。
-  不支持或过大的程序自动回退到优化解释器。
+- `--jit` / `--fast` / `--backend jit` 按每 256 条操作划分窗口，累计派发次数，
+  在运行时把热点窗口编译为 x86-64 机器码。
+- `--aot` / `--backend aot` 在执行前编译程序。大型程序会选择部分区域编译，
+  其余代码由解释器执行。
+
+`--max-steps` 非零时，两个原生后端都使用解释器。
 
 `.bfr_cache` 用 LZ4 块压缩保存优化 IR 和可选原生代码，并以源文件内容哈希与折叠 /
 优化选项校验；不匹配或损坏的缓存会被忽略并重建。全部选项、缓存格式、热力图和
@@ -231,9 +235,8 @@ python compiler.py examples/md5.c -o build/md5.bfc
 未压缩的 Brainfuck 文本很大（真实程序可达数十 MB），所以 `compiler.py` 默认输出
 `.bfc`，`bfr` 两种格式都能直接执行。文件由 24 字节头和 7-Zip LZMA1 裸流组成
 （没有 `.7z` 容器）。编码端使用 Python 标准库 `lzma`（`FORMAT_RAW` +
-`FILTER_LZMA1`，preset 3，1 MiB 字典）。选择 preset 3 而不是最慢的 preset，是因为
-它在很短时间内完成压缩、内存占用小，同时压缩率仍远好于 LZ4；字典大小写在文件头
-属性里，解码端不依赖编码参数。解码端是 `stage0/lzma/` 中的 7-Zip LZMA SDK
+`FILTER_LZMA1`，preset 3，1 MiB 字典）。文件头记录字典大小。解码端是
+`stage0/lzma/` 中的 7-Zip LZMA SDK
 `LzmaDec.c`，由 `stage0/bfr/build.rs` 编入 `bfr`。
 
 ```powershell
@@ -258,8 +261,9 @@ python stage0/bfc.py build/md5.bf --verify           # 单独压缩已有 .bf �
 
 - 步数与压缩无关：`.bfc` 与 `.bf` 的 `steps`、`dispatched_ops`、`program_commands`、
   磁带范围和输出逐项相同（`tests/test_bfc.py` 逐条检查）。
-- 翻译与压缩都是流式的。编译器每次向 LZMA 压缩器送入约 1 MiB，完整 BF 文本不会
-  整体驻留内存；压缩结果只有百 KB 级，在内存里收集完一次写盘。
+- 翻译与压缩并行进行。编译器按顺序把分块交给一个 LZMA 线程，最多保留八个
+  待完成分块。缓冲区通常在达到 1 MiB 时刷新，较长的指针移动可能生成更大的
+  分块。编译器在内存中收集压缩结果，最后一次写盘。
 - 解码端校验头部声明的长度，并要求 LZMA 流读到结束标记；截断或损坏的文件会明确
   报告为损坏，而不会被误判成括号不配对。
 - `--check` 对 `.bfc` 同样可用。

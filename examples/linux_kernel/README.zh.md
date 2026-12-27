@@ -7,7 +7,7 @@
 小型 RV32IMA 参考机器模型启动它。
 
 直接把整个内核降低为 Brainfuck 目前技术上难以做到：4 MiB 镜像会生成很大的
-原生/BF 程序（约 24 MB 的 `.bfc`、67 亿条 BF 命令），优化器内存、运行时间以及
+原生/BF 程序（约 19.0 MB 的 `.bfc`、61.6 亿条 BF 命令），优化器内存、运行时间以及
 缺失的 trap/中断/特权级/用户态语义都阻碍完整启动。目前最可行的方案是使用
 编译到 BF 的 RV32IMA 模拟器
 （[`sim/spike_rv32sim.c`](sim/spike_rv32sim.c)），由它在 BF 目标上解释执行内核
@@ -71,16 +71,17 @@ build/bfr.exe --linux-syscalls --max-tape 134217728 \
 ```
 
 `--linux-syscalls` 让模拟器直接打开并读取内核和 DTB 文件，`spike:` 进度日志
-会显示文件加载和 guest 执行进度。完整 BF 启动需要数小时，实测里程碑和耗时
-估算见 [docs/SPIKE.zh.md](docs/SPIKE.zh.md)。可以用 `--max-steps N` 提前停止，
-或按 `Ctrl-C` 中断长时间运行。
+会显示文件加载和 guest 执行进度。x86-64 上加 `--jit` 可将热点区域编译为机器码。
+Windows 实测从启动到执行 500,000 条 guest 指令用时 71.4 秒，其间观察到首条内核
+控制台输出。命令和计时范围见 [docs/SPIKE.zh.md](docs/SPIKE.zh.md)。按 `Ctrl-C`
+可以中断 JIT 运行。非零的 `--max-steps` 会选择解释器并限制 BF 步数。
 
 ## 目录结构
 
 | 路径 | 用途 |
 | --- | --- |
 | [`docs/PLAN.zh.md`](docs/PLAN.zh.md) | 路线决策、约束与工作项 |
-| [`docs/SPIKE.zh.md`](docs/SPIKE.zh.md) | spike 原生运行、启动里程碑与 BF 耗时估算 |
+| [`docs/SPIKE.zh.md`](docs/SPIKE.zh.md) | spike 原生运行、启动里程碑与 BF 实测 |
 | [`docs/reports/`](docs/reports) | Phase 0 ELF 统计、stage2 试跑与 spike 测量结果 |
 | [`configs/minimal-nommu-rv32.config`](configs/minimal-nommu-rv32.config) | 最小内核配置，无 console/printk |
 | [`configs/minimal-console-nommu-rv32.config`](configs/minimal-console-nommu-rv32.config) | 增加 8250 console、printk、TTY、initrd 与 flat/script 加载器 |
@@ -215,8 +216,8 @@ bash examples/linux_kernel/scripts/test/test_sim.sh
 
 ## 已知限制与后续步骤
 
-- 直接把内核降低为 Brainfuck 目前技术上难以做到。4 MiB 镜像会生成约 24 MB
-  的 `.bfc` 和 67 亿条 BF 命令，trap/中断/特权级/用户态语义与优化器内存
+- 直接把内核降低为 Brainfuck 目前技术上难以做到。4 MiB 镜像会生成约 19.0 MB
+  的 `.bfc` 和 61.6 亿条 BF 命令，trap/中断/特权级/用户态语义与优化器内存
   仍是完整启动的阻碍。相关实验脚本保留在
   [`scripts/experimental/`](scripts/experimental)；当前最可行的路线是编译到
   BF 的 spike 模拟器。

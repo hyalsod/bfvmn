@@ -6,74 +6,87 @@ This document records measured numbers for the current build and explains what
 they mean. All numbers come from `build/bfr.exe` in this repository with the
 default optimizing interpreter and folded input unless stated otherwise.
 
-## 1. MD5 (`examples/md5.bfc`, input `abc`)
+## 1. MD5 (`build/md5.bfc`, input `abc`)
 
-`examples/md5.bfc` is a Linux-syscall-mode build of `examples/md5.c`, produced
-with `python compiler.py examples/md5.c --linux-syscalls -o examples/md5.bfc`.
-Reproduce the measurement with:
+Build [the MD5 example](examples/md5.c) in Linux syscall mode with xPack
+RISC-V GCC 15.2.0. The Python command sends exactly three bytes. Repeat
+that command without `--no-cache` to populate the IR cache and measure hits.
 
 ```powershell
-printf 'abc' | .\build\bfr.exe --linux-syscalls examples/md5.bfc
+python compiler.py examples/md5.c --linux-syscalls -o build/md5.bfc
+python -c "import subprocess; subprocess.run(['build/bfr.exe', '--linux-syscalls', '--no-cache', '--quiet', '--stats-json', 'build/md5.bfc'], input=b'abc', check=True)"
 ```
+
+Times are medians of seven runs per configuration on Windows x86-64 with a
+release build. Totals use `wall_seconds` and exclude compilation from C.
+The cached series starts after an initial run created the cache.
 
 | Metric | Value |
 | --- | --- |
-| `.bfc` file size | 113,339 bytes |
-| BF commands after decoding | 53,060,220 |
-| Folded ops after parsing | 1,165,449 |
-| Optimized ops | 211,048 |
-| Ops dispatched at runtime | 5,261,752 |
-| BF steps | 8,144,836,292 |
+| `.bfc` file size | 70,566 bytes |
+| BF commands after decoding | 35,794,739 |
+| Folded ops after parsing | 390,357 |
+| Optimized ops | 64,436 |
+| Ops dispatched at runtime | 1,744,061 |
+| BF steps | 5,735,249,213 |
 | Output | `900150983cd24fb0d6963f7d28e17f72` (33 bytes with newline) |
-| Run time | 0.022–0.024 s |
-| Total without cache | 0.11–0.13 s (parse 0.049 s, optimize 0.040 s) |
-| Total with cache | 0.027–0.028 s (cache load 0.0034 s) |
-| `.bfr_cache` size | 535,648 bytes |
-| Throughput (`steps / run_seconds`) | about 340–360 G steps/s |
+| Execution without cache | 0.0079 s |
+| Total without cache | 0.0394 s (parse 0.0252 s, optimize 0.0050 s) |
+| Total with cache | 0.0094 s (cache load 0.0009 s) |
+| IR-only `.bfr_cache` size | 200,733 bytes |
 
-The columns trace the same program through successive forms: the decoded text
-has 53M BF commands; folding merges runs into 1.17M ops; optimization reduces
-the executed IR to 211,048 ops; at runtime 5.26M optimized ops are dispatched
-because some ops are revisited by loops. Step counts always use original BF
-character weights, so they stay comparable across folding and optimization.
+Folding merges repeated commands. A loop can execute many times, so the
+number of dispatches depends on the input. With folding and `--no-opt`, the
+interpreter dispatched 100,503,744 operations. With optimization it averaged
+about 3,288 BF steps per dispatch. The folded reference, optimized interpreter,
+JIT and AOT all produced the same digest and step count.
 
-The `.bfr_cache` file stores the optimized IR and loop side tables with LZ4
-block compression. Loading it skips parsing and optimization, which dominate
-total startup time when the cache is absent. The cache is 536 KB for this
-program; the compressed `.bfc` input is 113 KB.
+For a longer run, replace `input=b'abc'` with `input=b'abc'*1536` and add
+`'--jit'` to the argument list. With `--no-cache`, the median of three runs
+was 0.134 s for `run_seconds`. This includes compiling 117 hot regions.
 
-## 2. Folding and optimization
+## 2. Local HTTPS client
 
-- Folding merges adjacent `+ - > <` into count operations. Step counts always
-  use original character counts, so folded and `--no-fold` runs report identical
-  `steps` and produce identical heatmap data.
-- Without folding, every BF command is dispatched individually: 53,060,220
-  dispatches for the MD5 input above. With folding and optimization, 5,261,752
-  ops are dispatched while executing 8.14 billion BF steps, i.e. about 1550
-  steps per dispatch. This is why throughput in steps per second is high even
-  though the number of dispatches is only reduced by a few times: each dispatch
-  does a whole run of work.
-- Optimization reduces the executed IR to 211,048 ops while preserving step
-  counts and output. Loop classification (Clear, Linear/Even, IfClear, Scan,
-  Byte, Walk, Cache) lets hot loops execute in closed form or reuse cached
-  results.
+The Windows x86-64 release build runs a BearSSL 0.6 guest with an EC test
+certificate. The first command builds the C client and runs it with a local
+server. `--rebuild` recompiles the guest. Check the BFR log for `cache: miss`
+to confirm a cold start. Repeat without `--rebuild` and check for `cache: hit`
+with nonzero `native_bytes`. The second command measures startup.
+
+```powershell
+python examples/run_https.py local --cert-type ec --jit --no-trace-syscalls --rebuild
+build/bfr.exe --linux-syscalls --no-cache --max-steps 1 --quiet --stats-json build/https-debug.bfc
+```
+
+The test build translated a 98,904-byte RV32 image through 1,837,572 stage1
+characters into 549,087,103 BF commands. The 1,900,792-byte BFC yielded
+13,589,399 folded operations and 2,308,839 optimized operations. The embedded
+root certificate and connection settings affect the exact sizes. Five
+uncached starts gave median parse and optimization times of 0.445 s and
+0.149 s. The step limit selects the interpreter and stops with `max_steps`.
+
+| Local server and JIT client | BFR execution | Full command |
+| --- | ---: | ---: |
+| Rebuild from C, cold cache, one run | 16.726 s | 34.762 s |
+| Reuse BFC and native cache, median of three | 14.631 s | 15.112 s |
+
+The full command includes building the guest when requested, server startup,
+TLS and response verification. BFR execution uses the `run` field. All four
+runs verified the localhost chain and returned the same 47 bytes, including
+`HTTP/1.0 200 OK` and the body `BF TLS ok`. Warm execution ranged from
+13.210 to 14.823 s. The handshake uses fresh random values.
 
 ## 3. Representation and code size
 
-The 32-bit byte-lane representation was chosen over bit-slicing because code
-size would otherwise be unmanageable. In the design comparison, a bit-sliced
-32-bit add with a constant was about 256,000 BF characters / 207,000 steps,
-while the current byte-lane `w_add_const` for a 32-bit constant generates a few
-thousand BF characters (for example 3,631 characters for `0x12345678`). The
-byte-lane version is roughly two orders of magnitude smaller.
-
-Even so, each stage1 instruction expands into tens to hundreds of BF
-characters, so generated BF is roughly two orders of magnitude larger than the
-stage1 source. This amplification is why `bfr`'s runtime folding is required,
-not optional. See [REPRESENTATION.md](REPRESENTATION.md) and
+The four byte lanes let `w_add_const` use BF byte arithmetic directly. At
+slot 0, `a1#1` emits 442 BF commands, `a1#4` emits 515 and `a1#0x12345678`
+emits 1,563. Expansion also depends on the distance between
+cells. In the HTTPS build above, each stage1 source character corresponds to
+about 299 BF commands on average. Folding reduces long runs of pointer moves
+to single operations. See [REPRESENTATION.md](REPRESENTATION.md) and
 [LOWERING.md](LOWERING.md) for the layout and cost model.
 
-`.bfc` compression uses LZMA1 (preset 3, 1 MiB dictionary) on the raw BF text.
-Compression is streaming and does not change execution semantics or step
-counts. The small compressed size (113 KB here) is what makes it practical to
-store and distribute programs that expand to tens of megabytes of BF text.
+The compiler streams BF to a single LZMA1 worker (preset 3, 1 MiB dictionary).
+It tracks up to eight outstanding chunks in order, so translation can continue
+while the worker compresses earlier output. The [BFC tests](tests/test_bfc.py)
+compare execution statistics and output for raw and compressed programs.
