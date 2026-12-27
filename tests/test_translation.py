@@ -181,6 +181,23 @@ class TranslationTest(unittest.TestCase):
             'k1#0x100003 f1%65536 >1 .1').out
         self.assertEqual(out, b'\x78')
 
+    def test_indexed_word_24bit_page_and_rewind(self):
+        import bfc
+
+        # Two indices differ only in bits 12..15. A missing page walk or
+        # stale marker would return the second byte for the first index.
+        source = (
+            'k1#2 >1 k1#0x10a5b <1 '
+            '[1 >1 >1 +1 <1 F1%65536 q1#0xf000 <1 -1 ]1 '
+            'k1#0x10a5b f1%65536 >1 .1')
+        encoder = bfc.Compressor()
+        Translator(sink=encoder.write).stream(source)
+        program = self.work / 'page.bfc'
+        program.write_bytes(encoder.finish())
+        actual = subprocess.check_output([self.runner, '--quiet', '--no-cache', program],
+                                         timeout=60)
+        self.assertEqual(actual, run(source).out)
+
     def test_indexed_word_24bit_base_range(self):
         with self.assertRaises(LowerError):
             translate('k1#0 f1%256')

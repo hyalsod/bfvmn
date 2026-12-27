@@ -16,7 +16,8 @@ feasible route at present is the BF-compiled RV32IMA simulator
 image on the BF target. The native reference model remains the correctness
 oracle.
 
-With the reference simulator, `/init` executes busybox `bash` and prints:
+In both the reference simulator and BF-compiled Spike, `/init` executes
+busybox `bash` and prints:
 
 ```
 Run /init as init process
@@ -69,17 +70,19 @@ Run it with the BF runner (Windows uses `build/bfr.exe`; WSL/Linux uses
 `stage0/bfr/target/release/bfr`):
 
 ```bash
-build/bfr.exe --linux-syscalls --max-tape 134217728 \
+build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 \
   examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
 ```
 
 `--linux-syscalls` makes the simulator open and read the kernel/DTB files
 directly; `spike:` progress lines show file loading and guest execution.
-On x86-64, add `--jit` for native hot regions. A Windows sample reached
-500,000 guest instructions in 71.4 s from launch, including the first kernel
-console output. See [docs/SPIKE.md](docs/SPIKE.md) for the command and timing
-boundaries. Use `Ctrl-C` to interrupt a JIT run. A nonzero `--max-steps`
-selects the interpreter and limits BF steps.
+In a Windows x86-64 JIT run with disk caching disabled, `bfr` reached `/init`
+in 183.64 s and printed `uname` in 192.62 s. Through 22,300,000 guest
+instructions the simulator averaged 121,434 guest steps/s after loading.
+See [docs/SPIKE.md](docs/SPIKE.md) for timing and validation. Use `Ctrl-C`
+after the expected PID 1 panic to skip the idle loop. The default budget
+is 120 million guest instructions. A nonzero `--max-steps` selects the
+interpreter and limits BF steps.
 
 ## Layout
 

@@ -118,6 +118,34 @@ main:
         self.assertGreaterEqual(comp.ram_base, 0x11000)
         self.assertEqual(comp.ram.nwords, 128)
 
+    def test_large_bss_keeps_literals_and_small_globals_near(self):
+        # Cross from the deferred bank into the small section with one
+        # unaligned store. Guest addresses must still be contiguous.
+        comp = self.compare('''
+.text
+main:
+    la t0, ptr
+    lw t0, 0(t0)
+    li t1, 0x12345678
+    sw t1, -2(t0)
+    lw a0, -2(t0)
+    ret
+.section .rodata
+.balign 4
+ptr: .word small
+.bss
+.balign 4
+large: .space 262148
+.section .sbss,"aw",@nobits
+small: .space 4
+''')
+        large = comp.symbols['large']['addr']
+        small = comp.symbols['small']['addr']
+        self.assertEqual(small, large + 262148)
+        self.assertGreaterEqual(comp.memory_cells[large], 65536)
+        self.assertLess(comp.memory_cells[small], 65536)
+        self.assertLess(comp.read_cells[comp.symbols['ptr']['addr']], 65536)
+
     def test_register_aliases_and_all_lanes(self):
         rng = random.Random(719)
         lines = ['.text', 'main:', 'la t0, data']

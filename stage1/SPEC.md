@@ -143,7 +143,7 @@ Indirect access preserves the index cell `C` unless the write target is `C`
 itself. The target is computed from the index before the write. The `@` form
 keeps the 16-bit index range used by ordinary memory banks; the `%` form is
 the 24-bit range used for large banks and requires a base cell at least
-65536 so its third walk level stays non-negative.
+65536 so the largest rewind stride stays on the tape.
 
 ## 4. Immediate operations
 

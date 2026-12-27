@@ -526,6 +526,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         if not sections:
             sections = {'.text': {'addr': base, 'size': len(prog_image)}}
         ranges = []
+        large_bss = []
         for name, sec in sections.items():
             start = sec['addr']
             end = start + sec['size']
@@ -542,6 +543,11 @@ class RV32Compiler(LinuxSyscallsMixin):
             if not nobits and (start < base or end > base + len(prog_image)):
                 raise LowerError(f"节 {name} 不在镜像内")
             ranges.append((start, end))
+            # Defer whole words of large zero-filled sections. Their 24-bit
+            # banks would push even tiny globals and ROM literals millions of
+            # cells away, making each BF pointer move cross the entire BSS.
+            if not kernel_mode and writable and nobits and end - start > 65536 * 4:
+                large_bss.append(((start + 3) & ~3, end & ~3))
             if executable:
                 if start % 4 or end > base + len(prog_image):
                     raise LowerError(f"可执行节 {name} 未对齐或不在镜像内")
@@ -604,7 +610,7 @@ class RV32Compiler(LinuxSyscallsMixin):
                 runs.append(cur)
             return runs
 
-        def alloc_run(addrs: list[int], cells: dict[int, int]) -> None:
+        def alloc_run(addrs: list[int] | range, cells: dict[int, int]) -> None:
             nonlocal next_cell
             for start in range(0, len(addrs), self.MEM_BANK_WORDS):
                 chunk = addrs[start:start + self.MEM_BANK_WORDS]
@@ -633,11 +639,14 @@ class RV32Compiler(LinuxSyscallsMixin):
         else:
             writable_addrs = sorted(a for a in self.write_masks
                                     if a not in self.memory_cells)
+            for start, end in large_bss:
+                first = bisect_left(writable_addrs, start)
+                del writable_addrs[first:first + (end - start) // 4]
         for run in group_runs(writable_addrs):
             alloc_run(run, self.memory_cells)
         self.ram = FlatRAM(self.memory_cells[ram_addrs[0]], ram_words, True)
         self.rom = {a: v for a, v in self.memory_values.items()
-                    if a not in self.memory_cells}
+                    if a not in self.write_masks}
         # Every read-only image word also gets a cell so runtime reads can use
         # chunked indirect f/F banks instead of a per-address tree over all
         # memory.  Non-executable data is placed first so hot rodata banks get
@@ -649,6 +658,10 @@ class RV32Compiler(LinuxSyscallsMixin):
             alloc_run(run, self.read_cells)
         for run in group_runs(exec_rom):
             alloc_run(run, self.read_cells)
+        for start, end in large_bss:
+            alloc_run(range(start, end, 4), self.memory_cells)
+        if large_bss:
+            self.read_cells.update(self.memory_cells)
         # Syscall data buffers live in writable RAM/data or read-only data
         # sections.  Executable code words are excluded from the syscall
         # buffer banks so larger programs do not expose code through syscall
@@ -1708,7 +1721,10 @@ class RV32Compiler(LinuxSyscallsMixin):
             cell = cells.get(addr)
             word = addr >> 2
             if masks[addr] == MASK32 and cell is not None:
+                # Adjacent allocations may coalesce, but a low base cannot
+                # rewind the top stride of a 24-bit indexed access.
                 if (banks and banks[-1].nwords < self.MEM_BANK_WORDS
+                        and (banks[-1].base_cell >= 65536 or banks[-1].nwords < 65536)
                         and banks[-1].start_word + banks[-1].nwords == word
                         and banks[-1].base_cell + banks[-1].nwords == cell):
                     banks[-1].nwords += 1

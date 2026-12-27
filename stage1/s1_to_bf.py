@@ -283,7 +283,7 @@ class Translator:
             raise LowerError(f"第 {it.pos} 行：@ 形态的 {op} 尚未实现")
 
     def _indexed_word(self, it: Ins, *, store: bool) -> None:
-        """Walk the high index bytes followed by two four-bit digits."""
+        """Walk one byte followed by two or four four-bit digits."""
         if it.arg < 256:
             raise LowerError(f"第 {it.pos} 行：间接访存基址至少为 256")
         b = self.b
@@ -292,8 +292,8 @@ class Translator:
         if abs24 and it.arg < 65536:
             raise LowerError(f"第 {it.pos} 行：24 位间接访存基址至少为 65536")
         if abs24:
-            top, top_mark, high, high_mark, middle, middle_mark, low, low_mark, temp = (
-                home + WALK + i for i in range(9))
+            (top, top_mark, page, page_mark, high, high_mark, middle,
+             middle_mark, low, low_mark, temp) = (home + WALK + i for i in range(11))
         else:
             top = top_mark = None
             high, high_mark, middle, middle_mark, low, low_mark, temp = (
@@ -307,18 +307,26 @@ class Translator:
         # Keep the copy temporary near the low source cells; using the high
         # scratch cell as tmp makes each low<->high byte copy cross the bank
         # stride several extra times in the emitted BF source.
-        # Split the low byte at the source. Two walks of at most 15 slots
-        # replace up to 255 transfers of the operand and remaining index.
+        # Each split replaces a walk of up to 255 transfers by two of at
+        # most 15. Only the 24-bit form has room for a 4096-slot rewind
+        # before the base. It uses 15 of the 16 reserved WALK bytes.
         low_tmp, value, flag, join, half, bit, nibble = self.S(it.tape)[:7]
-        b.clear(low_tmp).clear(value).clear(nibble).ncopy(index[0], value, low_tmp)
-        for i in range(4):
-            b.halve_byte(value, flag, join, half, bit)
-            b.loop(bit).dec(bit).add(nibble, 1 << i).endloop(bit)
-            b.move_val(half, value)
-        b.move_val(nibble, low).move_val(value, middle)
-        b.ncopy(index[1], high, low_tmp)
+        b.clear(low_tmp).clear(value).clear(nibble)
+
+        def split_byte(src, lower, upper):
+            b.ncopy(src, value, low_tmp)
+            for i in range(4):
+                b.halve_byte(value, flag, join, half, bit)
+                b.loop(bit).dec(bit).add(nibble, 1 << i).endloop(bit)
+                b.move_val(half, value)
+            b.move_val(nibble, lower).move_val(value, upper)
+
+        split_byte(index[0], low, middle)
         if abs24:
+            split_byte(index[1], high, page)
             b.ncopy(index[2], top, low_tmp)
+        else:
+            b.ncopy(index[1], high, low_tmp)
         if store:
             for src, dst in zip(operand, carry):
                 b.ncopy(src, dst, low_tmp)
@@ -332,7 +340,8 @@ class Translator:
 
         staged = carry if store else []
         if abs24:
-            walk(top, top_mark, 65536 * SLOT, [high, middle, low, *staged])
+            walk(top, top_mark, 65536 * SLOT, [page, high, middle, low, *staged])
+            walk(page, page_mark, 4096 * SLOT, [high, middle, low, *staged])
         walk(high, high_mark, 256 * SLOT, [middle, low, *staged])
         walk(middle, middle_mark, 16 * SLOT, [low, *staged])
         walk(low, low_mark, SLOT, staged)
@@ -356,6 +365,7 @@ class Translator:
         rewind(middle_mark, 16 * SLOT)
         rewind(high_mark, 256 * SLOT)
         if abs24:
+            rewind(page_mark, 4096 * SLOT)
             rewind(top_mark, 65536 * SLOT)
         if not store:
             for src, dst in zip(carry, operand):

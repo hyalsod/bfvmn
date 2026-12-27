@@ -13,7 +13,7 @@
 （[`sim/spike_rv32sim.c`](sim/spike_rv32sim.c)），由它在 BF 目标上解释执行内核
 镜像；原生参考模型仍是正确性基准。
 
-在参考模拟器中，`/init` 会执行 busybox `bash` 并输出：
+在参考模拟器和编译为 BF 的 Spike 中，`/init` 会执行 busybox `bash` 并输出：
 
 ```
 Run /init as init process
@@ -66,15 +66,17 @@ python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
 `stage0/bfr/target/release/bfr`）：
 
 ```bash
-build/bfr.exe --linux-syscalls --max-tape 134217728 \
+build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 \
   examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
 ```
 
 `--linux-syscalls` 让模拟器直接打开并读取内核和 DTB 文件，`spike:` 进度日志
-会显示文件加载和 guest 执行进度。x86-64 上加 `--jit` 可将热点区域编译为机器码。
-Windows 实测从启动到执行 500,000 条 guest 指令用时 71.4 秒，其间观察到首条内核
-控制台输出。命令和计时范围见 [docs/SPIKE.zh.md](docs/SPIKE.zh.md)。按 `Ctrl-C`
-可以中断 JIT 运行。非零的 `--max-steps` 会选择解释器并限制 BF 步数。
+会显示文件加载和 guest 执行进度。Windows x86-64 上开启 JIT、禁用磁盘缓存时，
+从启动 `bfr` 到 `/init` 用时 183.64 秒，到 `uname` 输出用时 192.62 秒。加载结束后，
+前 22,300,000 条客体指令平均每秒执行 121,434 条。计时和验证方法见
+[docs/SPIKE.zh.md](docs/SPIKE.zh.md)。默认执行预算为 1.2 亿条客体指令，看到预期的
+PID 1 退出 panic 后可以按 `Ctrl-C` 跳过空闲循环。非零的 `--max-steps` 会选择解释器
+并限制 BF 步数。
 
 ## 目录结构
 

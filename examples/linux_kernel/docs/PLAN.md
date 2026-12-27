@@ -74,18 +74,18 @@ operations let the simulator address it as one bank. Stage2 selects this form
 above 65,536 words and places the bank at slot 65,536 or higher to keep the
 rewind on the tape. Each bank can contain up to `1 << 24` words.
 
-The walk uses strides of 65,536, 256, 16 and 1 slots. Splitting the low byte
-into two digits bounds the last two stages at 15 moves each. The large first
+The walk uses strides of 65,536, 4,096, 256, 16 and 1 slots. The two low
+bytes form four nibbles, each requiring at most 15 moves. The largest
 stride generates long pointer runs even when few moves execute. See the
 [lowering cost model](../../../LOWERING.md).
 
 ### 3. Validation
 
-The native simulator reaches `uname -a` within its 120 million instruction
-budget. The BF test reads the kernel and DTB through Linux syscalls and checks
-for UART output. In a timed JIT run, the kernel version appeared by the
-430,000-instruction report. [SPIKE.md](SPIKE.md) records elapsed time through
-500,000 guest instructions and the native milestones for the same image.
+The BF simulator loads the kernel and DTB through Linux syscalls and reaches
+`/init`, `uname -a` and the expected PID 1 panic. The UART bytes and the PC,
+privilege level and `mtime` at each 10,000-instruction report agree with
+the native run through 22,300,000 instructions. [SPIKE.md](SPIKE.md) gives
+the commands, timings and validation method.
 
 ### 4. Experimental direct kernel lowering
 

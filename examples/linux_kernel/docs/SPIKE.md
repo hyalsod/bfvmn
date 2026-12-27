@@ -4,8 +4,8 @@
 
 The [RV32IMA simulator](../sim/spike_rv32sim.c) runs the same kernel image
 and DTB as a native executable and as a Brainfuck program. The native run
-supplies boot milestones. The BF measurements cover file loading and the
-first 500,000 guest instructions.
+supplies boot milestones. The BF run checks the console and machine state
+through 22,300,000 guest instructions, including the output of `uname -a`.
 
 ## Native build and run
 
@@ -26,8 +26,7 @@ Input sizes:
 - kernel image `vmlinux.sim.bin`: 1,316,284 bytes;
 - DTB `virt4m.dtb`: 5,036 bytes.
 
-The run completes 120,000,000 guest instructions in about 1.06 seconds and
-prints the full boot log, including `Run /init as init process`, the
+The 120,000,000-instruction run prints `Run /init as init process`, the
 `uname` line (`Linux (none) 6.12.0 ... riscv32`), and the expected
 `Kernel panic - not syncing: Attempted to kill init!` after PID 1 exits.
 
@@ -63,26 +62,54 @@ python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
 ./build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
 ```
 
-The simulator compiled to 3,230,049 bytes of `.bfc` containing 20,927,105,562
-BF commands. Long runs of pointer moves account for much of the decoded text.
-The simulator reports loading progress every 64 KiB and guest progress every
-10,000 instructions. The latter count refers to RV32 instructions executed by
-the simulator.
+The simulator compiles to 1,043,289 bytes of `.bfc` encoding 5,141,217,182
+BF commands. The compiler keeps literals close to the start of the tape and
+uses five strides for the 24-bit word index into guest RAM. See the
+[lowering cost model](../../../LOWERING.md).
 
-## BF startup and early kernel execution
+The simulator keeps the live PC local to the fetch loop. It counts down to
+the next timer transition, progress report or execution limit. At each
+boundary it adds the elapsed ticks to `mtime` and the enabled CPU counters.
+MMIO and SYSTEM instructions commit earlier ticks before accessing device
+or CSR state, then force an interrupt check before the next fetch. For
+example, a CSR write that inhibits `mcycle` affects the retiring instruction
+while all earlier instructions retain the prior setting.
 
-For one Windows x86-64 release run, a host timer started immediately before
-launching `bfr` and recorded elapsed time as each line reached the output
-pipe. C compilation was complete before the timer started. The run used JIT
-with the disk cache disabled and stopped at the 500,000-instruction report.
+## BF boot timing
 
-| First observed output | Seconds from launch |
+A Windows x86-64 release run used JIT with the disk cache disabled. A host
+timer started immediately before launching `bfr` and timestamped complete
+stdout lines. The build took 20.68 s separately. The simulator reports
+every 64 KiB during loading and every 10,000 guest instructions thereafter.
+Each guest step counts one RV32 instruction executed by Spike. The runner's
+`--max-steps` option counts BF commands and selects the interpreter.
+
+| Output observed | Seconds from launch |
 | --- | ---: |
-| `spike: starting guest` after loading kernel and DTB | 37.870 |
-| `spike: guest steps=100000` | 42.241 |
-| `Linux version 6.12.0` in the line containing the 430,000 report | 66.209 |
-| `spike: guest steps=500000` | 71.409 |
+| `spike: starting guest` after loading kernel and DTB | 9.190 |
+| `spike: guest steps=100000` | 10.077 |
+| `Linux version 6.12.0` in the line containing the 430,000 report | 12.704 |
+| `spike: guest steps=500000` | 13.333 |
+| `Run /init as init process` | 183.645 |
+| `Linux (none) 6.12.0 ... riscv32` | 192.616 |
+| PID 1 exit panic | 192.712 |
+| `spike: guest steps=22300000` | 192.829 |
 
-The first 500,000 instructions took 33.539 s after guest startup. The rate
-varies with the kernel path. The native table above gives the instruction
-counts for later milestones such as `/init` and `uname`.
+The default and limited builds ran concurrently on the same machine. The
+table records the default run through the 22,300,000 report. The average rate from
+`starting guest` was `22,300,000 / (192.8292 - 9.1903)`, or **121,434 guest
+steps/s**. The default 120,000,000-instruction budget includes the idle
+loop after PID 1 exits.
+
+For the separate limited run, set `MAX_GUEST_STEPS` to `22300000u`, rebuild
+and add `--stats-json` to the runner command. The simulator reported the
+stop state and returned status 0. The runner measured about `2.835e+15`
+equivalent BF steps/s, including BF execution during file loading.
+
+For comparison, build the native simulator with `SPIKE_PROGRESS_STEPS` set
+to `10000u` and run it with a budget of `22300000`. All 2,230 reports matched
+on step count, PC, privilege and `mtime`. The final report was
+`pc=800ca558 priv=3 mtime=000000000154c64d`. A progress line can interrupt
+a UART line. Remove the `spike:` reports including their line endings and
+undo the Windows C runtime's stdout newline conversion for the native run.
+The two UART streams matched byte for byte (3,003 bytes).

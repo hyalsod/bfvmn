@@ -56,8 +56,8 @@ BF 指令。在 Windows x86-64 上，从 C 重建并使用冷缓存时，完整�
 Linux 6.12 `!MMU` RV32IMA 内核带着 busybox initramfs 运行。当前 BF 路线把
 freestanding RV32IMA 模拟器
 [`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) 编译为
-`spike_rv32sim_linux.bfc`（3,230,049 字节）。加上 `--linux-syscalls` 后，模拟器加载
-`vmlinux.sim.bin` 和 `virt4m.dtb`，在 BF 目标上解释执行客体。原生参考运行中，内核
+`spike_rv32sim_linux.bfc`（1,043,289 字节）。加上 `--linux-syscalls` 后，模拟器加载
+`vmlinux.sim.bin` 和 `virt4m.dtb`，在 BF 目标上解释执行客体。BF 和原生运行中，内核都能
 启动到 `/init` 并运行 `bash -c 'uname -a'`。进程退出后，控制台显示预期的内核 panic。
 
 ```
@@ -74,8 +74,8 @@ python compiler.py examples/linux_kernel/sim/spike_rv32sim.c `
   .\examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc
 ```
 
-在 Windows x86-64 上的一次 `--jit` 实测中，模拟器在执行到 430,000 条 guest 指令时
-已收到首条内核控制台输出。另一条实验路线直接降低 4 MiB 内核镜像，生成约
+在 Windows x86-64 上禁用磁盘缓存的一次 JIT 实测中，启动 `bfr` 后 183.64 秒
+看到 `/init`，192.62 秒看到 `uname`。另一条实验路线直接降低 4 MiB 内核镜像，生成约
 19.0 MB 的 `.bfc`，含约 61.6 亿条 BF 指令。模拟器负责处理启动所需的陷阱和中断。
 原生运行里程碑和 BF 实测见 [Linux 性能记录](examples/linux_kernel/docs/SPIKE.zh.md)。
 

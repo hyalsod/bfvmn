@@ -18,6 +18,8 @@
  *   the default paths are relative to the repository root.
  *   Load and guest progress lines are written through vm_putbyte() (or
  *   Linux write(1)), prefixed with "spike: ".
+ *   Between timer deadlines, counters are committed in batches. MMIO
+ *   and SYSTEM instructions synchronize before observing machine state.
  *   UART THR writes call vm_putbyte().  The simulation stops after
  *   MAX_GUEST_STEPS instructions and main_ returns.
  *
@@ -173,7 +175,7 @@ static void spike_log_flush(void) {
 
 /* Small CPU state first; guest_ram is the only large .bss array. */
 static unsigned int regs[32];
-static unsigned int pc;
+static unsigned int pc;  /* Entry and stop PC. run_guest keeps the live PC local. */
 static unsigned int priv;
 
 static unsigned int mstatus;
@@ -207,6 +209,13 @@ static unsigned int mtime_hi;
 static unsigned int mtimecmp_lo;
 static unsigned int mtimecmp_hi;
 static unsigned int msip;
+
+/* Between device/CSR accesses, each enabled counter advances by exactly
+ * one per guest instruction. guest_steps counts committed instructions.
+ * The hot loop only decrements ticks_left, even for a long batch. */
+static unsigned int guest_steps;
+static unsigned int batch_size;
+static unsigned int ticks_left;
 
 static unsigned int reservation_valid;
 static unsigned int reservation_addr;
@@ -254,11 +263,8 @@ static unsigned int mulhu32(unsigned int a, unsigned int b) {
 }
 
 static int in_ram(unsigned int addr, unsigned int size) {
-    if (addr < RAM_BASE)
-        return 0;
-    if (addr - RAM_BASE > RAM_SIZE - size)
-        return 0;
-    return 1;
+    /* Unsigned subtraction also rejects addresses below RAM_BASE. */
+    return addr - RAM_BASE <= RAM_SIZE - size;
 }
 
 static unsigned int ram_read8(unsigned int off) {
@@ -318,6 +324,44 @@ static void ram_write(unsigned int off, unsigned int size, unsigned int val) {
 
 /* ---- CLINT timer helpers ---- */
 
+/* Commit instructions preceding the current one. A device or CSR access
+ * may change interrupt eligibility, the clock, or counter inhibition, so
+ * re-evaluate the deadline before fetching another instruction. */
+static void sync_counters(void) {
+    unsigned int ticks = batch_size - ticks_left;
+    guest_steps += ticks;
+    /* The current instruction is still to retire. Multiple MMIO accesses
+     * in that same instruction see zero further elapsed ticks. */
+    batch_size = 1u;
+    ticks_left = 1u;
+    if (!(mcountinhibit & 1u)) {
+        mcycle_lo += ticks;
+        if (mcycle_lo < ticks)
+            mcycle_hi++;
+    }
+    if (!(mcountinhibit & 4u)) {
+        minstret_lo += ticks;
+        if (minstret_lo < ticks)
+            minstret_hi++;
+    }
+    mtime_lo += ticks;
+    if (mtime_lo < ticks)
+        mtime_hi++;
+}
+
+/* limit is the next progress report or the end of the execution budget. */
+static void schedule_check(unsigned int limit) {
+    unsigned int ticks = limit - guest_steps;
+    /* Recheck on low-word rollover, including a full 64-bit wrap. */
+    if (mtime_lo && 0u - mtime_lo < ticks)
+        ticks = 0u - mtime_lo;
+    if (mtime_hi == mtimecmp_hi && mtime_lo < mtimecmp_lo &&
+        mtimecmp_lo - mtime_lo < ticks)
+        ticks = mtimecmp_lo - mtime_lo;
+    batch_size = ticks;
+    ticks_left = ticks;
+}
+
 static int timer_pending(void) {
     if (mtime_hi != mtimecmp_hi)
         return mtime_hi > mtimecmp_hi;
@@ -351,42 +395,19 @@ static int uart_irq_line(void) {
     return 0;
 }
 
-static int plic_pending_bit(unsigned int irq) {
-    if (irq == UART_IRQ)
-        return uart_irq_line();
-    return 0;
+/* UART is the only wired source. Its bit is in the first word of both
+ * contexts, so a priority scan cannot select any other interrupt. */
+static int plic_deliverable(unsigned int ctx) {
+    unsigned int mask = 1u << UART_IRQ;
+    return (plic_enable[ctx][0] & mask) && !(plic_claimed[ctx][0] & mask) &&
+           plic_prio[UART_IRQ] > plic_threshold[ctx];
 }
 
 static unsigned int plic_claim(unsigned int ctx) {
-    unsigned int best_irq = 0;
-    unsigned int best_prio = 0;
-    unsigned int irq;
-    if (ctx > 1u)
-        return 0;
-    for (irq = 1u; irq < 96u; irq++) {
-        unsigned int word = irq >> 5;
-        unsigned int bit = 1u << (irq & 31u);
-        unsigned int prio;
-        if (!plic_pending_bit(irq))
-            continue;
-        if (!(plic_enable[ctx][word] & bit))
-            continue;
-        if (plic_claimed[ctx][word] & bit)
-            continue;
-        prio = plic_prio[irq];
-        if (prio == 0u || prio <= plic_threshold[ctx])
-            continue;
-        if (prio > best_prio) {
-            best_prio = prio;
-            best_irq = irq;
-        }
-    }
-    if (best_irq) {
-        unsigned int word = best_irq >> 5;
-        unsigned int bit = 1u << (best_irq & 31u);
-        plic_claimed[ctx][word] |= bit;
-    }
-    return best_irq;
+    if (ctx > 1u || !uart_irq_line() || !plic_deliverable(ctx))
+        return 0u;
+    plic_claimed[ctx][0] |= 1u << UART_IRQ;
+    return UART_IRQ;
 }
 
 static void plic_complete(unsigned int ctx, unsigned int irq) {
@@ -401,26 +422,8 @@ static void plic_complete(unsigned int ctx, unsigned int irq) {
 }
 
 static void plic_update(void) {
-    unsigned int ctx;
-    unsigned int irq;
-    int any = 0;
-    for (ctx = 0u; ctx < 2u && !any; ctx++) {
-        for (irq = 1u; irq < 96u; irq++) {
-            unsigned int word = irq >> 5;
-            unsigned int bit = 1u << (irq & 31u);
-            if (!plic_pending_bit(irq))
-                continue;
-            if (!(plic_enable[ctx][word] & bit))
-                continue;
-            if (plic_claimed[ctx][word] & bit)
-                continue;
-            if (plic_prio[irq] == 0u || plic_prio[irq] <= plic_threshold[ctx])
-                continue;
-            any = 1;
-            break;
-        }
-    }
-    plic_ext_pending = (unsigned int)any;
+    plic_ext_pending = uart_irq_line() &&
+                       (plic_deliverable(0u) || plic_deliverable(1u));
 }
 
 static unsigned int plic_read32(unsigned int addr) {
@@ -433,15 +436,7 @@ static unsigned int plic_read32(unsigned int addr) {
     }
     if (off >= 0x1000u && off < 0x1080u) {
         unsigned int word = (off - 0x1000u) >> 2;
-        unsigned int v = 0;
-        if (word < 3u) {
-            unsigned int irq;
-            for (irq = 1u; irq < 96u; irq++) {
-                if ((irq >> 5) == word && plic_pending_bit(irq))
-                    v |= 1u << (irq & 31u);
-            }
-        }
-        return v;
+        return word == 0u && uart_irq_line() ? 1u << UART_IRQ : 0u;
     }
     if (off >= 0x2000u && off < 0x4000u) {
         unsigned int rel = off - 0x2000u;
@@ -577,6 +572,7 @@ static void uart_write8(unsigned int off, unsigned int val) {
 /* ---- bus ---- */
 
 static unsigned int mmio_read(unsigned int addr, unsigned int size) {
+    sync_counters();
     if (addr >= CLINT_BASE && addr - CLINT_BASE <= CLINT_SIZE - size) {
         unsigned int off = addr - CLINT_BASE;
         if (size != 4u)
@@ -607,6 +603,7 @@ static unsigned int mmio_read(unsigned int addr, unsigned int size) {
 }
 
 static void mmio_write(unsigned int addr, unsigned int size, unsigned int val) {
+    sync_counters();
     if (addr >= CLINT_BASE && addr - CLINT_BASE <= CLINT_SIZE - size) {
         unsigned int off = addr - CLINT_BASE;
         if (size != 4u)
@@ -826,8 +823,10 @@ static void csr_write(unsigned int csr, unsigned int val) {
 
 /* ---- traps ---- */
 
-static void trap(unsigned int epc, unsigned int cause, unsigned int tval,
-                 int interrupt) {
+/* Trap entry disables M-mode interrupts. Only a SYSTEM instruction can
+ * enable them again, and it synchronizes counters before changing state. */
+static unsigned int trap(unsigned int epc, unsigned int cause, unsigned int tval,
+                         int interrupt) {
     unsigned int old_mie;
     mepc = epc;
     mcause = (interrupt ? 0x80000000u : 0u) | cause;
@@ -840,9 +839,8 @@ static void trap(unsigned int epc, unsigned int cause, unsigned int tval,
     priv = 3u;
     reservation_valid = 0u;
     if (interrupt && (mtvec & 3u) == 1u)
-        pc = (mtvec & ~3u) + 4u * cause;
-    else
-        pc = mtvec & ~3u;
+        return (mtvec & ~3u) + 4u * cause;
+    return mtvec & ~3u;
 }
 
 /* ---- instruction execution ---- */
@@ -852,7 +850,7 @@ static void set_rd(unsigned int rd, unsigned int val) {
         regs[rd] = val;
 }
 
-static void exec_insn(unsigned int insn, unsigned int cur_pc) {
+static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
     unsigned int opcode = insn & 0x7fu;
     unsigned int rd = (insn >> 7) & 0x1fu;
     unsigned int funct3 = (insn >> 12) & 7u;
@@ -861,89 +859,9 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
     unsigned int funct7 = insn >> 25;
     unsigned int next_pc = cur_pc + 4u;
 
-    if (opcode == 0x37u) { /* LUI */
-        set_rd(rd, insn & 0xfffff000u);
-    } else if (opcode == 0x17u) { /* AUIPC */
-        set_rd(rd, cur_pc + (insn & 0xfffff000u));
-    } else if (opcode == 0x6fu) { /* JAL */
-        unsigned int v = ((insn >> 31) << 20) |
-                         (((insn >> 12) & 0xffu) << 12) |
-                         (((insn >> 20) & 1u) << 11) |
-                         (((insn >> 21) & 0x3ffu) << 1);
-        unsigned int target = cur_pc + (unsigned int)((int)(v << 11) >> 11);
-        set_rd(rd, cur_pc + 4u);
-        next_pc = target;
-    } else if (opcode == 0x67u) { /* JALR */
-        unsigned int target;
-        if (funct3 != 0u) {
-            trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-            return;
-        }
-        target = (regs[rs1] + (unsigned int)sext12(insn >> 20)) & ~1u;
-        set_rd(rd, cur_pc + 4u);
-        next_pc = target;
-    } else if (opcode == 0x63u) { /* BRANCH */
-        unsigned int a = regs[rs1];
-        unsigned int b = regs[rs2];
-        int take = 0;
-        if (funct3 == 0u)
-            take = (a == b);
-        else if (funct3 == 1u)
-            take = (a != b);
-        else if (funct3 == 4u)
-            take = ((int)a < (int)b);
-        else if (funct3 == 5u)
-            take = ((int)a >= (int)b);
-        else if (funct3 == 6u)
-            take = (a < b);
-        else if (funct3 == 7u)
-            take = (a >= b);
-        else {
-            trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-            return;
-        }
-        if (take) {
-            unsigned int v = ((insn >> 31) << 12) |
-                             (((insn >> 7) & 1u) << 11) |
-                             (((insn >> 25) & 0x3fu) << 5) |
-                             (((insn >> 8) & 0xfu) << 1);
-            next_pc = cur_pc + (unsigned int)((int)(v << 19) >> 19);
-        }
-    } else if (opcode == 0x03u) { /* LOAD */
-        unsigned int addr = regs[rs1] + (unsigned int)sext12(insn >> 20);
-        unsigned int v;
-        if (funct3 == 0u) {
-            v = bus_read(addr, 1u);
-            set_rd(rd, (unsigned int)((int)(v << 24) >> 24));
-        } else if (funct3 == 1u) {
-            v = bus_read(addr, 2u);
-            set_rd(rd, (unsigned int)((int)(v << 16) >> 16));
-        } else if (funct3 == 2u) {
-            set_rd(rd, bus_read(addr, 4u));
-        } else if (funct3 == 4u) {
-            set_rd(rd, bus_read(addr, 1u) & 0xffu);
-        } else if (funct3 == 5u) {
-            set_rd(rd, bus_read(addr, 2u) & 0xffffu);
-        } else {
-            trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-            return;
-        }
-    } else if (opcode == 0x23u) { /* STORE */
-        unsigned int v = ((insn >> 25) << 5) | ((insn >> 7) & 0x1fu);
-        unsigned int addr = regs[rs1] + (unsigned int)sext12(v);
-        if (funct3 == 0u)
-            bus_write(addr, 1u, regs[rs2]);
-        else if (funct3 == 1u)
-            bus_write(addr, 2u, regs[rs2]);
-        else if (funct3 == 2u)
-            bus_write(addr, 4u, regs[rs2]);
-        else {
-            trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-            return;
-        }
-        if (reservation_valid && reservation_addr == addr)
-            reservation_valid = 0u;
-    } else if (opcode == 0x13u) { /* OP-IMM */
+    /* Put arithmetic and memory operations first. Each failed opcode
+     * comparison returns to the BF program's block dispatcher. */
+    if (opcode == 0x13u) { /* OP-IMM */
         unsigned int a = regs[rs1];
         unsigned int imm = (unsigned int)sext12(insn >> 20);
         unsigned int shamt = (insn >> 20) & 0x1fu;
@@ -962,8 +880,7 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
             res = a & imm;
         else if (funct3 == 1u) {
             if (funct7 != 0u) {
-                trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-                return;
+                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
             res = a << shamt;
         } else {
@@ -972,8 +889,7 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
             else if (funct7 == 0x20u)
                 res = (unsigned int)((int)a >> shamt);
             else {
-                trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-                return;
+                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
         }
         set_rd(rd, res);
@@ -1032,8 +948,7 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
                 else if (funct7 == 0x20u)
                     res = (unsigned int)((int)a >> (b & 31u));
                 else {
-                    trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-                    return;
+                    return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
                 }
             } else if (funct3 == 6u)
                 res = a | b;
@@ -1041,24 +956,100 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
                 res = a & b;
         }
         set_rd(rd, res);
+    } else if (opcode == 0x03u) { /* LOAD */
+        unsigned int addr = regs[rs1] + (unsigned int)sext12(insn >> 20);
+        unsigned int v;
+        if (funct3 == 0u) {
+            v = bus_read(addr, 1u);
+            set_rd(rd, (unsigned int)((int)(v << 24) >> 24));
+        } else if (funct3 == 1u) {
+            v = bus_read(addr, 2u);
+            set_rd(rd, (unsigned int)((int)(v << 16) >> 16));
+        } else if (funct3 == 2u) {
+            set_rd(rd, bus_read(addr, 4u));
+        } else if (funct3 == 4u) {
+            set_rd(rd, bus_read(addr, 1u) & 0xffu);
+        } else if (funct3 == 5u) {
+            set_rd(rd, bus_read(addr, 2u) & 0xffffu);
+        } else {
+            return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+        }
+    } else if (opcode == 0x23u) { /* STORE */
+        unsigned int v = ((insn >> 25) << 5) | ((insn >> 7) & 0x1fu);
+        unsigned int addr = regs[rs1] + (unsigned int)sext12(v);
+        if (funct3 == 0u)
+            bus_write(addr, 1u, regs[rs2]);
+        else if (funct3 == 1u)
+            bus_write(addr, 2u, regs[rs2]);
+        else if (funct3 == 2u)
+            bus_write(addr, 4u, regs[rs2]);
+        else {
+            return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+        }
+        if (reservation_valid && reservation_addr == addr)
+            reservation_valid = 0u;
+    } else if (opcode == 0x63u) { /* BRANCH */
+        unsigned int a = regs[rs1];
+        unsigned int b = regs[rs2];
+        int take = 0;
+        if (funct3 == 0u)
+            take = (a == b);
+        else if (funct3 == 1u)
+            take = (a != b);
+        else if (funct3 == 4u)
+            take = ((int)a < (int)b);
+        else if (funct3 == 5u)
+            take = ((int)a >= (int)b);
+        else if (funct3 == 6u)
+            take = (a < b);
+        else if (funct3 == 7u)
+            take = (a >= b);
+        else {
+            return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+        }
+        if (take) {
+            unsigned int v = ((insn >> 31) << 12) |
+                             (((insn >> 7) & 1u) << 11) |
+                             (((insn >> 25) & 0x3fu) << 5) |
+                             (((insn >> 8) & 0xfu) << 1);
+            next_pc = cur_pc + (unsigned int)((int)(v << 19) >> 19);
+        }
+    } else if (opcode == 0x6fu) { /* JAL */
+        unsigned int v = ((insn >> 31) << 20) |
+                         (((insn >> 12) & 0xffu) << 12) |
+                         (((insn >> 20) & 1u) << 11) |
+                         (((insn >> 21) & 0x3ffu) << 1);
+        unsigned int target = cur_pc + (unsigned int)((int)(v << 11) >> 11);
+        set_rd(rd, cur_pc + 4u);
+        next_pc = target;
+    } else if (opcode == 0x67u) { /* JALR */
+        unsigned int target;
+        if (funct3 != 0u) {
+            return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+        }
+        target = (regs[rs1] + (unsigned int)sext12(insn >> 20)) & ~1u;
+        set_rd(rd, cur_pc + 4u);
+        next_pc = target;
+    } else if (opcode == 0x37u) { /* LUI */
+        set_rd(rd, insn & 0xfffff000u);
+    } else if (opcode == 0x17u) { /* AUIPC */
+        set_rd(rd, cur_pc + (insn & 0xfffff000u));
     } else if (opcode == 0x0fu) { /* MISC-MEM: FENCE / FENCE.I */
         /* no-op */
     } else if (opcode == 0x73u) { /* SYSTEM */
+        sync_counters();
         if (funct3 == 0u) {
             if (insn == 0x00000073u) { /* ECALL */
-                trap(cur_pc, (priv == 3u) ? CAUSE_ECALL_M : CAUSE_ECALL_U, 0, 0);
-                return;
+                return trap(cur_pc, (priv == 3u) ? CAUSE_ECALL_M : CAUSE_ECALL_U, 0, 0);
             }
             if (insn == 0x00100073u) { /* EBREAK */
-                trap(cur_pc, CAUSE_BREAKPOINT, cur_pc, 0);
-                return;
+                return trap(cur_pc, CAUSE_BREAKPOINT, cur_pc, 0);
             }
             if (insn == 0x30200073u) { /* MRET */
                 unsigned int mpp;
                 unsigned int mpie;
                 if (priv < 3u) {
-                    trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-                    return;
+                    return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
                 }
                 mpp = (mstatus >> MSTATUS_MPP_SHIFT) & 3u;
                 mpie = (mstatus & MSTATUS_MPIE) ? 1u : 0u;
@@ -1072,8 +1063,7 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
                 unsigned int spp;
                 unsigned int spie;
                 if (priv < 1u) {
-                    trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-                    return;
+                    return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
                 }
                 spp = (sstatus >> 8) & 1u;
                 spie = (sstatus & (1u << 5)) ? 1u : 0u;
@@ -1099,8 +1089,7 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
             } else if (funct7 == 0x09u) {
                 /* SFENCE.VMA and other fence-like system instructions. */
             } else {
-                trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-                return;
+                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
         } else {
             unsigned int csr = (insn >> 20) & 0xfffu;
@@ -1109,8 +1098,7 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
             unsigned int nv;
             int do_write = 1;
             if (((csr >> 8) & 3u) > priv) {
-                trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-                return;
+                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
             old = csr_read(csr);
             nv = old;
@@ -1123,8 +1111,7 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
                 nv = old & ~src;
                 do_write = (src != 0u);
             } else {
-                trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-                return;
+                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
             if (do_write)
                 csr_write(csr, nv);
@@ -1134,8 +1121,7 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
         unsigned int funct5 = insn >> 27;
         unsigned int addr = regs[rs1];
         if (funct3 != 2u) {
-            trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-            return;
+            return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
         }
         if (funct5 == 0x02u) { /* LR.W */
             unsigned int old = bus_read(addr, 4u);
@@ -1173,17 +1159,15 @@ static void exec_insn(unsigned int insn, unsigned int cur_pc) {
             else if (funct5 == 0x1cu)
                 nv = (old > b) ? old : b;
             else {
-                trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-                return;
+                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
             bus_write(addr, 4u, nv);
             set_rd(rd, old);
         }
     } else {
-        trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-        return;
+        return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
     }
-    pc = next_pc;
+    return next_pc;
 }
 
 static unsigned int highest_interrupt(unsigned int pending) {
@@ -1209,64 +1193,64 @@ static void reset_cpu(void) {
     regs[12] = 0u;          /* a2 = 0 */
 }
 
+/* Keep formatting temporaries out of the instruction loop's stack frame. */
+static __attribute__((noinline)) void log_progress(unsigned int cur_pc) {
+    spike_log_reset();
+    spike_log_str("spike: guest steps=");
+    spike_log_dec(guest_steps);
+    spike_log_str(" pc=");
+    spike_log_hex32(cur_pc);
+    spike_log_str(" priv=");
+    spike_log_dec(priv);
+    spike_log_str(" mtime=");
+    spike_log_hex32(mtime_hi);
+    spike_log_hex32(mtime_lo);
+    spike_log_flush();
+}
+
 static unsigned int run_guest(unsigned int max_steps) {
-    unsigned int steps = 0;
     unsigned int next_progress = SPIKE_PROGRESS_STEPS;
-    while (steps < max_steps) {
-        unsigned int pending;
-        unsigned int cause;
-        unsigned int cur_pc;
+    unsigned int cur_pc = pc;
+    guest_steps = 0u;
+    batch_size = 0u;
+    ticks_left = 0u;
+    for (;;) {
         unsigned int insn;
-        pending = get_mip() & mie;
-        if (pending && ((mstatus & MSTATUS_MIE) || priv < 3u)) {
-            cause = highest_interrupt(pending);
-            if (cause) {
-                trap(pc, cause, 0, 1);
-                continue;
+        if (!ticks_left) {
+            unsigned int pending;
+            sync_counters();
+            if (guest_steps == next_progress) {
+                log_progress(cur_pc);
+                next_progress += SPIKE_PROGRESS_STEPS;
+                if (next_progress < guest_steps)
+                    next_progress = 0xffffffffu;
             }
+            if (guest_steps == max_steps) {
+                pc = cur_pc;
+                return guest_steps;
+            }
+            pending = get_mip() & mie;
+            if (pending && ((mstatus & MSTATUS_MIE) || priv < 3u)) {
+                unsigned int cause = highest_interrupt(pending);
+                if (cause) {
+                    cur_pc = trap(cur_pc, cause, 0, 1);
+                    continue;
+                }
+            }
+            schedule_check(next_progress < max_steps ? next_progress : max_steps);
         }
-        cur_pc = pc;
         if (cur_pc & 3u) {
-            trap(cur_pc, CAUSE_MISALIGNED_FETCH, cur_pc, 0);
+            cur_pc = trap(cur_pc, CAUSE_MISALIGNED_FETCH, cur_pc, 0);
             continue;
         }
         if (!in_ram(cur_pc, 4u)) {
-            trap(cur_pc, CAUSE_INSTRUCTION_FAULT, cur_pc, 0);
+            cur_pc = trap(cur_pc, CAUSE_INSTRUCTION_FAULT, cur_pc, 0);
             continue;
         }
         insn = ram_read(cur_pc - RAM_BASE, 4u);
-        pc = cur_pc + 4u;
-        exec_insn(insn, cur_pc);
-        if (!(mcountinhibit & 1u)) {
-            mcycle_lo++;
-            if (mcycle_lo == 0u)
-                mcycle_hi++;
-        }
-        if (!(mcountinhibit & 4u)) {
-            minstret_lo++;
-            if (minstret_lo == 0u)
-                minstret_hi++;
-        }
-        mtime_lo++;
-        if (mtime_lo == 0u)
-            mtime_hi++;
-        steps++;
-        if (steps >= next_progress) {
-            spike_log_reset();
-            spike_log_str("spike: guest steps=");
-            spike_log_dec(steps);
-            spike_log_str(" pc=");
-            spike_log_hex32(pc);
-            spike_log_str(" priv=");
-            spike_log_dec(priv);
-            spike_log_str(" mtime=");
-            spike_log_hex32(mtime_hi);
-            spike_log_hex32(mtime_lo);
-            spike_log_flush();
-            next_progress += SPIKE_PROGRESS_STEPS;
-        }
+        cur_pc = exec_insn(insn, cur_pc);
+        ticks_left--;
     }
-    return steps;
 }
 
 /* ---- input loading ---- */
@@ -1557,7 +1541,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 #else
-void main_(void) {
+int main_(void) {
     unsigned int steps;
     reset_cpu();
 #if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
@@ -1596,5 +1580,7 @@ void main_(void) {
     spike_log_hex32(mtime_hi);
     spike_log_hex32(mtime_lo);
     spike_log_flush();
+    /* The Linux syscall runner uses a0 as the process exit status. */
+    return 0;
 }
 #endif

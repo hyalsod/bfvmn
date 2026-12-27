@@ -63,9 +63,9 @@ Omit `--no-trace-syscalls` to see the syscall trace shown below.
 Linux 6.12 `!MMU` RV32IMA kernel with a busybox initramfs. The current BF route
 compiles the freestanding RV32IMA simulator
 [`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) into
-`spike_rv32sim_linux.bfc` (3,230,049 bytes). With `--linux-syscalls` it loads
+`spike_rv32sim_linux.bfc` (1,043,289 bytes). With `--linux-syscalls` it loads
 `vmlinux.sim.bin` and `virt4m.dtb` through Linux syscalls and interprets the
-guest on the BF target. In the native reference run, the kernel reaches
+guest on the BF target. In both BF and native runs, the kernel reaches
 `/init` and runs `bash -c 'uname -a'`. The console shows the expected panic
 when the process exits.
 
@@ -83,8 +83,8 @@ python compiler.py examples/linux_kernel/sim/spike_rv32sim.c `
   .\examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc
 ```
 
-With `--jit`, the simulator reached the first kernel console output within
-430,000 guest instructions in a Windows x86-64 sample. Direct lowering of
+In a Windows x86-64 JIT run with the disk cache disabled, `/init` appeared
+183.64 s after launching `bfr` and `uname` appeared at 192.62 s. Direct lowering of
 the 4 MiB kernel image produces a separate 19.0 MB `.bfc` with 6.16 billion
 BF commands. The simulator handles the traps and interrupts needed to boot.
 See [the Linux measurements](examples/linux_kernel/docs/SPIKE.md) for

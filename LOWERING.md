@@ -86,7 +86,7 @@ that.
 | `u` (unsigned high product) | 32-round shift-add, keeping high word and carry | 32 word rounds |
 | `d` / `e` (unsigned div / rem) | 32-round restoring division | 32 word rounds |
 | `fN@k` / `FN@k` (16-bit indirect word access) | strides of 256, 16 and 1 slots | up to 285 steps each way |
-| `fN%k` / `FN%k` (24-bit indirect word access) | adds a stride of 65,536 slots | up to 540 steps each way |
+| `fN%k` / `FN%k` (24-bit indirect word access) | strides of 65,536, 4,096, 256, 16 and 1 slots | up to 315 steps each way |
 
 `u`, `d`, `e` use the current slot and the next slot's private scratch, then
 clear it. RV32M signed high multiply adjusts the unsigned high word according to
@@ -182,8 +182,13 @@ Mapped words cover RAM, writable image sections, read-only data and executable
 image words. Each contiguous run is split into banks of at most `1 << 24`
 words (`MEM_BANK_WORDS`); banks up to 65536 words use `f1@base_cell` /
 `F1@base_cell`, while larger banks use the 24-bit `f1%base_cell` /
-`F1%base_cell` and start at cell 65536 so the top walk rewind stays
-non-negative. A bank access writes the bank-local word index into
+`F1%base_cell` and start at or above cell 65536 so the top walk rewind stays
+non-negative. Outside kernel mode, stage2 places whole words of writable
+zero-filled sections larger than 256 KiB after the smaller sections and ROM.
+This keeps pointer moves to literals short even with a 4 MiB array. RV32
+addresses still follow the assembler's layout.
+
+A bank access writes the bank-local word index into
 `MEM_INDEX` and reads or writes the indexed cell. Dynamic address selection
 partitions the banks by word address with a binary tree; partial-mask boundary
 words use a small masked fallback tree. Initialization writes every non-zero
@@ -191,7 +196,10 @@ mapped word in chunks of at most 1024 words (`INIT_CHUNK_WORDS`), so large RAM
 and read-only data are emitted linearly without exceeding a bank's index range.
 The cost of reaching a bank depends on its base. At slot 0, `f1@256` emits
 691,159 BF commands and `F1@256` emits 542,454. At the minimum 24-bit base,
-`f1%65536` emits 189,058,315 commands and `F1%65536` emits 151,275,522.
+`f1%65536` emits 211,078,971 commands and `F1%65536` emits 172,771,846.
+The 24-bit walk uses one byte and four nibbles, so each direction takes at
+most `255 + 4 × 15` iterations. The counters, return markers, temporary and
+four data bytes occupy 15 of the 16 walk cells in each slot.
 The shared memory services
 contain the bank selection and register writeback trees.
 
