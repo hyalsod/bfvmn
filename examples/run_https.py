@@ -409,7 +409,7 @@ def run_public(args: argparse.Namespace) -> int:
     else:
         print(f"build: 复用已有产物 {program}（--rebuild 可强制重建）", flush=True)
 
-    command = [str(runner), "--linux-syscalls", "--quiet"]
+    command = [str(runner), "--linux-syscalls"]
     if args.aot:
         command.append("--aot")
     if args.jit:

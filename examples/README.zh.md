@@ -495,6 +495,10 @@ python examples/run_https.py local --aot
 python examples/run_https.py public https://www.bearssl.org/ --print-body
 ```
 
+`run_https.py public` 在客体退出后以 `runner:` 前缀显示 BFR 诊断信息和执行统计。
+加上 `--no-trace-syscalls` 可以关闭逐次系统调用跟踪，同时保留耗时汇总。
+输出文件保存 HTTP 响应头和正文。
+
 `run_https.py local` 在 `build/guest-https-test/` 下生成或复用本地根 CA 和
 `localhost` 服务器证书。`--cert-type rsa|ec` 选择 RSA（默认）或 P-256 ECDSA
 密钥，`--rsa-bits 1024|2048|3072|4096` 设置 RSA 密钥位数（默认 2048）。RSA 与

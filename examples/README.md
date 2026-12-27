@@ -530,6 +530,11 @@ python examples/run_https.py local --aot
 python examples/run_https.py public https://www.bearssl.org/ --print-body
 ```
 
+`run_https.py public` prints BFR diagnostics and execution statistics with a
+`runner:` prefix after the guest exits. Use `--no-trace-syscalls` to suppress the
+per-call trace while keeping the timing summary. The output file contains
+the HTTP headers and body.
+
 `run_https.py local` creates or reuses the root CA and `localhost` server
 certificate under `build/guest-https-test/`. `--cert-type rsa|ec` selects RSA
 (default) or P-256 ECDSA keys, and `--rsa-bits 1024|2048|3072|4096` sets the RSA
