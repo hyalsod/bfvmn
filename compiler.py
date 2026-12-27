@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -160,8 +161,9 @@ def stage1_to_bfc(s1_path: Path, bfc_path: Path,
                   probe=None) -> tuple[int, int]:
     """stage1 -> BF text stream -> .bfc with streaming translation and LZMA.
 
-    A background thread compresses the previous chunk while Translator builds
-    the next; compressed output stays in memory until the final write.
+    A single worker compresses chunks in order. A short queue lets the
+    translator run ahead during long pointer moves, so the worker can
+    keep compressing while the translator builds more complex macros.
     Returns (raw BF bytes, .bfc bytes). If ``probe`` is set, each uncompressed
     chunk is passed to it first (used for explain statistics).
     """
@@ -171,21 +173,20 @@ def stage1_to_bfc(s1_path: Path, bfc_path: Path,
 
     src = s1_path.read_text(encoding="utf-8")
     comp = bfc.Compressor()
-    pending = None
+    pending = deque()
     with ThreadPoolExecutor(max_workers=1) as pool:
 
         def sink(chunk):
-            nonlocal pending
-            if pending is not None:
-                pending.result()
+            if len(pending) >= 8:
+                pending.popleft().result()
             if probe is not None:
                 probe(chunk)
-            pending = pool.submit(comp.write, chunk)
+            pending.append(pool.submit(comp.write, chunk))
 
         tr = Translator(sink=sink, line_owners=line_owners, explain=explain)
         raw = tr.stream(src)
-        if pending is not None:
-            pending.result()
+        for future in pending:
+            future.result()
     if segments_out is not None:
         segments_out.extend(tr.segments)
     if details_out is not None:
