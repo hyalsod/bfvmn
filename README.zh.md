@@ -56,28 +56,37 @@ BF 指令。在 Windows x86-64 上，从 C 重建并使用冷缓存时，完整�
 Linux 6.12 `!MMU` RV32IMA 内核带着 busybox initramfs 运行。当前 BF 路线把
 freestanding RV32IMA 模拟器
 [`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) 编译为
-`spike_rv32sim_linux.bfc`（1,043,289 字节）。加上 `--linux-syscalls` 后，模拟器加载
-`vmlinux.sim.bin` 和 `virt4m.dtb`，在 BF 目标上解释执行客体。BF 和原生运行中，内核都能
-启动到 `/init` 并运行 `bash -c 'uname -a'`。进程退出后，控制台显示预期的内核 panic。
+`spike_rv32sim_linux.bfc`（2,664,506 字节）。加上 `--linux-syscalls` 后，模拟器加载
+`vmlinux.sim.bin` 和 `virt4m.dtb`，在 BF 目标上解释执行客体。内核启动到 `/init`，
+后者启动 BusyBox ash 交互 shell；shell 退出后控制台显示预期的内核 panic。
 
 ```
 Run /init as init process
-Linux (none) 6.12.0 ... riscv32
+BusyBox v1.36.1 ... built-in shell (ash)
+# uname
+Linux
 Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
 ```
 
+在仓库根目录执行：
+
 ```powershell
-python compiler.py examples/linux_kernel/sim/spike_rv32sim.c `
-  -o examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc `
+python compiler.py examples\linux_kernel\sim\spike_rv32sim.c `
+  -o examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc `
   --arch rv32im --ram-bytes 4096 --linux-syscalls
-.\build\bfr.exe --linux-syscalls --jit --no-cache --max-tape 134217728 `
+.\build\bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 `
+  --input examples\linux_kernel\scripts\test\shell.input `
   .\examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc
 ```
 
-在 Windows x86-64 上禁用磁盘缓存的一次 JIT 实测中，启动 `bfr` 后 183.64 秒
-看到 `/init`，192.62 秒看到 `uname`。另一条实验路线直接降低 4 MiB 内核镜像，生成约
-19.0 MB 的 `.bfc`，含约 61.6 亿条 BF 指令。模拟器负责处理启动所需的陷阱和中断。
-原生运行里程碑和 BF 实测见 [Linux 性能记录](examples/linux_kernel/docs/SPIKE.zh.md)。
+在 Windows x86-64 上禁用磁盘缓存的冷 JIT 实测中（`--jit --no-cache`），输入文件
+包含 `uname` 和 `exit`：内核第一条消息（`Linux version ...`）出现在 24.29 秒，
+shell 提示符出现在 220.61 秒，`uname` 输出出现在 221.13 秒，模拟器在 221.46 秒
+停止，共执行 22,528,468 条 guest 指令。本次运行执行
+592,868,410,074,709,343 条 BF 步骤，耗时 203.68 秒，生成 752 个 JIT region 和
+8,379,049 字节机器码；guest 执行平均约 11.2 万条指令/秒，另有约 20.6 秒启动开销。
+原生宿主模拟器完成相同运行约需 0.13-0.19 秒。详见
+[示例说明](examples/linux_kernel/README.zh.md)。
 
 ![Linux 内核在 bfr 上启动](docs/a_running_linux.png)
 
@@ -123,7 +132,7 @@ bf_explain.py                BF 编译解释 HTML（BF ↔ 汇编 ↔ stage1）
 demo.c                       小型 C 示例
 
 examples/                    md5.c、vm_stdio.h、linux_syscall.h、Linux 系统调用与 HTTP/HTTPS 示例
-examples/linux_kernel/       最小 Linux 6.12 nommu 内核、busybox bash/uname 与 RV32 参考模拟器
+examples/linux_kernel/       最小 Linux 6.12 nommu 内核、busybox ash/uname 与 RV32 spike 模拟器
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
   bfr/                       Rust 实现：优化解释器、x86-64 JIT、AOT 缓存、热力图、Linux 系统调用传输

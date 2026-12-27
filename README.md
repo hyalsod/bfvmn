@@ -63,32 +63,40 @@ Omit `--no-trace-syscalls` to see the syscall trace shown below.
 Linux 6.12 `!MMU` RV32IMA kernel with a busybox initramfs. The current BF route
 compiles the freestanding RV32IMA simulator
 [`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) into
-`spike_rv32sim_linux.bfc` (1,043,289 bytes). With `--linux-syscalls` it loads
+`spike_rv32sim_linux.bfc` (2,664,506 bytes). With `--linux-syscalls` it loads
 `vmlinux.sim.bin` and `virt4m.dtb` through Linux syscalls and interprets the
-guest on the BF target. In both BF and native runs, the kernel reaches
-`/init` and runs `bash -c 'uname -a'`. The console shows the expected panic
-when the process exits.
+guest on the BF target. The kernel reaches `/init`, which starts BusyBox ash as
+an interactive shell; the console shows the expected panic when the shell
+exits.
 
 ```
 Run /init as init process
-Linux (none) 6.12.0 ... riscv32
+BusyBox v1.36.1 ... built-in shell (ash)
+# uname
+Linux
 Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
 ```
 
+Run from the repository root:
+
 ```powershell
-python compiler.py examples/linux_kernel/sim/spike_rv32sim.c `
-  -o examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc `
+python compiler.py examples\linux_kernel\sim\spike_rv32sim.c `
+  -o examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc `
   --arch rv32im --ram-bytes 4096 --linux-syscalls
-.\build\bfr.exe --linux-syscalls --jit --no-cache --max-tape 134217728 `
+.\build\bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 `
+  --input examples\linux_kernel\scripts\test\shell.input `
   .\examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc
 ```
 
-In a Windows x86-64 JIT run with the disk cache disabled, `/init` appeared
-183.64 s after launching `bfr` and `uname` appeared at 192.62 s. Direct lowering of
-the 4 MiB kernel image produces a separate 19.0 MB `.bfc` with 6.16 billion
-BF commands. The simulator handles the traps and interrupts needed to boot.
-See [the Linux measurements](examples/linux_kernel/docs/SPIKE.md) for
-native milestones and the timed BF run.
+In a cold Windows x86-64 JIT run (`--jit --no-cache`) with an input file
+containing `uname` and `exit`, the first kernel message (`Linux version ...`)
+appears at 24.29 s, the shell prompt at 220.61 s, `uname` output at 221.13 s,
+and the simulator stops at 221.46 s after 22,528,468 guest instructions. The
+run executes 592,868,410,074,709,343 BF steps in 203.68 s with 752 JIT regions
+and 8,379,049 bytes of generated code, averaging about 112,000 guest
+instructions per second plus about 20.6 s of startup. The native host simulator
+finishes the same run in about 0.13-0.19 s. See
+[the Linux measurements](examples/linux_kernel/README.md) for details.
 
 ![Linux kernel booting on bfr](docs/a_running_linux.png)
 
@@ -138,7 +146,7 @@ bf_explain.py                HTML report explaining generated BF (BF ↔ assembl
 demo.c                       small C example
 
 examples/                    md5.c, vm_stdio.h, linux_syscall.h, Linux syscall and HTTP/HTTPS examples
-examples/linux_kernel/       minimal Linux 6.12 nommu kernel, busybox bash/uname, RV32 reference simulator
+examples/linux_kernel/       minimal Linux 6.12 nommu kernel, busybox ash/uname, RV32 spike simulator
 
 stage0/                      standard Brainfuck (8-bit cells, the only real execution layer)
   bfr/                       Rust implementation: optimizing interpreter, x86-64 JIT, AOT cache,

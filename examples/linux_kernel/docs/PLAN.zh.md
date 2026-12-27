@@ -9,9 +9,9 @@
 
 目标是真实的 Linux 内核，而不是一个 Linux-ABI 替代品。当前机器模型是
 单核 RV32IMA，支持 M/S/U 特权级、Zicsr、CLINT、PLIC 和 8250 UART，
-运行带内置 initramfs 的 nommu RV32 Linux 6.12 内核。参考模型是
-[`sim/rv32sim.c`](../sim/rv32sim.c)，它可以把镜像启动到交互式 BusyBox ash
-shell。
+运行带内置 initramfs 的 nommu RV32 Linux 6.12 内核。机器模型由
+[`sim/spike_rv32sim.c`](../sim/spike_rv32sim.c) 实现，它的原生宿主构建可以把
+镜像启动到交互式 BusyBox ash shell。
 
 Brainfuck 目标有以下约束：
 
@@ -41,7 +41,7 @@ Brainfuck 目标有以下约束：
 
 ### 1. 最小 BF 兼容模拟器
 
-`../sim/spike_rv32sim.c` 把参考模型移植到受限 C 子集：
+`../sim/spike_rv32sim.c` 用受限 C 子集实现该机器模型：
 
 - guest RAM：`0x80000000` 起 4 MiB，DTB 放在 `0x80200000`（顶部减 2 MiB）；
 - 未使用 `--linux-syscalls` 时，内核和 DTB 从 BF 输入流以 ASCII 十六进制
@@ -53,12 +53,15 @@ Brainfuck 目标有以下约束：
   `examples/linux_kernel/build/phase0/virt4m.dtb`），每次读取上限为
   4096 字节；
 - 加载进度和周期性 guest 进度日志以 `spike:` 前缀写到 BF 输出流；
+  `--progress-steps N` 和 `--no-progress` 在宿主运行以及 BF 运行（`--` 之后）
+  中控制周期 guest 报告；
 - UART THR 写入调用 `vm_putbyte`，因此 guest 控制台输出就是 BF stdout；
 - 原生和 BF 构建会等 ash 写出第一个 `# ` 提示符后再启用 UART 输入，避免
    `/init` 初始化阶段消费命令字节；原生版本轮询宿主终端，BF 版本通过 syscall
    transport 接收字节；
-- initramfs 以 `/bin/sh -i` 启动，原生冒烟测试通过模拟 console 发送 `pwd` 和
-  `true`；
+- initramfs 以 `/bin/sh -i` 启动；BusyBox 启用 `CONFIG_FEATURE_SH_NOFORK`
+  并把启用的 applet 标记为 NOFORK，因此 `ls`、`uname`、`whoami` 等命令在
+  shell 进程内执行；原生冒烟测试通过模拟 console 发送 `pwd` 和 `true`；
 - 64 位 CLINT/mcycle 状态用两个 32 位字表示；
 - 默认不设置 guest 指令超时，在 guest 写入结构化退出 mailbox 时从 `main_`
    返回；仍可用显式 `--max-steps` 做诊断限制；
@@ -131,8 +134,7 @@ JIT 按每 256 条操作划分窗口，初始编译阈值为 65,536 次派发。
 
 ## 文件
 
-- [`../sim/rv32sim.c`](../sim/rv32sim.c)：原生参考模型；
-- [`../sim/spike_rv32sim.c`](../sim/spike_rv32sim.c)：BF 兼容模拟器；
+- [`../sim/spike_rv32sim.c`](../sim/spike_rv32sim.c)：原生与 BF 兼容模拟器；
 - [`SPIKE.zh.md`](SPIKE.zh.md) 记录原生运行里程碑与 BF 实测耗时。
 - [`reports/sim_bf_spike.txt`](reports/sim_bf_spike.txt)：spike 测量结果；
 - [`../scripts/tools/make_spike_input.py`](../scripts/tools/make_spike_input.py)：

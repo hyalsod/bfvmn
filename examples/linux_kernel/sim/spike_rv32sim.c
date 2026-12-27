@@ -2,7 +2,7 @@
  * spike_rv32sim.c - freestanding RV32IMA machine for booting the minimal
  * nommu Linux kernel, written in the C subset accepted by bfvmn.
  *
- * Machine model (ported from sim/rv32sim.c):
+ * Machine model:
  *   - RV32IMA + Zicsr, M/S/U privilege, traps and interrupts
  *   - 4 MiB RAM at 0x80000000, kernel at RAM_BASE, DTB at 0x80200000
  *   - CLINT (0x02000000), PLIC (0x0c000000), 8250 UART (0x10000000, IRQ 10)
@@ -30,10 +30,12 @@
  * Host build (-DSPIKE_HOST):
  *   gcc -O2 -DSPIKE_HOST spike_rv32sim.c -o spike_rv32sim_host
  *   spike_rv32sim_host kernel.bin dtb [--interactive] [--input FILE]
- *       [--max-steps N]
+ *       [--max-steps N] [--progress-steps N | --no-progress]
  *   spike_rv32sim_host --hex spike_input.hex [--interactive] [--input FILE]
- *       [--max-steps N]
+ *       [--max-steps N] [--progress-steps N | --no-progress]
  *   Guest UART output goes to stdout; diagnostics go to stderr.
+ *   The BF Linux-syscall build accepts the progress options as guest arguments
+ *   after `--`; the default interval is SPIKE_PROGRESS_STEPS.
  *
  * All 64-bit state is kept as low/high 32-bit word pairs because the bfvmn
  * subset has no 64-bit integer types.
@@ -131,6 +133,10 @@ static int host_read_stdin(unsigned char *byte) {
                 (void)_getch();
             return 0;
         }
+        /* Windows returns BS (0x08) for Backspace; the guest tty's default
+         * VERASE is DEL (0x7f). */
+        if (c == 0x08)
+            c = 0x7f;
         *byte = (unsigned char)c;
         return 1;
     }
@@ -166,11 +172,15 @@ static int host_read_stdin(unsigned char *byte) {
 #define SPIKE_DTB_PATH "examples/linux_kernel/build/phase0/virt4m.dtb"
 #endif
 
+#ifndef SPIKE_PROGRESS_STEPS
 #ifdef SPIKE_HOST
 #define SPIKE_PROGRESS_STEPS 10000000u
 #else
 #define SPIKE_PROGRESS_STEPS 10000u
 #endif
+#endif
+/* Zero disables periodic "spike: guest steps=" reports. */
+static unsigned int spike_progress_steps = SPIKE_PROGRESS_STEPS;
 #define SPIKE_INPUT_POLL_STEPS 100000u
 
 #define RAM_BASE 0x80000000u
@@ -1426,7 +1436,7 @@ static __attribute__((noinline)) void log_progress(unsigned int cur_pc) {
  * non-zero instruction limit is reached. A zero limit means interactive mode
  * and deliberately has no idle-shell timeout. */
 static unsigned int run_guest(unsigned int max_steps) {
-    unsigned int next_progress = SPIKE_PROGRESS_STEPS;
+    unsigned int next_progress = spike_progress_steps;
     unsigned int cur_pc = pc;
     guest_steps = 0u;
     batch_size = 0u;
@@ -1437,9 +1447,9 @@ static unsigned int run_guest(unsigned int max_steps) {
             unsigned int pending;
             uart_update();
             sync_counters();
-            if (guest_steps == next_progress) {
+            if (spike_progress_steps && guest_steps == next_progress) {
                 log_progress(cur_pc);
-                next_progress += SPIKE_PROGRESS_STEPS;
+                next_progress += spike_progress_steps;
                 if (next_progress < guest_steps)
                     next_progress = 0xffffffffu;
             }
@@ -1461,7 +1471,8 @@ static unsigned int run_guest(unsigned int max_steps) {
                 }
             }
             {
-                unsigned int limit = next_progress;
+                unsigned int limit = spike_progress_steps ? next_progress
+                                                          : 0xffffffffu;
                 if (uart_input_armed &&
                     SPIKE_INPUT_POLL_STEPS < limit - guest_steps)
                     limit = guest_steps + SPIKE_INPUT_POLL_STEPS;
@@ -1802,6 +1813,12 @@ int main(int argc, char **argv) {
                       strcmp(argv[argi], "--max-insn") == 0) &&
                      argi + 1 < argc)
                 max_steps = (unsigned int)strtoul(argv[++argi], NULL, 0);
+            else if (strcmp(argv[argi], "--progress-steps") == 0 &&
+                     argi + 1 < argc)
+                spike_progress_steps =
+                    (unsigned int)strtoul(argv[++argi], NULL, 0);
+            else if (strcmp(argv[argi], "--no-progress") == 0)
+                spike_progress_steps = 0u;
             else if (strcmp(argv[argi], "--interactive") == 0)
                 ;
             else if (argv[argi][0] != '-')
@@ -1823,6 +1840,12 @@ int main(int argc, char **argv) {
                       strcmp(argv[argi], "--max-insn") == 0) &&
                      argi + 1 < argc)
                 max_steps = (unsigned int)strtoul(argv[++argi], NULL, 0);
+            else if (strcmp(argv[argi], "--progress-steps") == 0 &&
+                     argi + 1 < argc)
+                spike_progress_steps =
+                    (unsigned int)strtoul(argv[++argi], NULL, 0);
+            else if (strcmp(argv[argi], "--no-progress") == 0)
+                spike_progress_steps = 0u;
             else if (strcmp(argv[argi], "--interactive") == 0)
                 ;
             else if (argv[argi][0] != '-')
@@ -1839,9 +1862,9 @@ int main(int argc, char **argv) {
     } else {
         fprintf(stderr,
                 "usage: %s kernel.bin dtb [--interactive] [--input FILE] "
-                "[--max-steps N]\n"
+                "[--max-steps N] [--progress-steps N | --no-progress]\n"
                 "       %s --hex input.hex [--interactive] [--input FILE] "
-                "[--max-steps N]\n",
+                "[--max-steps N] [--progress-steps N | --no-progress]\n",
                 argv[0], argv[0]);
         return 2;
     }
@@ -1880,16 +1903,46 @@ int main(int argc, char **argv) {
 usage:
     fprintf(stderr,
             "usage: %s kernel.bin dtb [--interactive] [--input FILE] "
-            "[--max-steps N]\n"
+            "[--max-steps N] [--progress-steps N | --no-progress]\n"
             "       %s --hex input.hex [--interactive] [--input FILE] "
-            "[--max-steps N]\n"
+            "[--max-steps N] [--progress-steps N | --no-progress]\n"
+            "       --progress-steps N reports guest steps every N instructions "
+            "(0 disables); --no-progress disables reports\n"
             "       --input - reads console bytes from stdin; without it, "
             "stdin is interactive\n",
             argv[0], argv[0]);
     return 2;
 }
 #else
+#if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+static int spike_streq(const char *a, const char *b) {
+    while (*a && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+static unsigned int spike_parse_uint(const char *s) {
+    unsigned int value = 0u;
+    while (*s >= '0' && *s <= '9') {
+        value = value * 10u + (unsigned int)(*s - '0');
+        ++s;
+    }
+    return value;
+}
+
+int main_(int argc, char **argv) {
+    int argi;
+    for (argi = 1; argi < argc; ++argi) {
+        if (spike_streq(argv[argi], "--progress-steps") && argi + 1 < argc)
+            spike_progress_steps = spike_parse_uint(argv[++argi]);
+        else if (spike_streq(argv[argi], "--no-progress"))
+            spike_progress_steps = 0u;
+    }
+#else
 int main_(void) {
+#endif
     unsigned int steps;
     reset_cpu();
 #if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS

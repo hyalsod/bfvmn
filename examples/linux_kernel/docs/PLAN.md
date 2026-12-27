@@ -11,9 +11,9 @@ the bfvmn toolchain. It is updated when the chosen route changes.
 The target is the real Linux kernel, not a Linux-ABI replacement. The current
 machine model is a single-hart RV32IMA core with M/S/U privilege, Zicsr,
 CLINT, PLIC and an 8250 UART, running a nommu RV32 Linux 6.12 kernel with a
-built-in initramfs. The reference model is
-[`sim/rv32sim.c`](../sim/rv32sim.c); it boots the image to an interactive
-BusyBox ash shell.
+built-in initramfs. The machine model is implemented by
+[`sim/spike_rv32sim.c`](../sim/spike_rv32sim.c); its native host build boots
+the image to an interactive BusyBox ash shell.
 
 The Brainfuck target has these constraints:
 
@@ -48,7 +48,7 @@ implementation for validating kernel/DTB input and UART behavior.
 
 ### 1. Minimal BF-compatible simulator
 
-`../sim/spike_rv32sim.c` ports the reference model to the restricted C subset:
+`../sim/spike_rv32sim.c` implements the machine model in the restricted C subset:
 
 - guest RAM: 4 MiB at `0x80000000`, DTB at `0x80200000` (top minus 2 MiB);
 - without `--linux-syscalls`, kernel and DTB are read from the BF input
@@ -61,14 +61,17 @@ implementation for validating kernel/DTB input and UART behavior.
   repository root) and loads them with `openat`/`read`, capped at 4096
   bytes per read by the syscall transport;
 - load progress and periodic guest progress lines use the `spike:` prefix
-  on the BF output stream;
+  on the BF output stream; `--progress-steps N` and `--no-progress` control
+  the periodic guest reports in host runs and, after `--`, in BF runs;
 - UART THR writes call `vm_putbyte`, so guest console output is BF stdout;
 - host and BF builds arm UART input after ash writes the first `# ` prompt,
   preventing `/init` setup from consuming command bytes; the host build polls
   terminal input while the BF build receives bytes through the syscall
   transport;
-- the initramfs starts `/bin/sh -i`, and the native smoke test sends `pwd` and
-  `true` through the emulated console;
+- the initramfs starts `/bin/sh -i`; BusyBox is built with
+  `CONFIG_FEATURE_SH_NOFORK` and enabled applets are marked NOFORK, so commands
+  such as `ls`, `uname` and `whoami` run in-process; the native smoke test
+  sends `pwd` and `true` through the emulated console;
 - 64-bit CLINT/mcycle state is represented as pairs of 32-bit words;
 - the default execution has no guest-instruction timeout and returns when the
   guest writes the structured exit mailbox; an explicit `--max-steps` value
@@ -153,8 +156,7 @@ the traps and interrupts needed for the guest to boot.
 
 ## Files
 
-- [`../sim/rv32sim.c`](../sim/rv32sim.c): native reference model;
-- [`../sim/spike_rv32sim.c`](../sim/spike_rv32sim.c): BF-compatible simulator;
+- [`../sim/spike_rv32sim.c`](../sim/spike_rv32sim.c): native and BF-compatible simulator;
 - [`SPIKE.md`](SPIKE.md) gives native milestones and BF timings.
 - [`reports/sim_bf_spike.txt`](reports/sim_bf_spike.txt): spike measurements;
 - [`../scripts/tools/make_spike_input.py`](../scripts/tools/make_spike_input.py):

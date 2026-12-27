@@ -11,7 +11,8 @@ DTB and console model before compiling the same source to Brainfuck.
 The host build uses `fread` for the kernel and DTB. With no `--input` option,
 the simulator connects its emulated UART to the host terminal. The terminal is
 put into byte mode so ash receives command bytes and remains responsible for
-echoing and line editing:
+echoing and line editing. On Windows, Backspace (`0x08`) is translated to DEL
+(`0x7f`) to match the guest tty's default `VERASE`:
 
 ```bash
 gcc -O2 -Wall -Wextra -DSPIKE_HOST \
@@ -23,16 +24,21 @@ gcc -O2 -Wall -Wextra -DSPIKE_HOST \
   --interactive
 ```
 
-`spike_rv32sim` uses the 4 MiB `virt4m.dtb`. The 128 MiB reference model uses
-`sim/virt.dtb` instead. A scripted console can be supplied with
-`--input FILE`. Bytes from that file, or from the terminal, are held until the
-simulator observes BusyBox ash writing its first `# ` prompt. The native
-output then contains the `Run /init as init process` line, the ash banner, the
-command echoes and the `/` result from `pwd`.
+`spike_rv32sim` uses the 4 MiB `virt4m.dtb`. A scripted console can be
+supplied with `--input FILE`. Bytes from that file, or from the terminal, are
+held until the simulator observes BusyBox ash writing its first `# ` prompt.
+The native output then contains the `Run /init as init process` line, the ash
+banner, the command echoes and the `/` result from `pwd`.
 
 The default run has no instruction timeout. It returns after the guest writes
 the structured exit mailbox. Use `--max-steps N` for a diagnostic limit. A
 value of zero keeps the default unlimited behavior.
+
+`spike: guest steps=...` lines are printed every `SPIKE_PROGRESS_STEPS` guest
+instructions (10,000,000 for the host build, 10,000 for the BF build).
+`--progress-steps N` sets the interval, and `--no-progress` (or
+`--progress-steps 0`) disables the periodic lines. Load and final stop reports
+are unchanged.
 
 The current `virt4m.dtb` maps the test device at `0x00100000`. Linux syscon
 poweroff writes `0x5555` at offset 0 and reboot writes `0x7777` at the same
@@ -56,10 +62,6 @@ state. The BF build emits the same fields on its `spike: stopped` line.
 `reason=instruction limit`. A kernel without `CONFIG_BFVMN_SPIKE_EXIT` does
 not generate the panic mailbox write.
 
-The reference simulator has the same prompt-gated input behavior. Run its
-wrapper with `bash examples/linux_kernel/scripts/test/test_sim.sh` when the
-128 MiB image is available.
-
 The complete native smoke test for this simulator is:
 
 ```bash
@@ -71,10 +73,13 @@ It compiles with `-DSPIKE_HOST`, boots the shell image, checks `pwd` and
 the mailbox value that ends the test without a timeout. The poweroff and
 reboot variants are available as `test_spike_poweroff.sh` and
 `test_spike_reboot.sh`. Their inputs use `exec poweroff -f` and
-`exec reboot -f` because this nommu kernel shares memory between a forked
-child and its parent; `-f` makes BusyBox call the reboot syscall directly so
-the syscon driver performs the mailbox write. All four wrappers run the
-simulator under `timeout` so a broken exit path fails instead of hanging.
+`exec reboot -f`: this nommu kernel shares memory between a forked child and
+its parent, and BusyBox applets are built NOFORK so they run in-process. The
+build also patches `halt.c` to call the reboot syscall directly because PID 1
+is the shell instead of BusyBox init, so `poweroff` and `reboot` work with or
+without `-f`, and the syscon driver performs the mailbox write. All three
+wrappers run the simulator under `timeout` so a broken exit path fails instead
+of hanging.
 
 ## BF compilation
 
@@ -98,6 +103,10 @@ build/bfr.exe --linux-syscalls --jit --no-cache --quiet \
   examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
 ```
 
+Pass the progress options to the BF build as guest arguments after `--`, for
+example `... spike_rv32sim_linux.bfc -- --no-progress` or
+`-- --progress-steps 1000000`.
+
 This milestone performs the `.bfc` compilation as the BF-side check. It does
 not use BF execution as a shell validation. Native execution remains the
 acceptance test for the prompt, `pwd` and `true` path.
@@ -107,7 +116,9 @@ acceptance test for the prompt, `pwd` and `true` path.
 The host-only invocation accepts either `kernel.bin dtb` or `--hex input.hex`.
 `--input FILE` supplies scripted console bytes. Omitting it uses the host
 terminal. `--max-steps N` is an optional diagnostic limit and is unlimited by
-default. The BF build reads the kernel and DTB from the paths selected by
+default. `--progress-steps N` and `--no-progress` control the periodic guest
+progress reports; the BF build accepts the same two options as guest arguments
+after `--`. The BF build reads the kernel and DTB from the paths selected by
 `SPIKE_KERNEL_PATH` and `SPIKE_DTB_PATH`, then reads console bytes from the
 Linux syscall transport. The simulator marks fd 0 as non-blocking; the runner
 returns `-EAGAIN` when host stdin has no data, so both `--input FILE` and an
@@ -118,6 +129,8 @@ configurations. If it is disabled, a panic mailbox write is not generated.
 
 The model implements RV32IMA, M/U traps, CLINT, PLIC and the 8250 UART needed
 by this nommu image. It does not implement compressed instructions, floating
-point execution, an MMU, SMP, storage or networking. The native smoke test
-uses ash built-ins. Commands that fork or exec another flat binary require
-separate validation.
+point execution, an MMU, SMP, storage or networking. BusyBox is built with
+`CONFIG_FEATURE_SH_NOFORK` and marks its enabled applets NOFORK, so commands
+such as `ls`, `uname`, `whoami`, `echo`, `cat` and `sleep` run in the shell
+process without forking. External binaries that require fork/exec are not
+supported on this nommu kernel.

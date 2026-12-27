@@ -9,7 +9,9 @@ Brainfuck 前检查内核、DTB 和 console 模型。
 ## 原生 shell 运行
 
 宿主构建使用 `fread` 读取内核和 DTB。不提供 `--input` 时，模拟器会把模拟
-UART 连接到宿主终端。终端会切换到逐字节模式，由 ash 负责回显和行编辑：
+UART 连接到宿主终端。终端会切换到逐字节模式，由 ash 负责回显和行编辑。在
+Windows 上，Backspace（`0x08`）会转换为 DEL（`0x7f`），以匹配 guest tty 的
+默认 `VERASE`：
 
 ```bash
 gcc -O2 -Wall -Wextra -DSPIKE_HOST \
@@ -21,13 +23,18 @@ gcc -O2 -Wall -Wextra -DSPIKE_HOST \
   --interactive
 ```
 
-`spike_rv32sim` 使用 4 MiB 的 `virt4m.dtb`。128 MiB 参考模型使用
-`sim/virt.dtb`。可以用 `--input FILE` 提供脚本输入。脚本或终端输入都会等到
-模拟器看到 BusyBox ash 写出第一个 `# ` 提示符后才发送。原生输出随后包含
-`Run /init as init process`、ash banner、命令回显以及 `pwd` 输出的 `/`。
+`spike_rv32sim` 使用 4 MiB 的 `virt4m.dtb`。可以用 `--input FILE` 提供脚本
+输入。脚本或终端输入都会等到模拟器看到 BusyBox ash 写出第一个 `# ` 提示符后
+才发送。原生输出随后包含 `Run /init as init process`、ash banner、命令回显
+以及 `pwd` 输出的 `/`。
 
 默认运行没有指令超时。guest 写入结构化退出 mailbox 后模拟器返回。需要诊断
 限制时使用 `--max-steps N`，值为零保持默认的无限运行。
+
+`spike: guest steps=...` 行每隔 `SPIKE_PROGRESS_STEPS` 条 guest 指令输出一次
+（宿主构建为 10,000,000，BF 构建为 10,000）。`--progress-steps N` 设置间隔，
+`--no-progress`（或 `--progress-steps 0`）关闭周期输出；加载日志和最终停止
+报告不受影响。
 
 当前 `virt4m.dtb` 把测试设备映射在 `0x00100000`。Linux syscon 关机会在偏移
 0 写入 `0x5555`，重启会在同一偏移写入 `0x7777`。panic 通知器会在偏移 4
@@ -49,9 +56,6 @@ UART 输出仍然显示在 stdout，不会改变协议停止状态。BF 构建�
 `reason=instruction limit`。没有启用 `CONFIG_BFVMN_SPIKE_EXIT` 的内核不会生成
 panic mailbox 写入。
 
-参考模拟器采用相同的提示符同步输入逻辑。当 128 MiB 镜像可用时，可运行
-`bash examples/linux_kernel/scripts/test/test_sim.sh`。
-
 该模拟器的完整原生冒烟测试为：
 
 ```bash
@@ -62,8 +66,10 @@ bash examples/linux_kernel/scripts/test/test_spike.sh
 `exit`。PID 1 退出会调用 panic 通知器并写入 mailbox，测试在此结束，不依赖
 指令超时。`test_spike_poweroff.sh` 和 `test_spike_reboot.sh` 分别验证关机与
 重启写入，它们的输入使用 `exec poweroff -f` 和 `exec reboot -f`：该 nommu 内核
-中 fork 子进程与父进程共享内存，`-f` 让 BusyBox 直接调用 reboot 系统调用，由
-syscon 驱动完成 mailbox 写入。四个封装脚本都用 `timeout` 运行模拟器，退出路径
+中 fork 子进程与父进程共享内存，BusyBox applet 已构建为 NOFORK，因此都在 shell
+进程内执行。构建脚本还修改了 `halt.c`，让 `poweroff`/`reboot` 直接调用 reboot
+系统调用，因为 PID 1 是 shell 而不是 BusyBox init，所以带不带 `-f` 都能触发
+syscon 驱动完成 mailbox 写入。三个封装脚本都用 `timeout` 运行模拟器，退出路径
 失效时会失败而不是挂起。
 
 ## BF 编译
@@ -87,6 +93,10 @@ build/bfr.exe --linux-syscalls --jit --no-cache --quiet \
   examples/linux_kernel/build/phase0/spike_rv32sim_linux.bfc
 ```
 
+BF 构建通过 `--` 之后的客体参数接收相同的进度选项，例如
+`... spike_rv32sim_linux.bfc -- --no-progress` 或
+`-- --progress-steps 1000000`。
+
 本里程碑只执行 `.bfc` 编译作为 BF 侧检查，不用 BF 运行来验证 shell。提示符、
 `pwd` 和 `true` 路径的验收使用原生运行。
 
@@ -94,7 +104,9 @@ build/bfr.exe --linux-syscalls --jit --no-cache --quiet \
 
 宿主程序接受 `kernel.bin dtb` 或 `--hex input.hex`。`--input FILE` 提供脚本
 console 字节，省略它时使用宿主终端。`--max-steps N` 是可选的诊断限制，默认
-无限运行。BF 构建从 `SPIKE_KERNEL_PATH` 和 `SPIKE_DTB_PATH` 指定的路径加载
+无限运行。`--progress-steps N` 和 `--no-progress` 控制周期 guest 进度报告；
+BF 构建通过 `--` 之后的客体参数接收这两个选项。BF 构建从
+`SPIKE_KERNEL_PATH` 和 `SPIKE_DTB_PATH` 指定的路径加载
 内核和 DTB，再从 Linux syscall transport 读取 console 字节。模拟器把 fd 0 设为
 非阻塞模式；宿主标准输入没有数据时运行器返回 `-EAGAIN`，因此 `--input FILE`
 和交互式宿主标准输入都可以使用。
@@ -103,5 +115,7 @@ console 和 simulator 内核配置都打开了 `CONFIG_BFVMN_SPIKE_EXIT`。关�
 时内核不会生成 panic mailbox 写入。
 
 模型实现了该 nommu 镜像需要的 RV32IMA、M/U trap、CLINT、PLIC 和 8250 UART。
-它不实现压缩指令、浮点执行、MMU、SMP、存储或网络。原生冒烟测试使用 ash
-内建命令，需要 fork 或 exec 另一个 flat 二进制的命令仍需单独验证。
+它不实现压缩指令、浮点执行、MMU、SMP、存储或网络。BusyBox 启用了
+`CONFIG_FEATURE_SH_NOFORK` 并把启用的 applet 标记为 NOFORK，因此 `ls`、
+`uname`、`whoami`、`echo`、`cat`、`sleep` 等命令都在 shell 进程内执行，不
+创建子进程。需要 fork/exec 的外部二进制在当前 nommu 内核上不受支持。

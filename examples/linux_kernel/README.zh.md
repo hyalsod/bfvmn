@@ -4,19 +4,22 @@
 
 本目录记录把真实 Linux 内核运行在 bfvmn 上的预研与接入工作。它先把 Linux 6.12
 裁剪成 32 位 `!MMU` M 模式镜像，构建一个极小的软浮点 busybox 用户态，再用一个
-小型 RV32IMA 参考机器模型启动它。
+小型 RV32IMA 机器模型启动它。
 
 直接把整个内核降低为 Brainfuck 目前技术上难以做到：4 MiB 镜像会生成很大的
 原生/BF 程序（约 19.0 MB 的 `.bfc`、61.6 亿条 BF 命令），优化器内存、运行时间以及
 缺失的 trap/中断/特权级/用户态语义都阻碍完整启动。目前最可行的方案是使用
 编译到 BF 的 RV32IMA 模拟器
 （[`sim/spike_rv32sim.c`](sim/spike_rv32sim.c)），由它在 BF 目标上解释执行内核
-镜像；原生参考模型仍是正确性基准。
+镜像；同一模拟器的原生宿主构建用于在编译到 Brainfuck 前验证内核、DTB 和
+console 模型。
 
 initramfs 会把 BusyBox `ash` 作为 PID 1 启动。spike 模拟器把模拟的 8250
 console 连接到宿主终端，看到第一个提示符后即可输入命令，也支持短脚本文件。
-默认运行会在 guest 写入结构化的 panic、关机、重启或 halt 事件时结束。当前
-冒烟测试使用 `pwd` 和 `true` 这两个 ash 内建命令，然后退出 shell：
+BusyBox 启用了 `CONFIG_FEATURE_SH_NOFORK` 并把启用的 applet 标记为 NOFORK，
+因此 `ls`、`uname`、`whoami`、`echo`、`cat`、`sleep` 等命令都在 shell 进程内
+执行，不创建子进程。默认运行会在 guest 写入结构化的 panic、关机、重启或 halt
+事件时结束。当前冒烟测试运行 `pwd` 和 `true` applet，然后退出 shell：
 
 ```
 Run /init as init process
@@ -31,20 +34,13 @@ exit
 
 以下命令都在仓库根目录执行。预构建的内核镜像和 DTB 位于
 `examples/linux_kernel/build/phase0/vmlinux.sim.bin` 和
-`examples/linux_kernel/build/phase0/virt4m.dtb`；参考模拟器使用
-`examples/linux_kernel/sim/virt.dtb`。如果这些文件不存在，请先用
+`examples/linux_kernel/build/phase0/virt4m.dtb`。如果这些文件不存在，请先用
 [构建流程（WSL）](#构建流程wsl) 中的脚本重新生成。
 
-### 1. 原生参考模拟器（快速）
+### 1. 原生 spike 模拟器（快速）
 
-这是正确性参考，约一秒即可启动内核：
-
-```bash
-bash examples/linux_kernel/scripts/test/test_sim.sh
-```
-
-spike 模拟器有单独的原生冒烟测试。它使用 4 MiB DTB，检查 ash 提示符、`pwd`
-和 `true`，然后等待 PID 1 退出所产生的内核 panic：
+宿主构建约一秒即可启动内核。它使用 4 MiB DTB，检查 ash 提示符、`pwd` 和
+`true`，然后等待 PID 1 退出所产生的内核 panic：
 
 ```bash
 bash examples/linux_kernel/scripts/test/test_spike.sh
@@ -53,14 +49,17 @@ bash examples/linux_kernel/scripts/test/test_spike.sh
 也可以直接编译并运行：
 
 ```bash
-gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
-/tmp/rv32sim examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-  examples/linux_kernel/sim/virt.dtb --max-insn 60000000 \
+gcc -O2 -Wall -Wextra -DSPIKE_HOST \
+  examples/linux_kernel/sim/spike_rv32sim.c -o /tmp/spike_rv32sim_host
+/tmp/spike_rv32sim_host examples/linux_kernel/build/phase0/vmlinux.sim.bin \
+  examples/linux_kernel/build/phase0/virt4m.dtb \
   --input examples/linux_kernel/scripts/test/shell.input
 ```
 
-要让 spike 模拟器连接实时终端，请使用 `-DSPIKE_HOST` 构建并省略
-`--input`。可选的 `--max-steps N` 只用于诊断限制，默认无限运行。
+要让模拟器连接实时终端，请省略 `--input`。可选的 `--max-steps N` 只用于
+诊断限制，默认无限运行。`--progress-steps N` 设置 `spike: guest steps=...`
+的输出间隔，`--no-progress` 关闭这些输出；BF 构建通过 `--` 之后的客体参数
+接收这两个选项。
 
 ### spike 结构化退出协议
 
@@ -74,15 +73,13 @@ UART 文本继续显示为日志，不会改变协议停止状态。console 和 
 配置都会打开 `CONFIG_BFVMN_SPIKE_EXIT`，panic 通知器只执行一次 32 位写入，
 不依赖 UART 输出或用户进程。
 
-参考模型使用 128 MiB 的 `virt.dtb`。它会等到 ash 第一个提示符出现后再发送输入
-文件，然后在 shell 保持交互状态时停止。封装脚本检查 shell banner、两个命令及
-`/` 输出。
-
 `test_spike_poweroff.sh` 和 `test_spike_reboot.sh` 验证 syscon mailbox 值。由于
-该 nommu 内核中 fork 出的子进程与父进程共享内存，输入脚本使用
-`exec poweroff -f` 和 `exec reboot -f`，让 applet 直接在 PID 1 中运行并调用
-reboot 系统调用。不带 `-f` 时 BusyBox 只会向 PID 1 发信号，得到的是 panic 而不是
-syscon 写入。
+该 nommu 内核中 fork 出的子进程与父进程共享内存，BusyBox 启用了
+`CONFIG_FEATURE_SH_NOFORK` 并把启用的 applet 标记为 NOFORK，使 shell 在自身
+进程内运行它们。构建脚本还会修改 `halt.c`，让 `poweroff`/`reboot` 直接调用
+`reboot()`，因为 PID 1 是 shell 而不是 BusyBox init，所以带不带 `-f` 都能
+关机或重启。输入脚本使用 `exec poweroff -f` 和 `exec reboot -f`，让 applet
+替换 PID 1。
 
 ### 2. BF 编译的 spike 模拟器（当前可行的 BF 路线）
 
@@ -104,8 +101,27 @@ build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 \
 ```
 
 `--linux-syscalls` 让模拟器直接打开并读取内核和 DTB 文件，`spike:` 进度日志
-会显示文件加载和 guest 执行进度。本里程碑只要求源程序成功编译为 `.bfc`，交互
-输入路径的 BF 运行测量留到后续工作。
+会显示文件加载和 guest 执行进度。由于模拟器按当前工作目录解析内核和 DTB 路径，
+所有命令都需要在仓库根目录执行。
+
+在当前内核镜像、Windows 宿主和冷 JIT（`--jit --no-cache`，默认每 10,000 条
+指令输出一次进度）条件下，使用包含 `uname` 和 `exit` 的输入文件实测：
+
+| 事件 | 进程启动后耗时 | guest 指令数 |
+|---|---:|---:|
+| bfr 解析与优化 | 17.71s | - |
+| 通过 Linux syscall 加载内核和 DTB | 20.60s | - |
+| 内核第一条消息（`Linux version ...`） | 24.29s | 约 0.43M |
+| shell 提示符 `# ` | 220.61s | 22.45M |
+| `uname` 输出 `Linux` | 221.13s | 该命令约 20k |
+| panic 并停止模拟器 | 221.46s | 22.53M |
+
+本次运行执行了 `592,868,410,074,709,343` 条 BF 步骤，`run_seconds=203.68s`，
+生成 `752` 个 JIT region 和 `8,379,049` 字节机器码；端到端 wall time 为
+`221.47s`。guest 执行阶段平均约 11.2 万条 guest 指令/秒（约 8.9 µs/条），
+另有约 20.6s 启动开销（bfr 解析 17.7s，内核/DTB 加载 2.8s）。`uname` 命令从
+回显输入到输出约 0.27s，从提示符到输出约 0.52s。相同输入在原生宿主模拟器中
+约需 0.13-0.19s。
 
 ## 目录结构
 
@@ -122,9 +138,7 @@ build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 \
 | [`scripts/tools/`](scripts/tools) | ELF/flat/输入辅助工具与 `libgcc_min.c` |
 | [`scripts/experimental/`](scripts/experimental) | 直接内核降低与 stage2 试跑脚本（非当前路线） |
 | [`scripts/test/`](scripts/test) | 模拟器与 QEMU 验证脚本 |
-| [`sim/rv32sim.c`](sim/rv32sim.c) | 带 CLINT、PLIC 和 8250 UART 的 RV32IMA 参考模拟器 |
-| [`sim/spike_rv32sim.c`](sim/spike_rv32sim.c) | 面向 BF 编译路径的 freestanding 模拟器 |
-| [`sim/virt.dtb`](sim/virt.dtb) | 内核读取的 QEMU `virt` 设备树 |
+| [`sim/spike_rv32sim.c`](sim/spike_rv32sim.c) | 原生与 BF 编译路径共用的 freestanding 模拟器 |
 | [`build/`](build) | 生成的镜像、`.bfc` 与缓存（已 gitignore） |
 
 ## 内核裁剪
@@ -145,11 +159,11 @@ build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 \
 | --- | ---: | ---: | ---: | --- |
 | `min` | 731,612 | 182,888 | 48,250 | 无 console/printk |
 | `console` | 917,268 | 229,302 | 60,559 | 8250 console、TTY、flat 加载器 |
-| `sim` 镜像 | 1,316,284 原始字节 | - | - | `vmlinux.sim.bin`，包含 220,160 字节 initramfs |
+| `sim` 镜像 | 1,324,540 原始字节 | - | - | `vmlinux.sim.bin`，包含 225,280 字节 initramfs |
 
 最终的 `vmlinux.sim.bin` 比 console 代码更大，是因为内嵌了 busybox rootfs
-（`217,788` 字节的 flat busybox 加 `/init` 和设备节点）。在 console 配置中，
-内核代码与 initramfs 是分开的构建输入。
+（`221,884` 字节的 flat busybox 加 `/init`、`/etc/passwd` 和设备节点）。在
+console 配置中，内核代码与 initramfs 是分开的构建输入。
 
 ## nommu flat 加载器补丁
 
@@ -178,51 +192,18 @@ musl.cc 交叉编译器默认是带 C 扩展的 `ilp32d`。由于最小内核没
    满足链接的无操作浮点/long double 占位函数；shell 路径不会执行浮点运算。
 3. busybox 启用 `CONFIG_ASH=y`、`CONFIG_BASH_IS_ASH=y`、
    `CONFIG_FEATURE_SH_STANDALONE=y`、`CONFIG_FEATURE_PREFER_APPLETS=y`、
-   `CONFIG_BUSYBOX_EXEC_PATH="/bin/busybox"`（系统没有 `/proc`），并只
-   保留少量 applet（`pwd`、`true`、`false`、`uname`、`echo`、`printf`、`cat`、
-   `ls` 等）。
+   `CONFIG_FEATURE_SH_NOFORK=y`、`CONFIG_BUSYBOX_EXEC_PATH="/bin/busybox"`
+   （系统没有 `/proc`），并只保留少量 applet（`pwd`、`true`、`false`、
+   `uname`、`whoami`、`echo`、`printf`、`cat`、`ls`、`sleep` 等）。构建脚本
+   会把 `cat`、`ls`、`sleep`、`poweroff`、`reboot` 的 `//applet:` 行改为
+   NOFORK，使 shell 在这个 nommu 内核上不创建子进程，并修改 `halt.c` 直接调用
+   `reboot()`，因为 PID 1 是 ash 而不是 BusyBox init。
 4. 静态 PIE 使用 `-static -pie` 而不是 `-static-pie` 链接：工具链的
    `-static-pie` 会链接到 `libc.so` 并留下未解析的 `R_RISCV_JUMP_SLOT`；
    `-static -pie` 链接静态库，只产生 `R_RISCV_RELATIVE` 重定位。
 5. `/init` 内容为 `exec /bin/sh -i`。`/bin/sh` 是 BusyBox ash applet，shell
    继承内核 console 作为标准输入、输出和错误。原生冒烟测试会验证 `pwd` 和
-   `true`，然后退出 shell，让内核报告结束运行的 panic。
-
-## 参考模拟器
-
-[`sim/rv32sim.c`](sim/rv32sim.c) 模拟内核所需的机器：
-
-- `0x80000000` 起 128 MiB RAM；内核加载到 `0x80000000`，DTB 放在
-  `0x87e00000`，通过 `a1` 传入，hart ID 放在 `a0`；
-- RV32IMA + Zicsr，M/U 特权级，异常/中断、`mret`、`wfi`、`fence.i`、
-  LR/SC 与 AMO 指令；
-- `0x02000000` 的 CLINT，提供 `mtime`/`mtimecmp` 定时器中断；
-- `0x0c000000` 的 PLIC，支持两个 context，UART 中断源为 10；
-- `0x10000000` 的 8250 UART，建模 THRE/RX 中断，使 tty 输出也能工作，而不仅
-  仅轮询 console 输出。
-
-在 WSL/Linux 中编译运行：
-
-```bash
-gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
-/tmp/rv32sim examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-    examples/linux_kernel/sim/virt.dtb --max-insn 60000000 \
-    --input examples/linux_kernel/scripts/test/shell.input
-```
-
-或运行验证脚本：
-
-```bash
-bash examples/linux_kernel/scripts/test/test_sim.sh
-```
-
-脚本会编译模型、启动镜像并检查 ash banner、脚本命令和 `/` 输出。模拟器执行完
-指定的 `--max-insn` 条指令后退出，并在 stderr 打印一行停止统计。`--debug` 会把
-trap 切换打印到 stderr；`--input FILE` 会在第一个 `# ` 提示符之后向 UART 输入
-字节。
-
-`virt.dtb` 由 `qemu-system-riscv32 -M virt,dumpdtb=... -m 128M -smp 1`
-生成。内核从中解析内存、CLINT、PLIC、UART 和 CPU 节点。
+   `true` applet，然后退出 shell，让内核报告结束运行的 panic。
 
 ## 构建流程（WSL）
 
@@ -240,14 +221,21 @@ bash examples/linux_kernel/scripts/build/build_musl_soft.sh
 bash examples/linux_kernel/scripts/build/build_busybox.sh
 bash examples/linux_kernel/scripts/build/make_initramfs.sh /root/phase0/rootfs.cpio
 bash examples/linux_kernel/scripts/build/build_sim_kernel.sh
-bash examples/linux_kernel/scripts/test/test_sim.sh
+bash examples/linux_kernel/scripts/test/test_spike.sh
 ```
 
 `build_kernel.sh` 会把 `min`/`console` ELF 镜像留在
 `examples/linux_kernel/build/phase0/`。`build_sim_kernel.sh` 把
-`vmlinux.sim.bin` 复制到 `/root/phase0`；本地 `examples/linux_kernel/build/phase0/`
-下也有一份供 `test_sim.sh` 使用的副本。`test_bash_qemu.sh` 会构建外部 cpio
-并在 QEMU 下运行同一用户态作为对照。
+`vmlinux.sim.bin` 复制到 `/root/phase0`；`test_spike.sh` 使用
+`examples/linux_kernel/build/phase0/` 下的本地副本。`test_bash_qemu.sh` 会构建
+外部 cpio 并在 QEMU 下运行同一用户态作为对照。
+
+两个内核构建脚本都会设置 `KBUILD_BUILD_USER=kernel` 和
+`KBUILD_BUILD_HOST=bfvmn.hyalsod.com`，内核 Makefile 补丁设置
+`EXTRAVERSION=-bfvmn`。配置启用 `CONFIG_LOCALVERSION_AUTO=y`；由于内核源码树
+不是 git 仓库，构建脚本读取父仓库 12 位提交号，并以 `LOCALVERSION`
+（`-g<commit>`）传入。最终 release 字符串为 `6.12.0-bfvmn-g<commit>`，例如
+`6.12.0-bfvmn-g46eecb048b17`。
 
 ## 已知限制与后续步骤
 
@@ -256,9 +244,11 @@ bash examples/linux_kernel/scripts/test/test_sim.sh
   仍是完整启动的阻碍。相关实验脚本保留在
   [`scripts/experimental/`](scripts/experimental)；当前最可行的路线是编译到
   BF 的 spike 模拟器。
-- 参考模拟器有意只实现 32 位指令和软浮点，不包含压缩指令和 F/D 浮点运算。
-- 原生冒烟测试覆盖不创建第二个进程的 ash 内建命令。需要 fork 或 exec 另一个
-  flat 二进制的命令仍需在当前 nommu 内核上单独验证。
+- 模拟器只实现 32 位指令和软浮点，不包含压缩指令和 F/D 浮点运算。
+- shell 通过 `CONFIG_FEATURE_SH_NOFORK` 在自身进程内运行启用的 BusyBox applet
+  （`ls`、`uname`、`whoami`、`echo`、`cat`、`sleep` 等），不创建第二个进程。
+  `sleep`、`cat` 这类长时间运行的 applet 会阻塞 shell；需要 fork/exec 的任意
+  外部二进制在当前 nommu 内核上不受支持。
 - long double 以及单/双精度浮点 libgcc 助手都是占位实现，不能被执行；它们
   只用于满足 musl printf/strtod 代码的静态链接。
 - 没有 MMU、SMP、块层、网络栈和通用驱动支持；定时器模型按指令数确定性

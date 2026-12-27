@@ -4,8 +4,8 @@
 
 This directory contains the bring-up work for running a real Linux kernel on
 the bfvmn stack. It shrinks Linux 6.12 to a 32-bit `!MMU` M-mode image, builds
-a tiny soft-float busybox userland, and boots the image on a small reference
-RV32IMA machine model.
+a tiny soft-float busybox userland, and boots the image on a small RV32IMA
+machine model.
 
 Directly lowering the whole kernel to Brainfuck is currently not practical:
 the 4 MiB image produces a large native/BF program (about 19.0 MB `.bfc` and
@@ -13,15 +13,17 @@ the 4 MiB image produces a large native/BF program (about 19.0 MB `.bfc` and
 trap/interrupt/privilege/userland semantics prevent a full boot. The most
 feasible route at present is the BF-compiled RV32IMA simulator
 ([`sim/spike_rv32sim.c`](sim/spike_rv32sim.c)), which interprets the kernel
-image on the BF target. The native reference model remains the correctness
-oracle.
+image on the BF target. The native host build of the same simulator is used to
+validate the kernel, DTB and console model before compiling to Brainfuck.
 
 The initramfs starts BusyBox `ash` as PID 1. The spike simulator connects the
 emulated 8250 console to the host terminal, so commands can be entered after
-the first prompt. A short input file is also supported. The default run ends
-when the guest writes a structured panic, poweroff, reboot or halt event. A
-small smoke test uses the `pwd` and `true` ash built-ins and then exits the
-shell:
+the first prompt. A short input file is also supported. BusyBox is built with
+`CONFIG_FEATURE_SH_NOFORK` and marks the enabled applets NOFORK, so commands
+such as `ls`, `uname`, `whoami`, `echo`, `cat` and `sleep` run inside the shell
+process without forking. The default run ends when the guest writes a
+structured panic, poweroff, reboot or halt event. A small smoke test runs the
+`pwd` and `true` applets and then exits the shell:
 
 ```
 Run /init as init process
@@ -36,19 +38,12 @@ exit
 
 Run all commands from the repository root. The prebuilt kernel image and DTB
 are expected at `examples/linux_kernel/build/phase0/vmlinux.sim.bin` and
-`examples/linux_kernel/build/phase0/virt4m.dtb`; the reference simulator uses
-`examples/linux_kernel/sim/virt.dtb`. If these files are missing, rebuild
-them with the scripts in [Build pipeline](#build-pipeline-wsl).
+`examples/linux_kernel/build/phase0/virt4m.dtb`. If these files are missing,
+rebuild them with the scripts in [Build pipeline](#build-pipeline-wsl).
 
-### 1. Native reference simulator (fast)
+### 1. Native spike simulator (fast)
 
-This is the correctness reference and boots the kernel in about one second:
-
-```bash
-bash examples/linux_kernel/scripts/test/test_sim.sh
-```
-
-The spike simulator has a separate native smoke test. It uses the 4 MiB DTB,
+The host build boots the kernel in about one second. It uses the 4 MiB DTB,
 checks the ash prompt, `pwd` and `true`, then waits for the kernel panic caused
 by PID 1 exiting:
 
@@ -59,15 +54,18 @@ bash examples/linux_kernel/scripts/test/test_spike.sh
 Or compile and run it directly:
 
 ```bash
-gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
-/tmp/rv32sim examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-  examples/linux_kernel/sim/virt.dtb --max-insn 60000000 \
+gcc -O2 -Wall -Wextra -DSPIKE_HOST \
+  examples/linux_kernel/sim/spike_rv32sim.c -o /tmp/spike_rv32sim_host
+/tmp/spike_rv32sim_host examples/linux_kernel/build/phase0/vmlinux.sim.bin \
+  examples/linux_kernel/build/phase0/virt4m.dtb \
   --input examples/linux_kernel/scripts/test/shell.input
 ```
 
-To run the spike simulator with a live terminal, build it with `-DSPIKE_HOST`
-and omit `--input`. The optional `--max-steps N` argument is a diagnostic
-limit. It is unlimited by default.
+To run the simulator with a live terminal, omit `--input`. The optional
+`--max-steps N` argument is a diagnostic limit. It is unlimited by default.
+`--progress-steps N` sets the interval of `spike: guest steps=...` reports and
+`--no-progress` disables them; in the BF build pass these options after `--` as
+guest arguments.
 
 ### Structured spike exit protocol
 
@@ -83,16 +81,14 @@ The console and simulator kernel configurations enable `CONFIG_BFVMN_SPIKE_EXIT`
 and the panic notifier performs one 32-bit write without depending on UART
 output or a user process.
 
-The reference model uses the 128 MiB `virt.dtb`. It waits for the first ash
-prompt before delivering the input file, then stops while the shell remains
-interactive. The wrapper checks the shell banner, both commands and the `/`
-result.
-
 `test_spike_poweroff.sh` and `test_spike_reboot.sh` verify the syscon mailbox
 values. Because this nommu kernel shares memory between a forked child and its
-parent, the input scripts use `exec poweroff -f` and `exec reboot -f` so the
-applet runs in PID 1 and invokes the reboot syscall directly. Without `-f`,
-BusyBox only signals PID 1, which produces a panic rather than a syscon write.
+parent, BusyBox is built with `CONFIG_FEATURE_SH_NOFORK` and its enabled
+applets are marked NOFORK, so the shell runs them in-process. The build script
+also patches `halt.c` to call `reboot()` directly because PID 1 is the shell,
+not BusyBox init; `poweroff` and `reboot` therefore work with or without `-f`.
+The input scripts use `exec poweroff -f` and `exec reboot -f` so the applet
+replaces PID 1.
 
 ### 2. BF-compiled spike simulator (current feasible BF route)
 
@@ -114,9 +110,31 @@ build/bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 \
 ```
 
 `--linux-syscalls` makes the simulator open and read the kernel/DTB files
-directly; `spike:` progress lines show file loading and guest execution. This
-milestone only requires that the source compiles to `.bfc`. BF execution of
-the interactive input path is left for a later runtime measurement.
+directly; `spike:` progress lines show file loading and guest execution. Run
+the commands from the repository root because the simulator resolves the
+kernel and DTB paths relative to the current directory.
+
+With the current kernel image and a cold JIT run (`--jit --no-cache`, default
+10,000-instruction progress output) on Windows, using an input file containing
+`uname` and `exit`:
+
+| Event | Time after process start | Guest instructions |
+|---|---:|---:|
+| bfr parse and optimize | 17.71s | - |
+| kernel and DTB loaded via Linux syscalls | 20.60s | - |
+| first kernel message (`Linux version ...`) | 24.29s | ~0.43M |
+| shell prompt `# ` | 220.61s | 22.45M |
+| `uname` output `Linux` | 221.13s | ~20k for the command |
+| panic and simulator stop | 221.46s | 22.53M |
+
+The run executes `592,868,410,074,709,343` BF steps in `203.68s`
+(`run_seconds`), with `752` JIT regions and `8,379,049` bytes of generated
+code; end-to-end wall time is `221.47s`. The guest execution phase averages
+about 112,000 guest instructions per second (about 8.9 µs per guest
+instruction), plus about 20.6s of startup (17.7s bfr parse, 2.8s kernel/DTB
+load). The `uname` command takes about 0.27s from echoed input to output, or
+about 0.52s from prompt to output. The native host simulator finishes the same
+run in about 0.13-0.19s.
 
 ## Layout
 
@@ -133,9 +151,7 @@ the interactive input path is left for a later runtime measurement.
 | [`scripts/tools/`](scripts/tools) | ELF/flat/input helpers and `libgcc_min.c` |
 | [`scripts/experimental/`](scripts/experimental) | direct kernel lowering and stage2 trial scripts (not the current route) |
 | [`scripts/test/`](scripts/test) | simulator and QEMU verification wrappers |
-| [`sim/rv32sim.c`](sim/rv32sim.c) | reference RV32IMA simulator with CLINT, PLIC and 8250 UART |
-| [`sim/spike_rv32sim.c`](sim/spike_rv32sim.c) | freestanding simulator for the BF-compiled path |
-| [`sim/virt.dtb`](sim/virt.dtb) | QEMU `virt` device tree consumed by the kernel |
+| [`sim/spike_rv32sim.c`](sim/spike_rv32sim.c) | freestanding simulator for the native and BF-compiled paths |
 | [`build/`](build) | generated images, `.bfc` files and caches (gitignored) |
 
 ## Kernel minimization
@@ -157,12 +173,12 @@ Measured from [`docs/reports/report.min.txt`](docs/reports/report.min.txt) and
 | --- | ---: | ---: | ---: | --- |
 | `min` | 731,612 | 182,888 | 48,250 | no console/printk |
 | `console` | 917,268 | 229,302 | 60,559 | 8250 console, TTY, flat loader |
-| `sim` image | 1,316,284 raw bytes | - | - | `vmlinux.sim.bin`, includes 220,160-byte initramfs |
+| `sim` image | 1,324,540 raw bytes | - | - | `vmlinux.sim.bin`, includes 225,280-byte initramfs |
 
 The final `vmlinux.sim.bin` is larger than the console code because it embeds
-the busybox rootfs (`217,788`-byte flat busybox plus `/init` and device
-nodes). Kernel code and initramfs are separate build inputs in the console
-configuration.
+the busybox rootfs (`221,884`-byte flat busybox plus `/init`, `/etc/passwd`
+and device nodes). Kernel code and initramfs are separate build inputs in the
+console configuration.
 
 ## nommu flat loader patches
 
@@ -196,54 +212,21 @@ instructions, userland is rebuilt for `rv32ima` + `ilp32`:
    stubs that satisfy the linker; the shell path never calls floating point.
 3. busybox is configured with `CONFIG_ASH=y`, `CONFIG_BASH_IS_ASH=y`,
    `CONFIG_FEATURE_SH_STANDALONE=y`, `CONFIG_FEATURE_PREFER_APPLETS=y`,
-   `CONFIG_BUSYBOX_EXEC_PATH="/bin/busybox"` (there is no `/proc`), and a
-   small applet set (`pwd`, `true`, `false`, `uname`, `echo`, `printf`, `cat`,
-   `ls`, ...).
+   `CONFIG_FEATURE_SH_NOFORK=y`, `CONFIG_BUSYBOX_EXEC_PATH="/bin/busybox"`
+   (there is no `/proc`), and a small applet set (`pwd`, `true`, `false`,
+   `uname`, `whoami`, `echo`, `printf`, `cat`, `ls`, `sleep`, ...). The build
+   script marks `cat`, `ls`, `sleep`, `poweroff` and `reboot` NOFORK in their
+   `//applet:` lines so the shell never forks on this nommu kernel, and patches
+   `halt.c` to call `reboot()` directly because PID 1 is ash rather than
+   BusyBox init.
 4. Static PIE is linked with `-static -pie` instead of `-static-pie`: the
    toolchain's `-static-pie` links against `libc.so` and leaves unresolved
    `R_RISCV_JUMP_SLOT` entries, while `-static -pie` links the static archive
    and emits only `R_RISCV_RELATIVE` relocations.
 5. `/init` is `exec /bin/sh -i`. `/bin/sh` is the BusyBox ash applet, and the
    shell inherits the kernel console as its standard input, output and error.
-   The native smoke test validates the `pwd` and `true` commands, then exits
+   The native smoke test validates the `pwd` and `true` applets, then exits
    the shell so the kernel reports its terminal panic.
-
-## Reference simulator
-
-[`sim/rv32sim.c`](sim/rv32sim.c) models the machine the kernel expects:
-
-- 128 MiB RAM at `0x80000000`; kernel loaded at `0x80000000`, DTB at
-  `0x87e00000` (passed in `a1`, hart ID in `a0`);
-- RV32IMA + Zicsr, M and U privilege modes, traps, `mret`, `wfi`, `fence.i`,
-  LR/SC and AMO instructions;
-- CLINT at `0x02000000` with `mtime`/`mtimecmp` timer interrupts;
-- PLIC at `0x0c000000` with two contexts and UART source 10;
-- 8250 UART at `0x10000000`, including THRE/RX interrupt modelling so tty
-  output works, not just polled console output.
-
-Build and run it from WSL/Linux:
-
-```bash
-gcc -O2 -Wall -Wextra -o /tmp/rv32sim examples/linux_kernel/sim/rv32sim.c
-/tmp/rv32sim examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-    examples/linux_kernel/sim/virt.dtb --max-insn 60000000 \
-    --input examples/linux_kernel/scripts/test/shell.input
-```
-
-Or run the verification wrapper:
-
-```bash
-bash examples/linux_kernel/scripts/test/test_sim.sh
-```
-
-The wrapper compiles the model, boots the image, and checks the ash banner,
-the scripted commands and the `/` output. The simulator exits after the
-requested `--max-insn` instructions and prints a one-line stop report to
-stderr. `--debug` prints trap transitions to stderr. `--input FILE` feeds
-bytes to the UART after the first `# ` prompt.
-
-`virt.dtb` is generated by `qemu-system-riscv32 -M virt,dumpdtb=... -m 128M
--smp 1`. The kernel parses it for memory, CLINT, PLIC, UART and CPU nodes.
 
 ## Build pipeline (WSL)
 
@@ -262,15 +245,22 @@ bash examples/linux_kernel/scripts/build/build_musl_soft.sh
 bash examples/linux_kernel/scripts/build/build_busybox.sh
 bash examples/linux_kernel/scripts/build/make_initramfs.sh /root/phase0/rootfs.cpio
 bash examples/linux_kernel/scripts/build/build_sim_kernel.sh
-bash examples/linux_kernel/scripts/test/test_sim.sh
+bash examples/linux_kernel/scripts/test/test_spike.sh
 ```
 
 `build_kernel.sh` leaves the `min`/`console` ELF images in
 `examples/linux_kernel/build/phase0/`. `build_sim_kernel.sh` copies
-`vmlinux.sim.bin` to `/root/phase0`; the local copy under
-`examples/linux_kernel/build/phase0/` is the one used by `test_sim.sh` here.
-`test_bash_qemu.sh` builds the external cpio and runs the same userland under
-QEMU for comparison.
+`vmlinux.sim.bin` to `/root/phase0`; `test_spike.sh` uses the local copy under
+`examples/linux_kernel/build/phase0/`. `test_bash_qemu.sh` builds the external
+cpio and runs the same userland under QEMU for comparison.
+
+Both kernel build scripts set `KBUILD_BUILD_USER=kernel` and
+`KBUILD_BUILD_HOST=bfvmn.hyalsod.com`, and the kernel Makefile patch sets
+`EXTRAVERSION=-bfvmn`. The configs enable `CONFIG_LOCALVERSION_AUTO=y`; because
+the kernel source tree is not a git repository, the build scripts read the
+parent repository's 12-character commit id and pass it as `LOCALVERSION`
+(`-g<commit>`). The resulting release string is
+`6.12.0-bfvmn-g<commit>`, for example `6.12.0-bfvmn-g46eecb048b17`.
 
 ## Known limits and next steps
 
@@ -280,11 +270,13 @@ QEMU for comparison.
   blockers for a full boot. The experimental scripts stay under
   [`scripts/experimental/`](scripts/experimental); the BF-compiled spike
   simulator is the current feasible route.
-- The reference simulator intentionally implements only 32-bit instructions
-  and soft-float; compressed instructions and F/D arithmetic are absent.
-- The native smoke test covers ash built-ins that do not create a second
-  process. Commands that fork or exec another flat binary still need separate
-  validation on this nommu kernel.
+- The simulator intentionally implements only 32-bit instructions and
+  soft-float; compressed instructions and F/D arithmetic are absent.
+- The shell runs enabled BusyBox applets in-process (`ls`, `uname`, `whoami`,
+  `echo`, `cat`, `sleep`, ...) via `CONFIG_FEATURE_SH_NOFORK`, so no second
+  process is created. Long-running applets such as `sleep` or `cat` block the
+  shell, and arbitrary external binaries that require fork/exec are not
+  supported on this nommu kernel.
 - Long double and single/double float libgcc helpers are stubs and must not be
   executed; they exist only to satisfy static links of musl's printf/strtod
   code.
