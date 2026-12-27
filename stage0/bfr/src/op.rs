@@ -152,7 +152,6 @@ pub struct CacheInfo {
     pub count: u8,
     pub low: i32,
     pub high: i32,
-    pub sig: Vec<(u8, i32)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

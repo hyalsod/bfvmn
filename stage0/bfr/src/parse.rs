@@ -23,6 +23,26 @@ fn is_run(b: u8) -> bool {
     matches!(b, b'+' | b'-' | b'>' | b'<')
 }
 
+/// Skip long pointer runs a word at a time. A run ending at the chunk
+/// boundary stays pending so the next chunk can extend its weight.
+#[inline]
+fn run_end(chunk: &[u8], start: usize) -> usize {
+    let byte = chunk[start];
+    let mut end = start + 1;
+    if chunk.get(end) != Some(&byte) {
+        return end;
+    }
+    end += 1;
+    let repeated = [byte; 8];
+    while chunk[end..].first_chunk::<8>() == Some(&repeated) {
+        end += 8;
+    }
+    while chunk.get(end) == Some(&byte) {
+        end += 1;
+    }
+    end
+}
+
 pub struct ParserState {
     ops: Vec<RawOp>,
     info: ParseInfo,
@@ -205,10 +225,7 @@ impl ParserState {
             if self.fold && self.pending_len != 0 {
                 // Continue a pending run, skipping comments and counting repeats.
                 if c == self.pending_char {
-                    let mut j = i;
-                    while j < n && chunk[j] == self.pending_char {
-                        j += 1;
-                    }
+                    let j = run_end(chunk, i);
                     let add = (j - i) as u32;
                     let room = INT32_MAX - self.pending_len;
                     if add <= room {
@@ -236,10 +253,7 @@ impl ParserState {
             }
             if is_run(c) {
                 if self.fold {
-                    let mut j = i;
-                    while j < n && chunk[j] == c {
-                        j += 1;
-                    }
+                    let j = run_end(chunk, i);
                     let len = (j - i) as u32;
                     if len >= INT32_MAX {
                         // Extremely long single chunk run: split.

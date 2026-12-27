@@ -165,6 +165,7 @@ fn main() {
 
     let mut cache_hash: Option<[u64; 3]> = None;
     let cache_ok = cfg.optimize && cfg.fold && !cfg.no_cache;
+    let use_native = jit::enabled(&cfg);
     let mut cache_paths: Vec<PathBuf> = Vec::new();
     let mut native_from_cache: Vec<u8> = Vec::new();
     let prog: Program;
@@ -200,7 +201,9 @@ fn main() {
         if !cfg.quiet {
             eprintln!("[bfr] cache: lookup");
         }
-        if let Some((cf, hit_path)) = cache::read_cache_any(&cache_paths, hash, cfg.fold, cfg.optimize) {
+        if let Some((cf, hit_path)) = cache::read_cache_any(
+            &cache_paths, hash, cfg.fold, cfg.optimize, use_native,
+        ) {
             prog = cf.program;
             native_from_cache = cf.native;
             load_seconds = t_cache.elapsed().as_secs_f64();
@@ -231,7 +234,7 @@ fn main() {
                 );
             }
             let t_opt = Instant::now();
-            prog = build_program(loaded.ops, loaded.info, cfg.optimize, cfg.max_steps, !cfg.quiet);
+            prog = build_program(loaded.ops, loaded.info, cfg.optimize, !cfg.quiet);
             opt_seconds = t_opt.elapsed().as_secs_f64();
             write_cache_paths(&cfg, &cache_paths, hash, &prog, None);
         }
@@ -243,7 +246,7 @@ fn main() {
         load_seconds = loaded.load_seconds;
         parse_seconds = loaded.parse_seconds;
         let t_opt = Instant::now();
-        prog = build_program(loaded.ops, loaded.info, cfg.optimize, cfg.max_steps, !cfg.quiet);
+        prog = build_program(loaded.ops, loaded.info, cfg.optimize, !cfg.quiet);
         opt_seconds = t_opt.elapsed().as_secs_f64();
     }
 
@@ -276,14 +279,7 @@ fn main() {
             // True runtime JIT: load previously compiled hot regions from the
             // cache, compile new hot regions on demand, then write the updated
             // region image back. Whole-program AOT images are ignored here.
-            let cached = if native_from_cache.is_empty() {
-                None
-            } else {
-                match jit::decode_image(&native_from_cache) {
-                    Some(img) if !img.whole => Some(img),
-                    _ => None,
-                }
-            };
+            let cached = jit::decode_image(&native_from_cache).filter(|img| !img.whole);
             let mut s = run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys, cached);
             if let Some(blob) = s.jit_image.take() {
                 if let Some(h) = cache_hash {
@@ -293,21 +289,21 @@ fn main() {
             s
         }
         Backend::Aot => {
-            let native = if !native_from_cache.is_empty() {
-                native_from_cache
-            } else {
-                let code = jit::compile_program(&prog, &cfg).unwrap_or_default();
-                if !code.is_empty() {
-                    if let Some(h) = cache_hash {
-                        write_cache_paths(&cfg, &cache_paths, h, &prog, Some(&code));
-                    }
-                }
-                code
-            };
-            let image = if native.is_empty() {
+            // Native images have their own version. Reuse the cached IR when
+            // the machine code needs to be regenerated for this runner.
+            let compiled;
+            let image = if !use_native {
                 None
+            } else if let Some(img) = jit::decode_image(&native_from_cache) {
+                Some(img)
             } else {
-                jit::decode_image(&native)
+                compiled = jit::compile_program(&prog, &cfg);
+                compiled.as_deref().and_then(|code| {
+                    if let Some(h) = cache_hash {
+                        write_cache_paths(&cfg, &cache_paths, h, &prog, Some(code));
+                    }
+                    jit::decode_image(code)
+                })
             };
             match image {
                 Some(img) if img.whole => {
@@ -320,7 +316,7 @@ fn main() {
                     run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys, Some(img))
                 }
                 None => {
-                    if !native.is_empty() && !cfg.quiet {
+                    if cfg.max_steps == 0 && !native_from_cache.is_empty() && !cfg.quiet {
                         eprintln!("[bfr] native: invalid cached image; using interpreter");
                     }
                     run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys, None)

@@ -49,9 +49,10 @@ struct Sides {
     walk: Vec<WalkInfo>,
     cache: Vec<CacheInfo>,
     linear_map: FastMap<u64, Vec<u32>>,
-    byte_map: FastMap<u64, Vec<u32>>,
+    byte_map: FastMap<(u8, [i32; 5]), Vec<u16>>,
     walk_map: FastMap<u64, Vec<u32>>,
-    cache_map: FastMap<u64, Vec<u32>>,
+    // (shape index, opening bracket) references the immutable raw body.
+    cache_map: FastMap<u64, Vec<(u16, usize)>>,
 }
 
 fn fnv_u64(mut h: u64, v: u64) -> u64 {
@@ -70,265 +71,137 @@ fn tombstone() -> RawOp {
     }
 }
 
-fn lexical_pass(ops: &mut [RawOp]) {
-    let mut last: Option<usize> = None;
-    for i in 0..ops.len() {
-        match ops[i].kind {
-            RAW_ADD | RAW_MOVE => {
-                if let Some(li) = last {
-                    if ops[li].kind == ops[i].kind {
-                        let s = ops[li].val as i64 + ops[i].val as i64;
-                        if s >= i32::MIN as i64 && s <= i32::MAX as i64 {
-                            ops[li].val = s as i32;
-                            ops[li].w = ops[li].w.saturating_add(ops[i].w);
-                            ops[i] = tombstone();
-                            if ops[li].val == 0 {
-                                ops[li].kind = RAW_NOP;
-                                last = None;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                last = Some(i);
-            }
-            RAW_NOP => {
-                if ops[i].w > 0 {
-                    if let Some(li) = last {
-                        if ops[li].kind == RAW_ADD || ops[li].kind == RAW_MOVE {
-                            ops[li].w = ops[li].w.saturating_add(ops[i].w);
-                            ops[i].w = 0;
-                        } else {
-                            last = None;
-                        }
-                    } else {
-                        last = None;
-                    }
-                }
-            }
-            _ => {
-                last = None;
-            }
-        }
-    }
-}
-
+/// Fold adjacent moves during the store scan. Additions already combine
+/// through the pending table even if the pointer leaves and comes back.
 fn dead_store_pass(ops: &mut [RawOp]) {
-    let mut p: i64 = 0;
-    // Small linear maps: blocks between loops are short.
-    let mut pending: Vec<(i64, usize, u32)> = Vec::with_capacity(16);
+    // A linear search is cheap in typical short blocks. Spill additional
+    // cells to a map so long initializers do not take quadratic time.
+    let mut pending: Vec<(i64, usize)> = Vec::with_capacity(16);
+    let mut extra = FastMap::default();
+    let mut p = 0i64;
     for i in 0..ops.len() {
-        match ops[i].kind {
+        let op = ops[i];
+        match op.kind {
             RAW_MOVE => {
-                p += ops[i].val as i64;
+                p += op.val as i64;
+                if i > 0 && ops[i - 1].kind == RAW_MOVE {
+                    let previous = ops[i - 1];
+                    if let Some(delta) = previous.val.checked_add(op.val) {
+                        ops[i - 1] = tombstone();
+                        ops[i].val = delta;
+                        ops[i].w = previous.w.saturating_add(op.w);
+                        if delta == 0 {
+                            ops[i].kind = RAW_NOP;
+                        }
+                    }
+                }
             }
-            RAW_ADD => {
-                if ops[i].val == 0 {
-                    ops[i].kind = RAW_NOP;
+            RAW_ADD if op.val == 0 => ops[i].kind = RAW_NOP,
+            RAW_ADD | RAW_IN | RAW_OUT => {
+                let old = if let Some(pos) = pending.iter().position(|e| e.0 == p) {
+                    Some(pending.swap_remove(pos).1)
+                } else if !extra.is_empty() {
+                    extra.remove(&p)
+                } else {
+                    None
+                };
+                if op.kind == RAW_OUT {
                     continue;
                 }
-                if let Some(pos) = pending.iter().position(|e| e.0 == p) {
-                    let (_, old_idx, old_w) = pending.swap_remove(pos);
-                    let old_val = ops[old_idx].val;
-                    ops[old_idx] = tombstone();
-                    ops[i].val = old_val.wrapping_add(ops[i].val);
-                    ops[i].w = ops[i].w.saturating_add(old_w);
+                if let Some(idx) = old {
+                    if op.kind == RAW_ADD {
+                        ops[i].val = ops[idx].val.wrapping_add(op.val);
+                    }
+                    ops[i].w = op.w.saturating_add(ops[idx].w);
+                    ops[idx] = tombstone();
                 }
-                pending.push((p, i, ops[i].w));
-            }
-            RAW_IN => {
-                if let Some(pos) = pending.iter().position(|e| e.0 == p) {
-                    let (_, old_idx, old_w) = pending.swap_remove(pos);
-                    ops[old_idx] = tombstone();
-                    ops[i].w = ops[i].w.saturating_add(old_w);
-                }
-            }
-            RAW_OUT => {
-                if let Some(pos) = pending.iter().position(|e| e.0 == p) {
-                    pending.swap_remove(pos);
+                if op.kind == RAW_ADD && ops[i].val != 0 {
+                    if pending.len() < 16 {
+                        pending.push((p, i));
+                    } else {
+                        extra.insert(p, i);
+                    }
                 }
             }
             RAW_JZ | RAW_JNZ => {
                 pending.clear();
+                extra.clear();
             }
             _ => {}
         }
     }
 }
 
-fn compute_loop_balance(ops: &[RawOp]) -> Vec<bool> {
-    let mut bal = vec![false; ops.len()];
-    struct Frame {
-        open: usize,
-        net: i64,
-        ok: bool,
-    }
-    let mut stack: Vec<Frame> = Vec::new();
-    for (i, op) in ops.iter().enumerate() {
-        match op.kind {
-            RAW_MOVE => {
-                if let Some(f) = stack.last_mut() {
-                    f.net += op.val as i64;
-                }
-            }
-            RAW_JZ => {
-                stack.push(Frame {
-                    open: i,
-                    net: 0,
-                    ok: true,
-                });
-            }
-            RAW_JNZ => {
-                if let Some(f) = stack.pop() {
-                    let b = f.ok && f.net == 0;
-                    bal[f.open] = b;
-                    if !b {
-                        if let Some(parent) = stack.last_mut() {
-                            parent.ok = false;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    bal
-}
-
-fn known_get(known: &[(i64, u8)], p: i64) -> Option<u8> {
-    known.iter().find(|e| e.0 == p).map(|e| e.1)
-}
-
-fn known_set(known: &mut Vec<(i64, u8)>, p: i64, v: u8) {
-    if let Some(e) = known.iter_mut().find(|e| e.0 == p) {
-        e.1 = v;
-    } else {
-        known.push((p, v));
-    }
-}
-
-fn known_remove(known: &mut Vec<(i64, u8)>, p: i64) {
-    if let Some(pos) = known.iter().position(|e| e.0 == p) {
-        known.swap_remove(pos);
-    }
-}
-
-fn const_prop_pass(ops: &mut [RawOp]) {
-    let bal = compute_loop_balance(ops);
-    let mut known: Vec<(i64, u8)> = Vec::with_capacity(16);
-    let mut p: i64 = 0;
-    let mut stack: Vec<(i64, bool)> = Vec::new();
-    let mut i = 0usize;
-    while i < ops.len() {
-        match ops[i].kind {
-            RAW_NOP => {
-                i += 1;
-            }
-            RAW_MOVE => {
-                p += ops[i].val as i64;
-                i += 1;
-            }
-            RAW_ADD => {
-                if ops[i].val == 0 {
-                    ops[i].kind = RAW_NOP;
-                } else if let Some(k) = known_get(&known, p) {
-                    let nv = k.wrapping_add(ops[i].val as u8);
-                    known_set(&mut known, p, nv);
-                }
-                i += 1;
-            }
-            RAW_OUT => {
-                i += 1;
-            }
-            RAW_IN => {
-                known_remove(&mut known, p);
-                i += 1;
-            }
-            RAW_JZ => {
-                let exit = ops[i].val as usize;
-                let balanced = bal[i];
-                match known_get(&known, p) {
-                    Some(0) => {
-                        // Loop is provably skipped: keep only its entry weight.
-                        ops[i].kind = RAW_NOP;
-                        for k in (i + 1)..exit.min(ops.len()) {
-                            ops[k] = tombstone();
-                        }
-                        i = exit.min(ops.len());
-                    }
-                    Some(_) => {
-                        // Condition is known nonzero: the first check always enters.
-                        ops[i].aux |= RAW_ALWAYS;
-                        stack.push((p, balanced));
-                        known.clear();
-                        i += 1;
-                    }
-                    None => {
-                        stack.push((p, balanced));
-                        known.clear();
-                        i += 1;
-                    }
-                }
-            }
-            RAW_JNZ => {
-                if let Some((entry_p, balanced)) = stack.pop() {
-                    if balanced {
-                        p = entry_p;
-                        known.clear();
-                        known_set(&mut known, p, 0);
-                    } else {
-                        known.clear();
-                        p = 0;
-                    }
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-}
-
+/// Propagate known cells and compact the stream in place. Only bracket pairs
+/// reference other raw ops, so rebuilding links takes one stack slot per level.
 fn compact_raw(mut ops: Vec<RawOp>) -> Vec<RawOp> {
-    let n = ops.len();
-    let mut map = vec![0u32; n + 1];
-    let mut w = 0usize;
-    let mut carry_w: u32 = 0;
-    for r in 0..n {
-        map[r] = w as u32;
-        let mut op = ops[r];
-        if op.kind == RAW_NOP {
-            // Keep the step weight but drop the no-op so it does not break loop pattern matching.
-            carry_w = carry_w.saturating_add(op.w);
+    // Both skipping a loop and falling through its closing bracket leave
+    // zero at the *current* pointer, even for a scan. Track offsets relative
+    // to that exit cell until the next branch invalidates the fact.
+    let mut known: Option<u8> = None;
+    let mut offset = 0i64;
+    let mut opens = Vec::new();
+    let mut w = 0;
+    let mut carry_w = 0u32;
+    let mut i = 0;
+    while i < ops.len() {
+        let mut op = ops[i];
+        i += 1;
+        op.w = op.w.saturating_add(carry_w);
+        carry_w = 0;
+        if op.kind == RAW_NOP || (op.kind == RAW_ADD && op.val == 0) {
+            carry_w = op.w;
             continue;
         }
-        if carry_w != 0 {
-            op.w = op.w.saturating_add(carry_w);
-            carry_w = 0;
+        match op.kind {
+            RAW_MOVE => offset += op.val as i64,
+            RAW_ADD if offset == 0 => {
+                known = known.map(|value| value.wrapping_add(op.val as u8));
+            }
+            RAW_IN if offset == 0 => known = None,
+            RAW_JZ => {
+                if offset == 0 && known == Some(0) {
+                    // Only the opening bracket contributes to a skipped loop.
+                    carry_w = op.w;
+                    i = op.val as usize;
+                    continue;
+                }
+                if offset == 0 && known.is_some() {
+                    op.aux |= RAW_ALWAYS;
+                }
+                // A single-operation loop cannot have a pending store
+                // across either bracket. Relocate its links directly.
+                if op.val as usize == i + 2 && ops[i].kind == RAW_ADD && ops[i].val == -1 {
+                    op.val = (w + 3) as i32;
+                    ops[w] = op;
+                    ops[w + 1] = ops[i];
+                    ops[w + 2] = RawOp { val: (w + 1) as i32, ..ops[i + 1] };
+                    known = Some(0);
+                    offset = 0;
+                    i += 2;
+                    w += 3;
+                    continue;
+                }
+                known = None;
+                opens.push(w);
+            }
+            RAW_JNZ => {
+                known = Some(0);
+                offset = 0;
+                let open = opens.pop().unwrap();
+                ops[open].val = (w + 1) as i32;
+                op.val = (open + 1) as i32;
+            }
+            _ => {}
         }
         ops[w] = op;
         w += 1;
     }
     if carry_w != 0 {
-        ops[w] = RawOp {
-            val: 0,
-            w: carry_w,
-            kind: RAW_NOP,
-            kind2: 0,
-            aux: 0,
-        };
+        ops[w] = RawOp { w: carry_w, ..tombstone() };
         w += 1;
     }
-    map[n] = w as u32;
     ops.truncate(w);
-    for i in 0..w {
-        if ops[i].kind == RAW_JZ || ops[i].kind == RAW_JNZ {
-            let old = ops[i].val as usize;
-            let newv = if old <= n { map[old] } else { map[n] };
-            ops[i].val = newv as i32;
-        }
-    }
     ops
 }
 
@@ -454,6 +327,15 @@ fn classify_linear(
     Some((idx as u16, even))
 }
 
+/// Relocate bracket destinations so fallback bodies can be shared across sites.
+fn relative_op(op: &RawOp, open: usize) -> (u8, i32, u32) {
+    let value = match op.kind {
+        RAW_JZ | RAW_JNZ => op.val - open as i32,
+        _ => op.val,
+    };
+    (op.kind, value, op.w)
+}
+
 fn decode_walk(ops: &[RawOp], open: usize, close: usize) -> Option<WalkInfo> {
     let mut pos: i64 = 0;
     let mut low: i64 = 0;
@@ -534,18 +416,10 @@ fn decode_walk(ops: &[RawOp], open: usize, close: usize) -> Option<WalkInfo> {
         base = base.saturating_add(ops[j].w as u64);
         j += 6;
     }
-    if pos == 0 || extra == 0 {
+    if pos == 0 || count == 0 {
         return None;
     }
-    let mut body = Vec::with_capacity(close - open + 1);
-    for k in open..=close {
-        let v = if ops[k].kind == RAW_JZ || ops[k].kind == RAW_JNZ {
-            ops[k].val - open as i32
-        } else {
-            ops[k].val
-        };
-        body.push((ops[k].kind, v, ops[k].w));
-    }
+    let body = ops[open..=close].iter().map(|op| relative_op(op, open)).collect();
     Some(WalkInfo {
         stride: pos as i32,
         low: low as i32,
@@ -565,7 +439,6 @@ struct ByteToken {
     delta: i32,
 }
 
-const BYTE_LOOP_NONE: u8 = 0;
 const BYTE_LOOP_HALF: u8 = 1;
 const BYTE_LOOP_LT: u8 = 2;
 const BYTE_LOOP_GE: u8 = 3;
@@ -663,14 +536,20 @@ fn byte_loop_cost(
     0
 }
 
-fn decode_byte_loop(ops: &[RawOp], open: usize, close: usize) -> Option<ByteLoopInfo> {
+fn decode_byte_loop(ops: &[RawOp], open: usize, close: usize, sides: &mut Sides) -> Option<u16> {
     const DEC: i32 = -1;
     const INC: i32 = 1;
-    let tok = |op: u8, cell: u8, delta: i32| ByteToken { op, cell, delta };
-    let open_b = |cell: u8| tok(RAW_JZ, cell, 0);
-    let close_b = |cell: u8| tok(RAW_JNZ, cell, 0);
+    const fn tok(op: u8, cell: u8, delta: i32) -> ByteToken {
+        ByteToken { op, cell, delta }
+    }
+    const fn open_b(cell: u8) -> ByteToken {
+        tok(RAW_JZ, cell, 0)
+    }
+    const fn close_b(cell: u8) -> ByteToken {
+        tok(RAW_JNZ, cell, 0)
+    }
     // ZERO(i) expands to OPEN(i), DEC(i), CLOSE(i)
-    let half: Vec<ByteToken> = vec![
+    const HALF: &[ByteToken] = &[
         tok(RAW_ADD, 0, DEC),
         open_b(1),
         tok(RAW_ADD, 1, DEC),
@@ -690,7 +569,7 @@ fn decode_byte_loop(ops: &[RawOp], open: usize, close: usize) -> Option<ByteLoop
         tok(RAW_ADD, 4, INC),
         close_b(2),
     ];
-    let compare: Vec<ByteToken> = vec![
+    const COMPARE: &[ByteToken] = &[
         tok(RAW_ADD, 0, DEC),
         open_b(1),
         tok(RAW_ADD, 1, DEC),
@@ -715,7 +594,7 @@ fn decode_byte_loop(ops: &[RawOp], open: usize, close: usize) -> Option<ByteLoop
         tok(RAW_ADD, 4, INC),
         close_b(2),
     ];
-    let compare_inverse: Vec<ByteToken> = vec![
+    const COMPARE_INVERSE: &[ByteToken] = &[
         tok(RAW_ADD, 0, DEC),
         open_b(1),
         tok(RAW_ADD, 1, DEC),
@@ -743,18 +622,16 @@ fn decode_byte_loop(ops: &[RawOp], open: usize, close: usize) -> Option<ByteLoop
     if count < 23 || count > 64 {
         return None;
     }
-    let (kind, cells, pair, tail) =
-        if let Some(cells) = match_byte_loop(ops, open, close, &half) {
+    let (kind, cells) =
+        if let Some(cells) = match_byte_loop(ops, open, close, HALF) {
             if cells[1] != 1 || cells[2] != 2 {
                 return None;
             }
-            let pair = byte_loop_cost(ops, open, close, cells[3], 2, 0);
-            let tail = byte_loop_cost(ops, open, close, cells[3], 1, 0);
-            (BYTE_LOOP_HALF, cells, pair, tail)
+            (BYTE_LOOP_HALF, cells)
         } else {
-            let (kind, cells) = if let Some(c) = match_byte_loop(ops, open, close, &compare) {
+            let (kind, cells) = if let Some(c) = match_byte_loop(ops, open, close, COMPARE) {
                 (BYTE_LOOP_LT, c)
-            } else if let Some(c) = match_byte_loop(ops, open, close, &compare_inverse) {
+            } else if let Some(c) = match_byte_loop(ops, open, close, COMPARE_INVERSE) {
                 (BYTE_LOOP_GE, c)
             } else {
                 return None;
@@ -762,10 +639,28 @@ fn decode_byte_loop(ops: &[RawOp], open: usize, close: usize) -> Option<ByteLoop
             if cells[1] != cells[3] + 1 || cells[2] != cells[3] + 2 {
                 return None;
             }
-            let pair = byte_loop_cost(ops, open, close, cells[3], 1, 1);
-            let tail = byte_loop_cost(ops, open, close, cells[3], 1, 0);
-            (kind, cells, pair, tail)
+            (kind, cells)
         };
+    // The same scratch layout occurs at thousands of sites. Compare the
+    // weighted body before simulating it or allocating a fallback copy.
+    // The caller charges the entry bracket separately and resumes at pc 1.
+    let key = (kind, cells);
+    if let Some(indices) = sides.byte_map.get(&key) {
+        for &idx in indices {
+            let body = &sides.byte[idx as usize].body;
+            if body.len() == count && ops[open + 1..=close].iter()
+                .map(|op| relative_op(op, open)).eq(body[1..].iter().copied())
+            {
+                return Some(idx);
+            }
+        }
+    }
+    if sides.byte.len() >= (u16::MAX as usize >> 1) {
+        return None;
+    }
+    let (x, y) = if kind == BYTE_LOOP_HALF { (2, 0) } else { (1, 1) };
+    let pair = byte_loop_cost(ops, open, close, cells[3], x, y);
+    let tail = byte_loop_cost(ops, open, close, cells[3], 1, 0);
     let entry = ops[open].w.max(1);
     if pair < entry + 1 || tail < entry + 1 || pair > 65535 || tail > 65535 {
         return None;
@@ -776,16 +671,9 @@ fn decode_byte_loop(ops: &[RawOp], open: usize, close: usize) -> Option<ByteLoop
         lo = lo.min(c);
         hi = hi.max(c);
     }
-    let mut body = Vec::with_capacity(count);
-    for k in open..=close {
-        let v = if ops[k].kind == RAW_JZ || ops[k].kind == RAW_JNZ {
-            ops[k].val - open as i32
-        } else {
-            ops[k].val
-        };
-        body.push((ops[k].kind, v, ops[k].w));
-    }
-    Some(ByteLoopInfo {
+    let body = ops[open..=close].iter().map(|op| relative_op(op, open)).collect();
+    let idx = sides.byte.len() as u16;
+    sides.byte.push(ByteLoopInfo {
         kind,
         pair_cost: (pair - entry) as u16,
         tail_cost: (tail - entry) as u16,
@@ -793,38 +681,14 @@ fn decode_byte_loop(ops: &[RawOp], open: usize, close: usize) -> Option<ByteLoop
         join: cells[2] as i8,
         operand: cells[3] as i8,
         result: cells[4] as i8,
-        low: lo - 1,
+        // On the tail path the join test runs at flag, one cell left
+        // of join. Both cells are already part of the matched footprint.
+        low: lo,
         high: hi,
         body,
-    })
-}
-
-fn dedup_byte(sides: &mut Sides, info: ByteLoopInfo) -> Option<u16> {
-    let h = fnv_u64(
-        fnv_u64(
-            fnv_u64(info.kind as u64, info.pair_cost as u64),
-            info.tail_cost as u64,
-        ),
-        (info.flag as u64) | ((info.join as u64) << 8) | ((info.operand as u64) << 16) | ((info.result as u64) << 24),
-    );
-    let mut h = fnv_u64(fnv_u64(h, info.low as u64), info.high as u64);
-    for &(k, v, w) in &info.body {
-        h = fnv_u64(fnv_u64(fnv_u64(h, k as u64), v as u64), w as u64);
-    }
-    if let Some(list) = sides.byte_map.get(&h) {
-        for &idx in list {
-            if sides.byte[idx as usize] == info {
-                return Some(idx as u16);
-            }
-        }
-    }
-    if sides.byte.len() >= (u16::MAX as usize >> 1) {
-        return None;
-    }
-    let idx = sides.byte.len() as u32;
-    sides.byte.push(info);
-    sides.byte_map.entry(h).or_default().push(idx);
-    Some(idx as u16)
+    });
+    sides.byte_map.entry(key).or_default().push(idx);
+    Some(idx)
 }
 
 fn dedup_walk(sides: &mut Sides, info: WalkInfo) -> Option<u16> {
@@ -861,6 +725,14 @@ fn dedup_walk(sides: &mut Sides, info: WalkInfo) -> Option<u16> {
 }
 
 
+/// Normalize absolute jump destinations. The bracket sequence determines
+/// their relative targets. Weights distinguish otherwise identical bodies.
+fn cache_token(op: &RawOp) -> (u8, i32, u32) {
+    let value = if matches!(op.kind, RAW_JZ | RAW_JNZ) { 0 } else { op.val };
+    (op.kind, value, op.w)
+}
+
+/// Called only for loops whose body and every child have zero displacement.
 fn classify_cache(
     ops: &[RawOp],
     open: usize,
@@ -871,53 +743,40 @@ fn classify_cache(
     if count < 6 || count > 128 {
         return None;
     }
+    // A hit skips the body including ']', but the caller charges '[' at
+    // the current site. Keep the signature only while the raw ops are live.
+    let body = &ops[open + 1..=close];
+    let mut h = count as u64;
+    for op in body {
+        if matches!(op.kind, RAW_OUT | RAW_IN) {
+            return None;
+        }
+        let (kind, value, weight) = cache_token(op);
+        h = fnv_u64(h, kind as u64);
+        h = fnv_u64(h, ((value as u64) << 32) | weight as u64);
+    }
+    if let Some(list) = sides.cache_map.get(&h) {
+        for &(idx, start) in list {
+            let previous = &ops[start + 1..ops[start].val as usize];
+            if body.iter().map(cache_token).eq(previous.iter().map(cache_token)) {
+                return Some(idx);
+            }
+        }
+    }
+    if sides.cache.len() >= (u16::MAX as usize >> 1) {
+        return None;
+    }
     let mut pos: i32 = 0;
     let mut low: i32 = 0;
     let mut high: i32 = 0;
     let mut offsets = [0i32; 8];
     let mut ncells = 0usize;
-    let mut depth = 0usize;
-    let mut stack = [0i32; 128];
-    let mut h: u64 = 0xcbf29ce484222325;
-    for j in open..=close {
-        let op = &ops[j];
-        if op.kind == RAW_OUT || op.kind == RAW_IN {
-            return None;
-        }
-        match op.kind {
-            RAW_MOVE => {
-                pos = pos.checked_add(op.val)?;
-                if pos < low {
-                    low = pos;
-                }
-                if pos > high {
-                    high = pos;
-                }
-                h = fnv_u64(fnv_u64(h, op.kind as u64), op.val as u64);
-                continue;
-            }
-            RAW_JZ => {
-                if depth >= 128 {
-                    return None;
-                }
-                stack[depth] = pos;
-                depth += 1;
-                h = fnv_u64(h, op.kind as u64);
-            }
-            RAW_JNZ => {
-                if depth == 0 {
-                    return None;
-                }
-                depth -= 1;
-                if stack[depth] != pos {
-                    return None;
-                }
-                h = fnv_u64(h, op.kind as u64);
-            }
-            RAW_ADD => {
-                h = fnv_u64(fnv_u64(h, op.kind as u64), op.val as u64);
-            }
-            _ => {}
+    for op in &ops[open..=close] {
+        if op.kind == RAW_MOVE {
+            pos = pos.checked_add(op.val)?;
+            low = low.min(pos);
+            high = high.max(pos);
+            continue;
         }
         let mut k = 0usize;
         while k < ncells && offsets[k] != pos {
@@ -931,80 +790,51 @@ fn classify_cache(
             ncells += 1;
         }
     }
-    if depth != 0 || pos != 0 || ncells == 0 {
-        return None;
-    }
-    h = fnv_u64(fnv_u64(h, ncells as u64), low as u64);
-    h = fnv_u64(h, high as u64);
-    for i in 0..ncells {
-        h = fnv_u64(h, offsets[i] as u64);
-    }
-    if let Some(list) = sides.cache_map.get(&h) {
-        for &idx in list {
-            let info = &sides.cache[idx as usize];
-            if info.count as usize != ncells || info.sig.len() != count || info.low != low || info.high != high {
-                continue;
-            }
-            let mut ok = true;
-            for k in 0..ncells {
-                if info.offsets[k] != offsets[k] {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            for (k, j) in (open..=close).enumerate() {
-                let op = &ops[j];
-                let sv = if op.kind == RAW_ADD || op.kind == RAW_MOVE { op.val } else { 0 };
-                if info.sig[k] != (op.kind, sv) {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                return Some(idx as u16);
-            }
-        }
-    }
-    if sides.cache.len() >= (u16::MAX as usize >> 1) {
-        return None;
-    }
-    let mut sig = Vec::with_capacity(count);
-    for j in open..=close {
-        let op = &ops[j];
-        let sv = if op.kind == RAW_ADD || op.kind == RAW_MOVE { op.val } else { 0 };
-        sig.push((op.kind, sv));
-    }
     let info = CacheInfo {
         offsets,
         count: ncells as u8,
         low,
         high,
-        sig,
     };
-    let idx = sides.cache.len() as u32;
+    let idx = sides.cache.len() as u16;
     sides.cache.push(info);
-    sides.cache_map.entry(h).or_default().push(idx);
-    Some(idx as u16)
+    sides.cache_map.entry(h).or_default().push((idx, open));
+    Some(idx)
 }
 
-fn classify_loops(ops: &mut [RawOp], sides: &mut Sides, _max_steps: u64, protected: &[bool]) {
-    // Classify in closing order so nested inner loops are known.
-    let mut close_list: Vec<(usize, usize)> = Vec::new();
-    for i in 0..ops.len() {
-        if ops[i].kind == RAW_JNZ {
-            let open = (ops[i].val as usize).saturating_sub(1);
-            if open < i && ops[open].kind == RAW_JZ {
-                close_list.push((open, i));
+// Only closing brackets use this flag. The opening bracket's aux field
+// holds the side-table index and RAW_ALWAYS.
+const BALANCED: u16 = 1;
+
+fn classify_loops(ops: &mut [RawOp], sides: &mut Sides) {
+    // A loop returns to its starting cell only if every child does too.
+    // None marks an enclosing loop with an unknown displacement. Each new
+    // child can still be classified independently of that displacement.
+    let mut starts = Vec::new();
+    let mut pos = 0i64;
+    let mut last_close = 0;
+    for close in 0..ops.len() {
+        match ops[close].kind {
+            RAW_MOVE => {
+                pos += ops[close].val as i64;
+                continue;
             }
+            RAW_JZ => {
+                starts.push(Some(pos));
+                continue;
+            }
+            RAW_JNZ => {}
+            _ => continue,
         }
-    }
-    for (open, close) in close_list {
-        if protected.get(open).copied().unwrap_or(false) {
-            continue;
+        let balanced = starts.pop().unwrap() == Some(pos);
+        if balanced {
+            ops[close].aux = BALANCED;
+        } else if let Some(parent) = starts.last_mut() {
+            *parent = None;
         }
+        let open = ops[close].val as usize - 1;
+        let nested = last_close > open;
+        last_close = close;
         let count = close - open + 1;
         // Clear / scan / if-clear fast patterns.
         if count == 3 && ops[open + 1].kind == RAW_ADD && ops[open + 1].val == -1 {
@@ -1015,52 +845,70 @@ fn classify_loops(ops: &mut [RawOp], sides: &mut Sides, _max_steps: u64, protect
             ops[open].kind2 = LOOP_SCAN;
             continue;
         }
-        if count == 10
-            && ops[open + 1].kind == RAW_JZ
-            && ops[open + 1].kind2 == LOOP_CLEAR
-            && ops[open + 4].kind == RAW_MOVE
-            && ops[open + 5].kind == RAW_JZ
-            && ops[open + 5].kind2 == LOOP_CLEAR
-            && ops[open + 8].kind == RAW_MOVE
-            && ops[open + 8].val == -ops[open + 4].val
-        {
-            ops[open].kind2 = LOOP_IF_CLEAR;
-            continue;
+        if count == 10 {
+            // Both [[-]>[-]<] and [>[-]<[-]] clear the source and a
+            // second cell iff the source is nonzero. Only use the fixed
+            // cost formula for unweighted clears and direct moves.
+            let (first, second, outward, back) = if ops[open + 1].kind == RAW_MOVE {
+                (2, 6, 1, 5)
+            } else {
+                (1, 5, 4, 8)
+            };
+            let body = &ops[open..=close];
+            if body[first].kind2 == LOOP_CLEAR && body[second].kind2 == LOOP_CLEAR
+                && body[outward].kind == RAW_MOVE && body[back].kind == RAW_MOVE
+                && body[outward].val != 0 && body[back].val.checked_neg() == Some(body[outward].val)
+                && body[1..].iter().all(|op| op.w == if op.kind == RAW_MOVE { op.val.unsigned_abs() } else { 1 })
+            {
+                ops[open].kind2 = LOOP_IF_CLEAR;
+                ops[open].aux = outward as u16;
+                continue;
+            }
         }
-        if let Some((idx, even)) = classify_linear(ops, open, close, sides) {
-            ops[open].kind2 = if even { LOOP_EVEN } else { LOOP_LINEAR };
-            ops[open].aux = (ops[open].aux & RAW_ALWAYS) | idx;
-            continue;
+        if balanced && !nested {
+            if let Some((idx, even)) = classify_linear(ops, open, close, sides) {
+                ops[open].kind2 = if even { LOOP_EVEN } else { LOOP_LINEAR };
+                ops[open].aux = (ops[open].aux & RAW_ALWAYS) | idx;
+                continue;
+            }
         }
-        if let Some(info) = decode_walk(ops, open, close) {
-            if let Some(idx) = dedup_walk(sides, info) {
+        // Indexed stores rewind by decrementing a marker and stepping to
+        // the preceding slot. There is no nested value transfer on that path.
+        let marker_walk = count == 4 && ops[open + 1].kind == RAW_ADD
+            && ops[open + 2].kind == RAW_MOVE;
+        if !balanced && (nested || marker_walk) {
+            let walk = decode_walk(ops, open, close);
+            if let Some(idx) = walk.and_then(|info| dedup_walk(sides, info)) {
                 ops[open].kind2 = LOOP_WALK;
                 ops[open].aux = (ops[open].aux & RAW_ALWAYS) | idx;
                 continue;
             }
         }
-        if let Some(info) = decode_byte_loop(ops, open, close) {
-            if let Some(idx) = dedup_byte(sides, info) {
+        if nested {
+            if let Some(idx) = decode_byte_loop(ops, open, close, sides) {
                 ops[open].kind2 = LOOP_BYTE;
                 ops[open].aux = (ops[open].aux & RAW_ALWAYS) | idx;
                 continue;
             }
         }
-        if let Some(idx) = classify_cache(ops, open, close, sides) {
-            ops[open].kind2 = LOOP_CACHE;
-            ops[open].aux = (ops[open].aux & RAW_ALWAYS) | idx;
-            continue;
+        if balanced {
+            if let Some(idx) = classify_cache(ops, open, close, sides) {
+                ops[open].kind2 = LOOP_CACHE;
+                ops[open].aux = (ops[open].aux & RAW_ALWAYS) | idx;
+                continue;
+            }
         }
         ops[open].kind2 = LOOP_NORMAL;
     }
 }
 
 /// Emit optimized IR with pointer-offset folding.
-fn emit_optimized(raw: &[RawOp], _sides: &Sides, bal: &[bool]) -> Vec<Op> {
+fn emit_optimized(raw: &[RawOp]) -> Vec<Op> {
     let n = raw.len();
     let mut out: Vec<Op> = Vec::with_capacity(n / 2 + 16);
-    let mut raw_to_ir: Vec<u32> = vec![u32::MAX; n + 1];
-    let mut fixups: Vec<(usize, usize)> = Vec::new(); // (ir index, raw target)
+    // Only loops that survive classification need branches. Pair them at
+    // emission time, after flushing any move required by an unbalanced loop.
+    let mut opens = Vec::new();
     let mut pending: i64 = 0;
     let mut pending_w: u32 = 0;
     let mut i = 0usize;
@@ -1068,16 +916,10 @@ fn emit_optimized(raw: &[RawOp], _sides: &Sides, bal: &[bool]) -> Vec<Op> {
         let op = raw[i];
         match op.kind {
             RAW_NOP => {
-                if op.w > 0 {
-                    raw_to_ir[i] = out.len() as u32;
-                    pending_w = pending_w.saturating_add(op.w);
-                } else {
-                    raw_to_ir[i] = out.len() as u32;
-                }
+                pending_w = pending_w.saturating_add(op.w);
                 i += 1;
             }
             RAW_MOVE => {
-                raw_to_ir[i] = out.len() as u32;
                 pending += op.val as i64;
                 pending_w = pending_w.saturating_add(op.w);
                 i += 1;
@@ -1094,12 +936,10 @@ fn emit_optimized(raw: &[RawOp], _sides: &Sides, bal: &[bool]) -> Vec<Op> {
                             last.tag = OP_NOP;
                             last.a = 0;
                         }
-                        raw_to_ir[i] = (out.len() - 1) as u32;
                         i += 1;
                         continue;
                     }
                 }
-                raw_to_ir[i] = out.len() as u32;
                 out.push(Op::new(OP_ADD, off, op.val, w));
                 i += 1;
             }
@@ -1107,7 +947,6 @@ fn emit_optimized(raw: &[RawOp], _sides: &Sides, bal: &[bool]) -> Vec<Op> {
                 let off = pending as i32;
                 let w = op.w.saturating_add(pending_w);
                 pending_w = 0;
-                raw_to_ir[i] = out.len() as u32;
                 out.push(Op::new(OP_OUT, off, 0, w));
                 i += 1;
             }
@@ -1115,13 +954,11 @@ fn emit_optimized(raw: &[RawOp], _sides: &Sides, bal: &[bool]) -> Vec<Op> {
                 let off = pending as i32;
                 let w = op.w.saturating_add(pending_w);
                 pending_w = 0;
-                raw_to_ir[i] = out.len() as u32;
                 out.push(Op::new(OP_IN, off, 0, w));
                 i += 1;
             }
             RAW_JZ => {
                 let exit = op.val as usize;
-                raw_to_ir[i] = out.len() as u32;
                 match op.kind2 {
                     LOOP_CLEAR => {
                         let off = pending as i32;
@@ -1144,7 +981,7 @@ fn emit_optimized(raw: &[RawOp], _sides: &Sides, bal: &[bool]) -> Vec<Op> {
                         let off = pending as i32;
                         let w = op.w.saturating_add(pending_w);
                         pending_w = 0;
-                        let d = raw[i + 4].val;
+                        let d = raw[i + op.aux as usize].val;
                         out.push(Op {
                             tag: OP_IF_CLEAR,
                             flags: 0,
@@ -1163,17 +1000,11 @@ fn emit_optimized(raw: &[RawOp], _sides: &Sides, bal: &[bool]) -> Vec<Op> {
                         i = exit;
                     }
                     LOOP_SCAN => {
-                        let mut first_ir = u32::MAX;
                         if pending != 0 || pending_w > 0 {
-                            first_ir = out.len() as u32;
                             out.push(Op::new(OP_MOVE, pending as i32, 0, pending_w));
                             pending = 0;
                             pending_w = 0;
                         }
-                        if first_ir == u32::MAX {
-                            first_ir = out.len() as u32;
-                        }
-                        raw_to_ir[i] = first_ir;
                         let dir = raw[i + 1].val;
                         let w = op.w;
                         let iter_w = raw[i + 1].w.saturating_add(raw[exit - 1].w);
@@ -1183,125 +1014,63 @@ fn emit_optimized(raw: &[RawOp], _sides: &Sides, bal: &[bool]) -> Vec<Op> {
                         i = exit;
                     }
                     LOOP_WALK => {
-                        let mut first_ir = u32::MAX;
                         if pending != 0 || pending_w > 0 {
-                            first_ir = out.len() as u32;
                             out.push(Op::new(OP_MOVE, pending as i32, 0, pending_w));
                             pending = 0;
                             pending_w = 0;
                         }
-                        if first_ir == u32::MAX {
-                            first_ir = out.len() as u32;
-                        }
-                        raw_to_ir[i] = first_ir;
                         let w = op.w;
                         out.push(Op::new(OP_WALK, 0, (op.aux & !RAW_ALWAYS) as i32, w));
                         i = exit;
                     }
-                    LOOP_CACHE => {
-                        let off = pending as i32;
-                        let w = op.w.saturating_add(pending_w);
-                        pending_w = 0;
-                        let ir_idx = out.len();
-                        raw_to_ir[i] = ir_idx as u32;
-                        let mut o = Op::new(OP_CACHE_JZ, off, exit as i32, w);
-                        o.aux = op.aux & !RAW_ALWAYS;
-                        out.push(o);
-                        fixups.push((ir_idx, exit));
-                        i += 1;
-                    }
                     _ => {
-                        let balanced = bal[i];
-                        let mut first_ir = u32::MAX;
-                        if !balanced {
-                            if pending != 0 || pending_w > 0 {
-                                first_ir = out.len() as u32;
-                                out.push(Op::new(OP_MOVE, pending as i32, 0, pending_w));
-                                pending = 0;
-                                pending_w = 0;
-                            }
+                        if raw[exit - 1].aux != BALANCED && (pending != 0 || pending_w > 0) {
+                            out.push(Op::new(OP_MOVE, pending as i32, 0, pending_w));
+                            pending = 0;
+                            pending_w = 0;
                         }
                         let off = pending as i32;
                         let w = op.w.saturating_add(pending_w);
                         pending_w = 0;
-                        if first_ir == u32::MAX {
-                            first_ir = out.len() as u32;
-                        }
-                        raw_to_ir[i] = first_ir;
-                        if (op.aux & RAW_ALWAYS) != 0 {
+                        opens.push(out.len());
+                        if op.kind2 == LOOP_CACHE {
+                            let mut branch = Op::new(OP_CACHE_JZ, off, 0, w);
+                            branch.aux = op.aux & !RAW_ALWAYS;
+                            out.push(branch);
+                        } else if op.aux & RAW_ALWAYS != 0 {
                             out.push(Op::new(OP_NOP, 0, 0, w));
                         } else {
-                            let ir_idx = out.len();
-                            out.push(Op::new(OP_JZ, off, exit as i32, w));
-                            fixups.push((ir_idx, exit));
+                            out.push(Op::new(OP_JZ, off, 0, w));
                         }
                         i += 1;
                     }
                 }
             }
             RAW_JNZ => {
-                let open = (op.val as usize).saturating_sub(1);
-                let balanced = bal[open];
-                if raw[open].kind2 == LOOP_CACHE {
-                    let off = pending as i32;
-                    let w = op.w.saturating_add(pending_w);
+                let open = opens.pop().unwrap();
+                if op.aux != BALANCED && (pending != 0 || pending_w > 0) {
+                    out.push(Op::new(OP_MOVE, pending as i32, 0, pending_w));
+                    pending = 0;
                     pending_w = 0;
-                    let ir_idx = out.len();
-                    raw_to_ir[i] = ir_idx as u32;
-                    let mut o = Op::new(OP_CACHE_JNZ, off, op.val, w);
-                    o.aux = raw[open].aux & !RAW_ALWAYS;
-                    out.push(o);
-                    fixups.push((ir_idx, op.val as usize));
-                    i += 1;
-                    continue;
                 }
-                let mut first_ir = u32::MAX;
-                if !balanced {
-                    if pending != 0 || pending_w > 0 {
-                        first_ir = out.len() as u32;
-                        out.push(Op::new(OP_MOVE, pending as i32, 0, pending_w));
-                        pending = 0;
-                        pending_w = 0;
-                    }
-                }
-                let off = pending as i32;
                 let w = op.w.saturating_add(pending_w);
                 pending_w = 0;
-                let ir_idx = out.len();
-                if first_ir == u32::MAX {
-                    first_ir = ir_idx as u32;
+                let mut branch = Op::new(OP_JNZ, pending as i32, (open + 1) as i32, w);
+                if out[open].tag == OP_CACHE_JZ {
+                    branch.tag = OP_CACHE_JNZ;
+                    branch.aux = out[open].aux;
                 }
-                raw_to_ir[i] = first_ir;
-                out.push(Op::new(OP_JNZ, off, op.val, w));
-                fixups.push((ir_idx, op.val as usize));
-                if !balanced {
-                    pending = 0;
+                out.push(branch);
+                if out[open].tag != OP_NOP {
+                    out[open].b = out.len() as i32;
                 }
                 i += 1;
             }
-            _ => {
-                raw_to_ir[i] = out.len() as u32;
-                i += 1;
-            }
+            _ => unreachable!(),
         }
     }
-    let end_ir = out.len() as u32;
     if pending != 0 || pending_w > 0 {
         out.push(Op::new(OP_MOVE, pending as i32, 0, pending_w));
-    }
-    raw_to_ir[n] = end_ir;
-    for k in (0..n).rev() {
-        if raw_to_ir[k] == u32::MAX {
-            raw_to_ir[k] = raw_to_ir[k + 1];
-        }
-    }
-    for (ir_idx, raw_target) in fixups {
-        let tgt = if raw_target <= n {
-            raw_to_ir[raw_target]
-        } else {
-            out.len() as u32
-        };
-        out[ir_idx].b = tgt as i32;
     }
     out
 }
@@ -1332,8 +1101,7 @@ fn passthrough(raw: &[RawOp]) -> Vec<Op> {
 /// Classify raw loops for the trace/heatmap backend without altering ops.
 pub fn classify_trace(ops: &mut [RawOp]) -> Vec<LinearInfo> {
     let mut sides = Sides::default();
-    let protected = vec![false; ops.len()];
-    classify_loops(ops, &mut sides, 0, &protected);
+    classify_loops(ops, &mut sides);
     sides.linear
 }
 
@@ -1341,7 +1109,6 @@ pub fn build_program(
     mut raw: Vec<RawOp>,
     mut info: ParseInfo,
     optimize: bool,
-    max_steps: u64,
     verbose: bool,
 ) -> Program {
     let t_all = std::time::Instant::now();
@@ -1371,28 +1138,17 @@ pub fn build_program(
     }
     let mut sides = Sides::default();
     let mut t = std::time::Instant::now();
-    lexical_pass(&mut raw);
-    if verbose {
-        eprintln!("[bfr] optimize: lexical raw_ops={} ({:.3}s)", raw.len(), t.elapsed().as_secs_f64());
-    }
-    t = std::time::Instant::now();
     dead_store_pass(&mut raw);
     if verbose {
         eprintln!("[bfr] optimize: dead_store raw_ops={} ({:.3}s)", raw.len(), t.elapsed().as_secs_f64());
-    }
-    t = std::time::Instant::now();
-    const_prop_pass(&mut raw);
-    if verbose {
-        eprintln!("[bfr] optimize: const_prop raw_ops={} ({:.3}s)", raw.len(), t.elapsed().as_secs_f64());
     }
     t = std::time::Instant::now();
     let mut raw = compact_raw(raw);
     if verbose {
         eprintln!("[bfr] optimize: compact raw_ops={} ({:.3}s)", raw.len(), t.elapsed().as_secs_f64());
     }
-    let protected = vec![false; raw.len()];
     t = std::time::Instant::now();
-    classify_loops(&mut raw, &mut sides, max_steps, &protected);
+    classify_loops(&mut raw, &mut sides);
     if verbose {
         eprintln!(
             "[bfr] optimize: classify linear={} byte={} walk={} cache={} ({:.3}s)",
@@ -1404,12 +1160,7 @@ pub fn build_program(
         );
     }
     t = std::time::Instant::now();
-    let bal = compute_loop_balance(&raw);
-    if verbose {
-        eprintln!("[bfr] optimize: balance ({:.3}s)", t.elapsed().as_secs_f64());
-    }
-    t = std::time::Instant::now();
-    let ops = emit_optimized(&raw, &sides, &bal);
+    let ops = emit_optimized(&raw);
     if verbose {
         eprintln!(
             "[bfr] optimize: emit optimized_ops={} ({:.3}s), total {:.3}s",

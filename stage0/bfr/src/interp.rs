@@ -16,160 +16,56 @@ use crate::stats::{RunStats, StopReason};
 use crate::syscall::LinuxIo;
 use crate::tape::Tape;
 
-pub struct FallbackResult {
-    pub lp: isize,
-    pub limit_hit: bool,
-    pub tape_err: bool,
-}
-
-/// Execute raw body operations (Add/Move/JZ/JNZ) relative to `base_idx`.
-/// Used as an exact fallback for closed-form loops when flags/budget/range
-/// prevent the fast path.
+/// Run a retained loop body from a logical address. A walk can cross the
+/// current allocation after some iterations have already committed. Grow
+/// at the actual move and resume there, even if growth recenters the tape.
+/// Both execution engines refresh their cached pointers after this call.
 #[allow(clippy::too_many_arguments)]
-unsafe fn run_raw_body(
-    mem: *mut u8,
-    cap: isize,
-    base_off: i64,
-    base_idx: isize,
+pub(crate) fn run_raw_body(
+    tape: &mut Tape,
+    mut addr: i64,
     body: &[(u8, i32, u32)],
-    start_pc: usize,
+    mut pc: usize,
     steps: &mut u64,
-    dispatched: &mut u64,
     limit: u64,
     min_addr: &mut i64,
     max_addr: &mut i64,
-) -> FallbackResult {
-    let mut pc = start_pc;
-    let mut lp: isize = 0;
-    let len = body.len();
-    let mut count = 0u64;
-    loop {
-        if pc >= len {
-            return FallbackResult {
-                lp,
-                limit_hit: false,
-                tape_err: false,
-            };
+) -> (i64, StopReason) {
+    while pc < body.len() {
+        let (kind, val, weight) = body[pc];
+        pc += 1;
+        if kind == RAW_MOVE {
+            addr += val as i64;
         }
-        let (kind, val, w) = body[pc];
-        count += 1;
-        match kind {
-            RAW_ADD => {
-                let idx = base_idx + lp;
-                if (idx as usize) >= cap as usize {
-                    return FallbackResult {
-                        lp,
-                        limit_hit: false,
-                        tape_err: true,
+        if kind != RAW_NOP {
+            let index = tape.addr_to_index(addr).or_else(|| {
+                tape.grow_for_range(addr, addr)?;
+                tape.addr_to_index(addr)
+            });
+            let Some(index) = index else {
+                return (addr, StopReason::Tape);
+            };
+            *min_addr = (*min_addr).min(addr);
+            *max_addr = (*max_addr).max(addr);
+            let cell = &mut tape.mem[index];
+            match kind {
+                RAW_ADD => *cell = cell.wrapping_add(val as u8),
+                RAW_JZ | RAW_JNZ if (kind == RAW_JZ) == (*cell == 0) => {
+                    let Ok(target) = usize::try_from(val) else {
+                        return (addr, StopReason::Tape);
                     };
+                    pc = target;
                 }
-                let addr = idx as i64 - base_off;
-                if addr < *min_addr {
-                    *min_addr = addr;
-                }
-                if addr > *max_addr {
-                    *max_addr = addr;
-                }
-                let cell = mem.offset(idx);
-                *cell = (*cell).wrapping_add(val as u8);
-                *steps = steps.saturating_add(w as u64);
-                if *steps > limit {
-                    *steps = limit;
-                    return FallbackResult {
-                        lp,
-                        limit_hit: true,
-                        tape_err: false,
-                    };
-                }
-                pc += 1;
+                _ => {}
             }
-            RAW_MOVE => {
-                lp += val as isize;
-                let idx = base_idx + lp;
-                if (idx as usize) >= cap as usize {
-                    return FallbackResult {
-                        lp,
-                        limit_hit: false,
-                        tape_err: true,
-                    };
-                }
-                let addr = idx as i64 - base_off;
-                if addr < *min_addr {
-                    *min_addr = addr;
-                }
-                if addr > *max_addr {
-                    *max_addr = addr;
-                }
-                *steps = steps.saturating_add(w as u64);
-                if *steps > limit {
-                    *steps = limit;
-                    return FallbackResult {
-                        lp,
-                        limit_hit: true,
-                        tape_err: false,
-                    };
-                }
-                pc += 1;
-            }
-            RAW_NOP => {
-                *steps = steps.saturating_add(w as u64);
-                if *steps > limit {
-                    *steps = limit;
-                    return FallbackResult {
-                        lp,
-                        limit_hit: true,
-                        tape_err: false,
-                    };
-                }
-                pc += 1;
-            }
-            RAW_JZ | RAW_JNZ => {
-                let idx = base_idx + lp;
-                if (idx as usize) >= cap as usize {
-                    return FallbackResult {
-                        lp,
-                        limit_hit: false,
-                        tape_err: true,
-                    };
-                }
-                let addr = idx as i64 - base_off;
-                if addr < *min_addr {
-                    *min_addr = addr;
-                }
-                if addr > *max_addr {
-                    *max_addr = addr;
-                }
-                let z = *mem.offset(idx) == 0;
-                let take = if kind == RAW_JZ { z } else { !z };
-                *steps = steps.saturating_add(w as u64);
-                if *steps > limit {
-                    *steps = limit;
-                    return FallbackResult {
-                        lp,
-                        limit_hit: true,
-                        tape_err: false,
-                    };
-                }
-                if take {
-                    let t = val;
-                    if t < 0 {
-                        return FallbackResult {
-                            lp,
-                            limit_hit: false,
-                            tape_err: true,
-                        };
-                    }
-                    pc = t as usize;
-                } else {
-                    pc += 1;
-                }
-            }
-            _ => {
-                // Fallback bodies never contain I/O.
-                pc += 1;
-            }
+        }
+        *steps = steps.saturating_add(weight as u64);
+        if *steps > limit {
+            *steps = limit;
+            return (addr, StopReason::Limit);
         }
     }
+    (addr, StopReason::Normal)
 }
 
 #[repr(C)]
@@ -191,7 +87,7 @@ pub fn run_interp(
     out: &mut OutBuf,
     input: &mut InBuf,
     sys: &mut Option<LinuxIo>,
-    native: Option<crate::jit::NativeImage>,
+    native: Option<crate::jit::NativeImage<'_>>,
 ) -> RunStats {
     let mut stats = RunStats {
         program_ops: prog.folded_ops,
@@ -238,118 +134,113 @@ pub fn run_interp(
         Some(s) => s as *mut LinuxIo,
         None => std::ptr::null_mut(),
     };
-    let is_jit = matches!(cfg.backend, crate::cli::Backend::Jit) && cfg.max_steps == 0;
-    let mut engine: Option<crate::jit::RegionEngine> = match native {
-        Some(img) if is_jit => Some(crate::jit::RegionEngine::new_jit(
+    let is_jit = matches!(cfg.backend, crate::cli::Backend::Jit) && crate::jit::enabled(cfg);
+    let mut engine = (is_jit || native.is_some()).then(|| {
+        crate::jit::RegionEngine::new(
             prog as *const Program,
             tape as *mut Tape,
             out as *mut OutBuf,
             input as *mut InBuf,
             sys_ptr,
-            Some(img),
+            native,
+            is_jit,
             !cfg.quiet,
-        )),
-        Some(img) => crate::jit::RegionEngine::new(
-            img,
-            prog as *const Program,
-            tape as *mut Tape,
-            out as *mut OutBuf,
-            input as *mut InBuf,
-            sys_ptr,
-        ),
-        None if is_jit => Some(crate::jit::RegionEngine::new_jit(
-            prog as *const Program,
-            tape as *mut Tape,
-            out as *mut OutBuf,
-            input as *mut InBuf,
-            sys_ptr,
-            None,
-            !cfg.quiet,
-        )),
-        None => None,
-    };
+        )
+    });
 
-    macro_rules! try_enter {
-        ($lbl:lifetime) => {
-            if let Some(eng) = engine.as_mut() {
-                let ent = eng.lookup(pc);
-                if ent != 0 {
-                    let a = ptr as i64 - base_off;
-                    let outcome = eng.enter(
-                        (ent - 1) as usize,
-                        pc,
-                        a,
-                        steps,
-                        dispatched,
-                        min_addr,
-                        max_addr,
-                        pending_exit,
-                        pending_shape,
-                        pending_input,
-                        pending_start,
-                        &mut cache,
-                    );
-                    mem = tape.mem.as_mut_ptr();
-                    cap = tape.cap as isize;
-                    base_off = tape.base_off as i64;
-                    ptr = (outcome.a + base_off) as isize;
-                    steps = outcome.steps;
-                    dispatched = outcome.dispatched;
-                    min_addr = outcome.min_addr;
-                    max_addr = outcome.max_addr;
-                    pending_exit = outcome.pending_exit;
-                    pending_shape = outcome.pending_shape;
-                    pending_input = outcome.pending_input;
-                    pending_start = outcome.pending_start;
-                    if outcome.stop != 0 {
-                        if outcome.stop == 1 {
-                            tape_err_at = Some((outcome.next_pc, outcome.fail_addr));
-                            stop = StopReason::Tape;
-                        } else {
-                            stop = StopReason::Io;
-                        }
-                        break $lbl;
-                    }
-                    if outcome.guest_exited {
-                        stop = StopReason::Normal;
-                        break $lbl;
-                    }
-                    pc = outcome.next_pc;
-                    continue $lbl;
-                }
-            }
-        };
-    }
-
-    'outer: loop {
-        if pc >= nops {
-            break;
-        }
-        if engine.as_ref().is_some_and(|e| e.per_op_check()) {
-            try_enter!('outer);
-        }
-    macro_rules! tape_fail_at {
-        ($lo:expr, $hi:expr) => {{
-            let alo = ($lo as i64) - base_off;
-            let ahi = ($hi as i64) - base_off;
-            if let Some(shift) = tape.grow_for_range(alo, ahi) {
+    // Check once before dispatch, including fall-through and native exits.
+    'outer: while pc < nops {
+        if let Some(eng) = engine.as_mut() {
+            if eng.should_enter(pc) {
+                let a = ptr as i64 - base_off;
+                let outcome = eng.enter(
+                    pc,
+                    a,
+                    steps,
+                    dispatched,
+                    min_addr,
+                    max_addr,
+                    pending_exit,
+                    pending_shape,
+                    pending_input,
+                    pending_start,
+                    &mut cache,
+                );
                 mem = tape.mem.as_mut_ptr();
                 cap = tape.cap as isize;
                 base_off = tape.base_off as i64;
-                ptr += shift;
-                dispatched -= 1;
-                continue 'outer;
+                ptr = (outcome.a + base_off) as isize;
+                steps = outcome.steps;
+                dispatched = outcome.dispatched;
+                min_addr = outcome.min_addr;
+                max_addr = outcome.max_addr;
+                pending_exit = outcome.pending_exit;
+                pending_shape = outcome.pending_shape;
+                pending_input = outcome.pending_input;
+                pending_start = outcome.pending_start;
+                if outcome.stop != 0 {
+                    if outcome.stop == 1 {
+                        tape_err_at = Some((outcome.next_pc, outcome.fail_addr));
+                        stop = StopReason::Tape;
+                    } else {
+                        stop = StopReason::Io;
+                    }
+                    break 'outer;
+                }
+                if outcome.guest_exited {
+                    stop = StopReason::Normal;
+                    break 'outer;
+                }
+                pc = outcome.next_pc;
+                if !outcome.interpret_one {
+                    continue 'outer;
+                }
             }
-            tape_err_at = Some((pc, if alo < 0 { alo } else { ahi }));
-            stop = StopReason::Tape;
-            break 'outer;
-        }};
-    }
-    macro_rules! tape_fail {
-        ($idx:expr) => {
-            tape_fail_at!($idx, $idx)
-        };
-    }
+        }
+        macro_rules! tape_fail_at {
+            ($lo:expr, $hi:expr) => {{
+                let alo = ($lo as i64) - base_off;
+                let ahi = ($hi as i64) - base_off;
+                if let Some(shift) = tape.grow_for_range(alo, ahi) {
+                    mem = tape.mem.as_mut_ptr();
+                    cap = tape.cap as isize;
+                    base_off = tape.base_off as i64;
+                    ptr += shift;
+                    dispatched -= 1;
+                    continue 'outer;
+                }
+                tape_err_at = Some((pc, if alo < 0 { alo } else { ahi }));
+                stop = StopReason::Tape;
+                break 'outer;
+            }};
+        }
+        macro_rules! tape_fail {
+            ($idx:expr) => {
+                tape_fail_at!($idx, $idx)
+            };
+        }
+
+        macro_rules! run_body {
+            ($addr:expr, $body:expr, $start:expr, $walk:expr) => {{
+                let (end_addr, reason) = run_raw_body(
+                    tape, $addr, $body, $start, &mut steps, limit, &mut min_addr, &mut max_addr,
+                );
+                if reason != StopReason::Normal {
+                    if reason == StopReason::Tape {
+                        tape_err_at = Some((pc, end_addr));
+                    }
+                    stop = reason;
+                    break 'outer;
+                }
+                mem = tape.mem.as_mut_ptr();
+                cap = tape.cap as isize;
+                // Balanced loops may operate at an offset from the IR pointer.
+                // Only a walk changes the pointer's logical address.
+                let next = if $walk { end_addr } else { ptr as i64 - base_off };
+                base_off = tape.base_off as i64;
+                ptr = (next + base_off) as isize;
+            }};
+        }
 
         let op = unsafe { *ops.get_unchecked(pc) };
         dispatched += 1;
@@ -605,30 +496,7 @@ pub fn run_interp(
                     stop = StopReason::Limit;
                     break;
                 }
-                let fb = unsafe {
-                    run_raw_body(
-                        mem,
-                        cap,
-                        base_off,
-                        idx,
-                        &info.body,
-                        0,
-                        &mut steps,
-                        &mut dispatched,
-                        limit,
-                        &mut min_addr,
-                        &mut max_addr,
-                    )
-                };
-                if fb.tape_err {
-                    tape_err_at = Some((pc, (idx + fb.lp) as i64 - base_off));
-                    stop = StopReason::Tape;
-                    break;
-                }
-                if fb.limit_hit {
-                    stop = StopReason::Limit;
-                    break;
-                }
+                run_body!(addr, &info.body, 0, false);
                 pc += 1;
             }
             OP_SCAN => {
@@ -798,30 +666,7 @@ pub fn run_interp(
                         stop = StopReason::Limit;
                         break;
                     }
-                    let fb = unsafe {
-                        run_raw_body(
-                            mem,
-                            cap,
-                            base_off,
-                            idx,
-                            &info.body,
-                            1,
-                            &mut steps,
-                            &mut dispatched,
-                            limit,
-                            &mut min_addr,
-                            &mut max_addr,
-                        )
-                    };
-                    if fb.tape_err {
-                        tape_err_at = Some((pc, (idx + fb.lp) as i64 - base_off));
-                        stop = StopReason::Tape;
-                        break;
-                    }
-                    if fb.limit_hit {
-                        stop = StopReason::Limit;
-                        break;
-                    }
+                    run_body!(addr, &info.body, 1, false);
                     pc += 1;
                 }
             }
@@ -919,53 +764,15 @@ pub fn run_interp(
                     stop = StopReason::Limit;
                     break;
                 }
-                let base = idx + lp;
-                if (base as usize) >= cap as usize {
-                    tape_fail!(base);
-                }
-                let fb = unsafe {
-                    run_raw_body(
-                        mem,
-                        cap,
-                        base_off,
-                        base,
-                        &info.body,
-                        1,
-                        &mut steps,
-                        &mut dispatched,
-                        limit,
-                        &mut min_addr,
-                        &mut max_addr,
-                    )
-                };
-                if fb.tape_err {
-                    tape_err_at = Some((pc, (base + fb.lp) as i64 - base_off));
-                    stop = StopReason::Tape;
-                    break;
-                }
-                ptr = base + fb.lp;
-                if (ptr as usize) >= cap as usize {
-                    tape_fail!(ptr);
-                }
-                let pa = ptr as i64 - base_off;
-                if pa < min_addr {
-                    min_addr = pa;
-                }
-                if pa > max_addr {
-                    max_addr = pa;
-                }
-                if fb.limit_hit {
-                    stop = StopReason::Limit;
-                    break;
-                }
+                let resume_addr = addr + lp as i64;
+                run_body!(resume_addr, &info.body, 1, true);
                 pc += 1;
             }
             OP_IF_CLEAR => {
                 let idx = ptr + op.a as isize;
                 let d = op.b;
-                let didx = idx + d as isize;
-                if (idx as usize) >= cap as usize || (didx as usize) >= cap as usize {
-                    tape_fail_at!(idx.min(didx), idx.max(didx));
+                if (idx as usize) >= cap as usize {
+                    tape_fail!(idx);
                 }
                 let addr = idx as i64 - base_off;
                 if addr < min_addr {
@@ -973,13 +780,6 @@ pub fn run_interp(
                 }
                 if addr > max_addr {
                     max_addr = addr;
-                }
-                let da = addr + d as i64;
-                if da < min_addr {
-                    min_addr = da;
-                }
-                if da > max_addr {
-                    max_addr = da;
                 }
                 let x = unsafe { *mem.offset(idx) };
                 if x == 0 {
@@ -993,6 +793,12 @@ pub fn run_interp(
                         break;
                     }
                 } else {
+                    let didx = idx + d as isize;
+                    if (didx as usize) >= cap as usize {
+                        tape_fail_at!(idx.min(didx), idx.max(didx));
+                    }
+                    min_addr = min_addr.min(addr + d as i64);
+                    max_addr = max_addr.max(addr + d as i64);
                     let y = unsafe { *mem.offset(didx) };
                     let cost = op.w as u64 + 3 + 2 * x as u64 + 2 * y as u64 + 2 * d.unsigned_abs() as u64;
                     if steps.saturating_add(cost) <= limit {
@@ -1003,7 +809,6 @@ pub fn run_interp(
                         steps += cost;
                         pc += 1;
                     } else {
-                        // Pattern is only classified when max_steps == 0.
                         steps = limit;
                         stop = StopReason::Limit;
                         break;
@@ -1011,7 +816,6 @@ pub fn run_interp(
                 }
             }
             OP_CACHE_JZ => {
-                try_enter!('outer);
                 let idx = ptr + op.a as isize;
                 if (idx as usize) >= cap as usize {
                     tape_fail!(idx);
@@ -1045,7 +849,9 @@ pub fn run_interp(
                         let ci = (h >> (64 - CACHE_BITS)) as usize;
                         let e = cache[ci];
                         if e.shape == op.aux && e.input == input {
-                            let cost = e.steps;
+                            // The header can include pointer moves specific to
+                            // this site. Only the body cost is shared.
+                            let cost = (op.w as u64).saturating_add(e.steps);
                             if steps.saturating_add(cost) <= limit {
                                 let mut output = e.output;
                                 unsafe {
@@ -1063,14 +869,13 @@ pub fn run_interp(
                                 }
                                 steps += cost;
                                 pc = op.b as usize;
-                                try_enter!('outer);
                                 continue;
                             }
                         } else {
                             pending_exit = (op.b as usize).wrapping_sub(1);
                             pending_shape = op.aux;
                             pending_input = input;
-                            pending_start = steps;
+                            pending_start = steps.saturating_add(op.w as u64);
                         }
                     }
                 }
@@ -1085,10 +890,8 @@ pub fn run_interp(
                 } else {
                     pc += 1;
                 }
-                try_enter!('outer);
             }
             OP_CACHE_JNZ => {
-                try_enter!('outer);
                 let idx = ptr + op.a as isize;
                 if (idx as usize) >= cap as usize {
                     tape_fail!(idx);
@@ -1141,10 +944,8 @@ pub fn run_interp(
                     }
                     pc += 1;
                 }
-                try_enter!('outer);
             }
             OP_JZ => {
-                try_enter!('outer);
                 let idx = ptr + op.a as isize;
                 if (idx as usize) >= cap as usize {
                     tape_fail!(idx);
@@ -1168,10 +969,8 @@ pub fn run_interp(
                 } else {
                     pc += 1;
                 }
-                try_enter!('outer);
             }
             OP_JNZ => {
-                try_enter!('outer);
                 let idx = ptr + op.a as isize;
                 if (idx as usize) >= cap as usize {
                     tape_fail!(idx);
@@ -1195,7 +994,6 @@ pub fn run_interp(
                 } else {
                     pc += 1;
                 }
-                try_enter!('outer);
             }
             OP_SET => {
                 let idx = ptr + op.a as isize;
@@ -1243,7 +1041,7 @@ pub fn run_interp(
         } else {
             eprintln!(
                 "[bfr] error: data pointer out of tape bounds (address {addr}, op #{opc}, --max-tape {})",
-                tape.cap
+                tape.max_cap
             );
         }
     }
@@ -1251,7 +1049,7 @@ pub fn run_interp(
         stats.jit_code_bytes = eng.code_bytes();
         stats.jit_chunks = eng.region_count();
         stats.jit_entries = eng.region_count();
-        if eng.is_jit() && eng.is_dirty() {
+        if !cfg.no_cache && cfg.optimize && cfg.fold && eng.is_jit() && eng.is_dirty() {
             stats.jit_image = eng.export_image();
         }
     }

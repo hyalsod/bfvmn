@@ -7,7 +7,7 @@
 //!
 //! File layout (little-endian):
 //!   0..8    magic "BFRCACHE"
-//!   8..12   version (currently 8)
+//!   8..12   version (currently 11)
 //!   12..16  flags (bit 0 fold, bit 1 optimize)
 //!   16..40  hash[0..3] (hash + length)
 //!   40..72  payload_raw, payload_len, native_raw, native_len (u64 each)
@@ -27,7 +27,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"BFRCACHE";
-const VERSION: u32 = 8;
+const VERSION: u32 = 11;
 const HEADER_LEN: usize = 72;
 const FLAG_FOLD: u32 = 1;
 const FLAG_OPT: u32 = 2;
@@ -75,9 +75,10 @@ pub fn read_cache_any(
     hash: [u64; 3],
     fold: bool,
     optimize: bool,
+    load_native: bool,
 ) -> Option<(CacheFile, PathBuf)> {
     for p in paths {
-        if let Some(cf) = read_cache(p, hash, fold, optimize) {
+        if let Some(cf) = read_cache(p, hash, fold, optimize, load_native) {
             return Some((cf, p.clone()));
         }
     }
@@ -238,11 +239,6 @@ fn encode_program(p: &Program) -> Vec<u8> {
         w.u8(c.count);
         w.i32(c.low);
         w.i32(c.high);
-        w.u32(c.sig.len() as u32);
-        for &(k, v) in &c.sig {
-            w.u8(k);
-            w.i32(v);
-        }
     }
     w.buf
 }
@@ -378,20 +374,11 @@ fn decode_program(buf: &[u8]) -> Option<Program> {
         let count = r.u8()?;
         let low = r.i32()?;
         let high = r.i32()?;
-        let ns = r.u32()? as usize;
-        if ns > 1_000_000 {
-            return None;
-        }
-        let mut sig = Vec::with_capacity(ns);
-        for _ in 0..ns {
-            sig.push((r.u8()?, r.i32()?));
-        }
         cache.push(CacheInfo {
             offsets,
             count,
             low,
             high,
-            sig,
         });
     }
     if r.pos != buf.len() {
@@ -430,7 +417,13 @@ fn decompress_block(data: &[u8], raw_len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn read_cache(path: &Path, hash: [u64; 3], fold: bool, optimize: bool) -> Option<CacheFile> {
+fn read_cache(
+    path: &Path,
+    hash: [u64; 3],
+    fold: bool,
+    optimize: bool,
+    load_native: bool,
+) -> Option<CacheFile> {
     let data = fs::read(path).ok()?;
     if data.len() < HEADER_LEN || &data[..8] != MAGIC {
         return None;
@@ -460,8 +453,14 @@ pub fn read_cache(path: &Path, hash: [u64; 3], fold: bool, optimize: bool) -> Op
         return None;
     }
     let payload = decompress_block(&data[base..base + payload_len], payload_raw)?;
-    let native = decompress_block(&data[base + payload_len..], native_raw)?;
     let program = decode_program(&payload)?;
+    drop(payload);
+    // Interpreter and step-limited runs need only the IR block.
+    let native = if load_native {
+        decompress_block(&data[base + payload_len..], native_raw)?
+    } else {
+        Vec::new()
+    };
     Some(CacheFile { program, native })
 }
 

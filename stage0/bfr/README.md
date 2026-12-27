@@ -75,8 +75,9 @@ Exit codes: `0` normal (or guest exit status), `1` runtime/IO/tape error,
 
 ## Optimizations
 
-- **Lexical**: run-length folding, merging/cancelling adjacent same-direction
-  `+/-` and `>/<`, weight transfer.
+- **Lexical**: the parser folds repeated commands. The store scan merges
+  adjacent moves and combines additions at the same offset, retaining their
+  original step weights.
 - **Peephole / dead code**: dead-store elimination inside straight-line blocks
   (an addition overwritten before any read), no-op removal, constant
   propagation; loops known to be zero are skipped, `[` on a known nonzero cell
@@ -91,48 +92,73 @@ Exit codes: `0` normal (or guest exit status), `1` runtime/IO/tape error,
 - **Step counting**: optimized ops keep original command weights; reported steps
   match the original folded operations.
 
-The folding is what makes large programs practical: the generated BF is much
-larger than the stage1 source, and a single folded operation can cover a whole
-run of `+ - > <` characters. Step counts remain comparable because folding does
-not change the weight of each character.
+The optimizer propagates known values while compacting the folded stream in
+place. For example, `[>][-]` exits the scan on a zero cell, so the second loop
+costs only its opening bracket. The optimizer repairs bracket links during
+compaction and again when emitting IR. Loop classification tracks pointer
+displacement on a stack as brackets close. A nested loop that can move the
+pointer also makes its enclosing loop's displacement unknown.
+
+The byte-loop classifier groups candidates by operation and scratch layout.
+It checks relative jumps and body weights before reusing a pair of iteration
+costs and the fallback code. Conditional clears recognize both `[[-]>[-]<]`
+and `[>[-]<[-]]`. A zero source skips the second cell in either order.
+
+The loop cache shares results across sites with matching operations, body
+weights and input cells. Each site pays its own entry cost, including any
+pointer moves folded into the opening bracket. The cached cost covers the
+body and closing bracket across all iterations.
 
 ## Backends and cache
 
 - **Interpreter** (default): dispatches optimized IR directly. Hot paths use raw
   pointers and closed-form loop fast paths; loop result caching reduces repeated
   dispatch.
-- **JIT** (`--jit` / `--fast`): `jit.rs` compiles supported IR (`Add`, `Move`,
-  `Out`, `In`, `Clear`, `Linear` including even steps, `IfClear`, `Set`, `JZ`,
-  `JNZ`, `CacheJZ`, `CacheJNZ`, `Nop`) into position-independent x86-64 machine
-  code. Common fast paths are emitted inline, including closed-form `Byte` and
-  loop-cache lookups (`CacheJZ`/`CacheJNZ`); `Scan`, `Walk`, even-step `Linear`
-  and rare fallbacks call Rust helpers through `JitCtx`. Tape growth checks are
-  compact bounds tests with out-of-line cold stubs, min/max tracking uses
-  conditional moves, and short jumps are relaxed to rel8, which keeps per-op
-  code small. JIT performs runtime hot-region compilation: execution starts in
-  the interpreter with no native code. Candidate regions are derived from the
-  IR (explicit backward-branch loops up to 2048 ops, cache loops and short
-  nearby glue within a 48 MB budget); the interpreter counts entries at each
-  candidate region start pc, and once a candidate has been entered 512 times
-  it is compiled on the spot into executable memory and later entries run
-  natively.
-  Previously compiled hot-region images are loaded from `.bfr_cache` and start
-  as native regions; newly compiled regions are appended and the updated image
-  is written back to the cache. Whole-program AOT images are ignored by the
-  JIT. Statistics report the regions actually used during the run. Without
-  `--quiet`, optimization passes, cache lookup, hot-region compilation
-  triggers and native run entry are reported on stderr.
+- **JIT** (`--jit` / `--fast`) compiles hot regions to position-independent x86-64
+  machine code. The interpreter counts dispatched IR operations in aligned
+  windows of 256 instructions, including entries through branches into the
+  middle of a window. A window initially needs 65,536 dispatches to trigger
+  compilation. Every 16 MiB of resident machine code multiplies the threshold
+  by four, reserving room for frequently executed code reached later in large
+  programs. The JIT caps the combined machine code at 96 MiB.
+
+  Adjacent additions, clears, conditional clears, odd-step linear transfers,
+  byte loops, a final pointer move and a branch on its destination can share a tape bounds check and
+  a single update for fixed step weights. Within a straight-line sequence the
+  emitter tracks known zero cells. It can omit a temporary write and source
+  restore in a copy while charging both loops. Byte loops require two zero
+  scratch cells. An entry guard checks them when earlier writes cannot prove
+  that condition.
+  If the check fails or execution enters a fused sequence midway, the
+  interpreter handles one instruction and checks for native code again.
+  The optimizer recognizes marker rewinds such as `[-<<]` and walks with
+  nested transfers. Native regions check the footprint of each iteration
+  before applying its effects. A failed guard resumes at the current cell
+  with completed iterations already charged. The opening bracket and the
+  dispatch are counted once when the walk finishes. Scans, even-step linear
+  loops and walks with transfer weights above `i32::MAX` use Rust helpers.
+
+  A jump or fall-through to another native entry keeps the tape pointer,
+  counters and address range in registers. The runtime resolves region-relative
+  offsets into a table of entry addresses when it installs each region. On
+  x86-64 the table uses eight bytes per IR instruction plus one exit slot.
+
+  The JIT loads cached regions at startup and saves newly compiled regions on
+  exit. It ignores whole-program AOT images. With a nonzero `--max-steps`,
+  both native backends use the interpreter to enforce the limit, including on
+  cache hits. Use `--stats-json` to inspect `jit_chunks` and `jit_code_bytes`.
 - **AOT** (`--aot`): ahead-of-time compilation reusing JIT code generation.
   Before execution it compiles either the whole program as one function when
-  the estimated image fits 32 MB, or static hot regions (explicit backward
-  loops, cache loops and nearby glue within a 48 MB budget) that the
-  interpreter enters at any pc inside a region. The native image is stored
+  the estimated image fits 32 MiB, or static hot regions (explicit backward
+  loops, cache loops and nearby glue within a 48 MiB budget) that the
+  interpreter enters at instruction boundaries outside fused sequences.
+  The native image is stored
   with the optimized IR in `.bfr_cache`; later runs load and execute it
-  directly without compiling. Native code uses only relative jumps and indirect
-  calls through the context, so it can be reused across processes. The stored
+  directly. Region jumps and helper calls use process-local addresses from
+  the execution context, so the image can be reused across processes. The stored
   image carries a region table (`start`, `end`, code offset) plus a
   whole-program flag; no separate compile/run-image step is needed.
-- **Cache** (`cache.rs`): magic `BFRCACHE`, version 8, 72-byte header holding
+- **Cache** (`cache.rs`): magic `BFRCACHE`, version 11, 72-byte header holding
   version, flags, a 128-bit content hash plus the 64-bit file length (192 bits
   total), and uncompressed/compressed lengths of IR and native code. Both IR and
   native code are stored with LZ4 block compression. Candidate paths are: next
@@ -140,9 +166,10 @@ not change the weight of each character.
   `%USERPROFILE%\AppData\LocalLow\bfr\cache\<hash[0]>.bfr_cache`. A mismatched
   or corrupt cache is ignored and rebuilt.
 
-The cache is keyed by the source content hash and the fold/optimize flags, so
-changing either the program or the flags causes a rebuild instead of loading a
-stale result.
+The cache key includes the program content hash and folding and optimization
+flags. The embedded native image uses `BFRN` version 3 and identifies the
+calling convention. If only the native version or calling convention differs,
+the runner can reuse the IR and regenerate machine code.
 
 ## Heatmaps
 
