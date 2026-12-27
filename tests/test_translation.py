@@ -76,6 +76,27 @@ class TranslationTest(unittest.TestCase):
                 self.check_translation(
                     f'>1 k1#0x12345678 <1 k1#0xabcdef12 {op}1@1 .1')
 
+    def test_wide_product_and_operand_aliases(self):
+        for a, b in ((0, 1), (0xffffffff, 0xffffffff), (0x80000000, 2),
+                     (0x12345678, 0x90abcdef)):
+            prefix = f'k1#{a} >1 k1#{b} >1 c1@0 *1@1 '
+            for suffix in ('>1 c1@0 u1@1', '<1 u1@0', '<1#2 u1@1',
+                           '>1 c1@1 u1@0', '<1 c1@0 u1@1'):
+                source = prefix + suffix + ' .1'
+                with self.subTest(source=source):
+                    self.check_translation(source)
+                    chunks = []
+                    tr = Translator(sink=chunks.append)
+                    tr.stream(source)
+                    self.assertEqual(b''.join(chunks), translate(source).encode())
+                    self.assertEqual('mul-wide' in tr.stats, suffix != '<1 c1@0 u1@1')
+
+    def test_small_signed_displacements(self):
+        for delta in (2, 4, 127, 128, 255):
+            self.check_translation(
+                f'k1#0xffffffff a1#{delta} >1 k1#0 b1#{delta} >1 '
+                f'k1#{delta} b1#{delta} >1 k1#{0x1000000 - delta} a1#{delta}')
+
     def test_multiply_and_compare(self):
         for op in '*st':
             for suffix in ('', '@2', '@1'):
@@ -98,6 +119,34 @@ class TranslationTest(unittest.TestCase):
     def test_large_shift(self):
         self.check_translation('k1#1 G1#32 k2#2 H2#33 k3#0x80000000 I3#32')
 
+    def test_byte_partition_and_aliased_copy(self):
+        for shift in (0, 8, 16, 24):
+            for pivot in (0, 1, 127, 255, 256):
+                self.check_translation(
+                    f'k1#0xff807f00 c1@0 H1#{shift} A1#255 L1#{pivot} .1 '
+                    f'k2#0x00807fff >2 c2@0 H2#{shift} A2#255 L2#{pivot} .2')
+
+    def test_equal_byte_carry_and_borrow(self):
+        # A carry or borrow across a 0xff operand leaves the byte unchanged.
+        for op in 'qr':
+            self.check_translation(
+                f'>1#3 k1#0xffffffff <1#3 k1#0x81230001 {op}1@3 .1 '
+                f'k2#0x007fffff {op}2@0 .2 k3#0x80000000 {op}3@0 .3')
+        self.check_translation('k1#0x00ffffff +1 k2#0x01000000 -2 k3#0 -3')
+
+    def test_mask_borrow_and_sign_boundaries(self):
+        for pivot in (0xff, 0x100, 0xff0100, 0x80000000, 0xfffffffe):
+            for value in (pivot - 1, pivot, pivot + 1):
+                self.check_translation(
+                    f'k1#{value} L1#{pivot} k2#{value} J2#{pivot} '
+                    f'k3#{value} a3#{pivot}')
+        self.check_translation(
+            'k1#0x81fe7f80 X1#0x81807fff k2#0x12345678 O2#0x8001ff00 '
+            'k3#0xfedcba98 A3#0xff017f03')
+        for n in (7, 8, 15, 16, 23, 24, 31):
+            self.check_translation(
+                f'k1#0x81234567 I1#{n} k2#0x71234567 H2#{n} k3#0xffff0001 G3#{n}')
+
     def test_counted_pointer_moves(self):
         source = 'k1#2 [1 >1#57 a1#6 <1#57 -1 ]1 >1#0 >1#57 c2@0 .1 >2# comment\n'
         self.check_translation(source)
@@ -117,6 +166,14 @@ class TranslationTest(unittest.TestCase):
         self.check_translation(
             '>2#577 k2#0x87654321 <2#577 k2#321 f2@256 >2 .2 '
             'k2#0xbadc0ffe <2 F2@256 f2@256 >2 .2')
+
+    def test_indexed_word_rewinds_across_nibble_boundaries(self):
+        # Write first, then revisit in reverse order so aliasing two walks
+        # or leaving a stale rewind mark changes the observed result.
+        indices = (0, 15, 16, 31, 255, 256, 271, 511)
+        writes = [f'k1#{i} >1 k1#{0xaabb0000 + i} <1 F1@256' for i in indices]
+        reads = [f'k1#{i} f1@256 >1 .1 <1' for i in reversed(indices)]
+        self.check_translation(' '.join(writes + reads))
 
     def test_indexed_word_24bit(self):
         out = run(

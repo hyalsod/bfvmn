@@ -4,10 +4,9 @@
 
 BF cells are 8 bits with no bitwise instructions, so `a OP b` is computed by
 splitting both operands into 8 bits (0/1 cells), combining bit by bit and
-recombining the result. Bit extraction uses a complement-swap loop: keep a
-pair (p, q) with exactly one cell set, decrement n and swap p/q on each step;
-after n steps p == 1 iff n is even, which gives the next bit of the quotient
-during repeated halving.
+recombining the result. With contiguous scratch, repeated halving consumes
+pairs of units and records each remainder. A complement-swap loop handles
+noncontiguous scratch.
 
 All operations take explicit scratch cell lists `T` and clear them before and
 after use. `byte_to_bits` needs 6 scratch cells, `byte_bitop` needs 26; the
@@ -103,86 +102,33 @@ class RuntimeOpsMixin:
     # ==================== Byte bitwise ops (runtime) ====================
     def byte_bitop(self, a: int, b: int, out: int, kind: str,
                    T: list[int]) -> "BF":
-        """out = a OP b (OP in and/or/xor); a, b preserved.
+        """Combine byte copies destructively while preserving both input bytes.
 
-        Splits a and b with byte_to_bits, combines bit by bit into res, then
-        recombines with bits_to_byte. T needs 26 cells:
-        ba(8) + bb(8) + res(8) + 2 temps.
+        Consume x and y directly into the output, using each bit's weight.
+        For XOR, a set x contributes its weight and consumes a matching y
+        to cancel it. Only an unmatched y can then contribute separately.
         """
-        assert len(T) >= 26, f"byte_bitop 需要 26 个临时格，得到 {len(T)}"
-        ba = T[0:8]
-        bb_ = T[8:16]
-        res = T[16:24]
-        tmp = T[24:26]
-        self.byte_to_bits(a, ba, T[16:22])
-        self.byte_to_bits(b, bb_, T[16:22])
-        for i in range(8):
-            self.clear(res[i])
+        assert len(T) >= 26 and out not in T
+        left, right = T[:8], T[8:16]
+        self.byte_to_bits(a, left, T[16:22])
+        self.byte_to_bits(b, right, T[16:22])
+        self.clear(out)
+        for i, (x, y) in enumerate(zip(left, right)):
+            weight = 1 << i
+            self.loop(x).dec(x)
             if kind == "and":
-                self._bit_and2(ba[i], bb_[i], res[i], tmp[0], tmp[1])
-            elif kind == "or":
-                self._bit_or2(ba[i], bb_[i], res[i], tmp[0], tmp[1])
+                self.loop(y).dec(y).add(out, weight).endloop(y)
+                self.endloop(x).clear(y)
+                continue
+            if kind == "or":
+                self.setv(y, 1)
             else:
-                self._bit_xor2(ba[i], bb_[i], res[i], tmp[0], tmp[1])
-        self.bits_to_byte(res, out, tmp)
-        for t in T:
+                self.add(out, weight)
+                self.loop(y).dec(y).add(out, -weight).endloop(y)
+            self.endloop(x)
+            self.loop(y).dec(y).add(out, weight).endloop(y)
+        for t in T[16:]:
             self.clear(t)
-        return self
-
-    def _bit_and2(self, x: int, y: int, out: int, sp: int, sp2: int) -> "BF":
-        """out = x & y for x, y in {0,1}; x, y preserved.
-
-        `x & y = (y == 1) ? x : 0`, driven by a one-shot copy of y in sp.
-        """
-        assert len({x, y, out, sp, sp2}) == 5
-        self.clear(out)
-        self.clear(sp)
-        self.ncopy(y, sp, out)          # sp = y (out used as tmp, then cleared)
-        self.clear(out)
-        self.at(sp).raw("[")
-        self.dec(sp)
-        self.clear(sp2)
-        self.ncopy(x, out, sp2)         # out += x
-        self.at(sp).raw("]")
-        self.clear(sp)
-        self.clear(sp2)
-        return self
-
-    def _bit_or2(self, x: int, y: int, out: int, sp: int, sp2: int) -> "BF":
-        """out = x | y (0/1); x, y preserved."""
-        assert len({x, y, out, sp, sp2}) == 5
-        self.clear(out)
-        # 1) copy y into its own cell sp (sp2 as tmp)
-        self.clear(sp)
-        self.ncopy(y, sp, sp2)          # sp = y
-        # 2) copy x into out (sp2 as tmp; ncopy already cleared it)
-        self.clear(out)
-        self.ncopy(x, out, sp2)         # out = x
-        # 3) if sp (i.e. y) is 1, out = 1
-        self.at(sp).raw("[")
-        self.dec(sp)
-        self.setv(out, 1)
-        self.at(sp).raw("]")
-        self.clear(sp)
-        self.clear(sp2)
-        return self
-
-    def _bit_xor2(self, x: int, y: int, out: int, sp: int, sp2: int) -> "BF":
-        """out = x ^ y (0/1); x, y preserved. Identity: (x+y) - 2*(x&y)."""
-        assert len({x, y, out, sp, sp2}) == 5
-        self._bit_and2(x, y, sp, out, sp2)   # sp = x & y (out as temp)
-        self.clear(out)
-        self.clear(sp2)
-        self.ncopy(x, out, sp2)              # out = x
-        self.clear(sp2)
-        self.ncopy(y, out, sp2)              # out = x + y  ∈ 0..2
-        self.at(sp).raw("[")
-        self.dec(sp)
-        self.at(out).raw("-")
-        self.at(out).raw("-")
-        self.at(sp).raw("]")
-        self.clear(sp)
-        self.clear(sp2)
         return self
 
     # ==================== 32-bit bitwise ops ====================
@@ -204,88 +150,47 @@ class RuntimeOpsMixin:
 # ==================== 32-bit compare (runtime) ====================
     def w_lt_var(self, a: list[int], b: list[int], out: list[int],
                  T: list[int]) -> "BF":
-        """out = (a < b) ? 1 : 0 (32-bit unsigned); a, b preserved.
+        """Compare preserved words by propagating the borrow from low to high.
 
-        Scans from the high byte down, tracking eq (all higher bytes equal)
-        and lt (a < b already decided); if eq, lt |= (a[j] < b[j]) and
-        eq = (a[j] == b[j]). The result goes to out[0], other bytes cleared.
-        T needs 10 cells: eq/lt/g/ltf/sp plus 5 for the inner lt_var.
+        Only the final borrow is written to out, so either input may alias it.
+        Each paired decrement consumes the two scratch copies for reuse.
         """
-        assert len(T) >= 10 and len(set(T)) == len(T)
-        assert out[0] not in T, "w_lt_var 的 out 不能出现在临时格表里"
-        eq, lt, g, ltf, sp = T[0], T[1], T[2], T[3], T[4]
-        inner = T[5:10]
-        self.setv(eq, 1)
-        self.clear(lt)
-        for j in range(3, -1, -1):
-            # g = one-shot copy of eq
-            self.clear(g)
-            self.ncopy(eq, g, sp)
-            self.at(g).raw("[")
-            self.dec(g)
-            # lt |= (a[j] < b[j])
-            self.lt_var(a[j], b[j], ltf, inner)
-            self.at(ltf).raw("[")
-            self.dec(ltf)
-            self.setv(lt, 1)
-            self.at(ltf).raw("]")
-            if j:
-                # Equality of two bytes is equality of their modular difference to zero.
-                self.clear(inner[0]).clear(inner[1])
-                self.ncopy(a[j], inner[0], sp)
-                self.ncopy(b[j], inner[1], sp)
-                self.b_sub(inner[0], inner[1])
-                self.iszero(inner[0], eq, sp)
-                self.clear(inner[0])
-            self.at(g).raw("]")
-            self.clear(g)
-        for j in range(4):
-            self.clear(out[j])
-        self.at(lt).raw("[")
-        self.dec(lt)
-        self.inc(out[0])
-        self.at(lt).raw("]")
-        self.clear(eq)
-        self.clear(lt)
-        self.clear(sp)
+        left, flag, join, right, borrow = T[:5]
+        self.clear(left).clear(flag).clear(right).clear(borrow)
+        for x, y in zip(a, b, strict=True):
+            self.ncopy(x, left, flag).ncopy(y, right, flag)
+            self.update_borrow(left, flag, join, right, borrow)
+        self.w_set_const(out, 0).move_val(borrow, out[0])
         return self
+
     # ==================== 32-bit mul / div / rem (runtime) ====================
     def w_mul_var(self, a: list[int], b: list[int], out: list[int],
                   T: list[int]) -> "BF":
-        """out = (a * b) mod 2^32 (unsigned); a, b preserved.
+        """Compute low32(a * b) a byte at a time, preserving both inputs.
 
-        Shift-add: for each of the 32 bits of b (LSB first), add the shifted a
-        to acc if the bit is set, then shift a left by 1; bits above 32 are
-        dropped mod 2^32. T needs 32 cells: T[0:4]=sh (shifted a), T[4:8]=acc,
-        T[8:30]=w_add_var temps (22), T[30]=bit, T[31]=spare.
+        Byte j contributes only to accumulator bytes j..3. Restart the
+        multiplicand at that offset for each byte, so a zero multiplier
+        byte and its leading zero bits need no shift or addition rounds.
         """
-        assert len(T) >= 32, f"w_mul_var 需要 32 个临时格，得到 {len(T)}"
-        assert out[0] not in T, "w_mul_var 的 out 不能出现在临时格表里"
-        sh = T[0:4]
-        acc = T[4:8]
-        wt = T[8:30]
-        bitf, sp = T[30], T[31]
-        self.w_copy(sh, a, sp)              # sh = a
-        for j in range(4):
-            self.clear(acc[j])              # acc = 0
-        count, pending = wt[20], wt[21]
-        work = wt[:20]
-        for byte in b:
-            self.clear(pending).ncopy(byte, pending, sp)
-            self.setv(count, 8)
-            self.loop(count).dec(count)
-            self._div2(pending, work, remainder=bitf)
-            self.loop(bitf).dec(bitf)
-            self.w_add_var(acc, sh, work, keep_src=True)
-            self.endloop(bitf)
-            self.w_shl_const(sh, 1, work)
-            self.endloop(count)
-        self.w_copy(out, acc, sp)
-        for j in range(4):
-            self.clear(acc[j])
-            self.clear(sh[j])
-        for t in T:
-            self.clear(t)
+        assert len(T) >= 32 and out[0] not in T
+        shifted, acc, work = T[:4], T[4:8], T[8:19]
+        pending, bit, tmp = T[29:32]
+        self.w_set_const(acc, 0)
+        for j, byte in enumerate(b):
+            part = shifted[:NBYTES - j]
+            self.clear(pending).ncopy(byte, pending, tmp)
+            for dst, src in zip(part, a):
+                self.clear(dst).ncopy(src, dst, tmp)
+            self.loop(pending)
+            self._div2(pending, work, remainder=bit)
+            self.loop(bit).dec(bit)
+            self.w_add_var(acc[j:], part, work[:6])
+            self.endloop(bit)
+            self._shl1(part, work)
+            self.endloop(pending)
+        self.w_copy(out, acc, tmp)
+        for cell in T:
+            self.clear(cell)
         return self
 
     def _get_bit32(self, w: list[int], i: int, out: int, T: list[int]) -> "BF":

@@ -32,78 +32,52 @@ class WordOpsMixin:
 
     # ==================== Runtime byte compare ====================
     def lt_var(self, a: int, b: int, out: int, T: list[int]) -> "BF":
-        """Compare two bytes, consuming temporary copies until one reaches zero."""
+        """Compare two preserved bytes with an initial borrow of zero."""
         assert out not in T and len(T) >= 4
-        if T[1:3] == [T[0] + 1, T[0] + 2]:
-            ua, flag, join, ub = T[:4]
-            self.clear(out).clear(ua).clear(ub).clear(flag)
-            self.ncopy(a, ua, flag).ncopy(b, ub, flag)
-            self.decrement_pair(ua, flag, join, ub, out, 1)
-            self.clear(ua)
-            return self
-        ua, ub, wf, h = T[0], T[1], T[2], T[3]
-        self.clear(out)
-        self.clear(ua)
-        self.ncopy(a, ua, h)
-        self.clear(ub)
-        self.ncopy(b, ub, h)
-        self.at(ub).raw("[")
-        self.dec(ub)
-        self.iszero(ua, wf, h)
-        self.at(wf).raw("[")
-        self.dec(wf)
-        self.setv(out, 1)
-        self.clear(ub)
-        self.at(wf).raw("]")
-        self.dec(ua)
-        self.at(ub).raw("]")
-        self.clear(ua)
-        self.clear(ub)
-        self.clear(wf)
-        self.clear(h)
-        return self
+        left, flag, join, right = T[:4]
+        self.clear(out).clear(left).clear(right).clear(flag)
+        self.ncopy(a, left, flag).ncopy(b, right, flag)
+        return self.update_borrow(left, flag, join, right, out)
 
     # ==================== 32-bit runtime add / subtract ====================
     def w_add_var(self, dst: list[int], src: list[int], T: list[int],
-                  keep_src: bool = True) -> "BF":
-        """dst = (dst + src) mod 2^32; src preserved iff keep_src.
+                  keep_src: bool = True, carry_out: int | None = None,
+                  *, subtract: bool = False) -> "BF":
+        """Add or subtract equal-length byte vectors using six scratch cells.
 
-        For bytes a, b, `t = (a+b) mod 256 < a` holds exactly when a+b
-        overflows (for b in 1..255); the cin addition is tested the same way
-        and both carries are OR-ed.
+        Compare the final wrapped sum with the original byte. A smaller sum
+        means carry, a larger sum means no carry. Equality means the addend
+        plus carry was 0 or 256, so the incoming carry already has the right
+        value. Subtraction uses the reverse comparison for borrow.
+
+        The source is consumed unless keep_src. The optional carry or borrow
+        output must be separate from the operands and scratch cells.
         """
-        cin, old, copy, c1, c2, sp = T[:6]
-        LT = T[7:11]
-
-        self.clear(cin)
-        for j in range(NBYTES):
-            a = dst[j]
-            b = src[j]
-            # ---- Step 1: a += b, carry1 = (new a < old a) ----
-            if j < NBYTES - 1:
-                self.clear(old)
-                self.ncopy(a, old, sp)
-            if keep_src and a != b:
-                self.ncopy(b, a, sp)
+        left, flag, join, right, carry, copy = T[:6]
+        old, result = (left, right) if subtract else (right, left)
+        consume = self.b_sub if subtract else self.b_add
+        for cell in T:
+            self.clear(cell)
+        for j, (a, b) in enumerate(zip(dst, src, strict=True)):
+            need_carry = j + 1 < len(dst) or carry_out is not None
+            if need_carry:
+                self.ncopy(a, old, flag)
+            if a == b:
+                self.ncopy(a, copy, flag)
+                consume(a, copy)
             elif keep_src:
-                self.clear(copy)
-                self.ncopy(b, copy, sp)
-                self.b_add(a, copy)
+                self.ncopy(b, a, flag, subtract=subtract)
             else:
-                self.b_add(a, b)
-            if j == NBYTES - 1:
-                self.b_add(a, cin)
+                consume(a, b)
+            if not need_carry:
+                consume(a, carry)
                 break
-            self.lt_var(a, old, c1, LT)
             if j:
-                self.loop(cin).dec(cin).inc(a)
-                self.iszero(a, c2, sp)
-                self.loop(c2).dec(c2).setv(c1, 1).endloop(c2)
-                self.endloop(cin)
-            self.move_val(c1, cin)
-        self.clear(cin)                     # drop carry out of the top byte (mod 2^32)
-        for t in T:
-            self.clear(t)
+                self.ncopy(carry, a, flag, subtract=subtract)
+            self.ncopy(a, result, flag)
+            self.update_borrow(left, flag, join, right, carry)
+        if carry_out is not None:
+            self.clear(carry_out).move_val(carry, carry_out)
         return self
 
     def w_copy_keep(self, dst: list[int], src: list[int], T: list[int]) -> "BF":
@@ -115,103 +89,67 @@ class WordOpsMixin:
 
     # ==================== Constant shifts ====================
     def w_shl_const(self, w: list[int], n: int, T: list[int]) -> "BF":
-        """w <<= n (n = 0..31), high bits discarded.
-
-        Moves whole bytes first, then shifts the remaining bits.
-        """
+        """Shift a word left, excluding vacated low bytes from bit shifts."""
         whole, rest = divmod(n & 31, 8)
         if whole:
-            for j in range(NBYTES - 1, -1, -1):
+            for j in range(len(w) - 1, -1, -1):
                 self.clear(w[j])
                 if j >= whole:
                     self.move_val(w[j - whole], w[j])
         for _ in range(rest):
-            self._shl1(w, T)
+            self._shl1(w[whole:], T)
         return self
 
     def w_shr_const(self, w: list[int], n: int, T: list[int]) -> "BF":
-        """w >>= n (logical right shift)."""
-        whole, rest = divmod(n & 31, 8)
-        if whole:
-            for j in range(NBYTES):
-                self.clear(w[j])
-                if j + whole < NBYTES:
-                    self.move_val(w[j + whole], w[j])
-        for _ in range(rest):
-            self._shr1(w, T, arith=False)
-        return self
+        """Logical right shift, with zero extension."""
+        return self._shift_right(w, n, T, False)
 
     def w_sar_const(self, w: list[int], n: int, T: list[int]) -> "BF":
-        """w >>= n (arithmetic right shift, sign preserved)."""
-        for _ in range(n & 31):
-            self._shr1(w, T, arith=True)
-        return self
+        """Arithmetic right shift, with sign extension."""
+        return self._shift_right(w, n, T, True)
 
-    def _shl1(self, w: list[int], T: list[int]) -> "BF":
-        """Shift left by 1 bit: byte = (byte * 2) & 0xFF plus the previous MSB.
-
-        b_add(w[j], w[j]) would consume its own source: source == destination
-        emits `[-+]`, a net zero that loops forever. Copy to a temp first.
-        """
-        carry = T[0]        # MSB shifted out of the previous byte (0/1)
-        msb = T[1]
-        dbl = T[2]          # copy of this byte (for *2)
-        self.clear(carry)
-        for j in range(NBYTES):
-            self._byte_msb(w[j], msb, T)      # msb = MSB of w[j] (0/1)
-            # ---- w[j] = (w[j] * 2 + carry) mod 256 ----
-            self.clear(dbl)
-            self.ncopy(w[j], dbl, T[3])       # dbl = w[j]
-            self.b_add(w[j], dbl)             # w[j] = w[j] + dbl = 2*w[j]
-            self.b_add(w[j], carry)           # add the 0/1 carry (carry is consumed)
-            self.clear(carry)
-            self.move_val(msb, carry)         # this MSB becomes the next byte's carry
-        self.clear(carry)
-        self.clear(msb)
-        self.clear(dbl)
-        return self
-
-    def _shr1(self, w: list[int], T: list[int], arith: bool) -> "BF":
-        """Shift right by 1 bit; arith fills the MSB with the sign bit.
-
-        Bytes are processed high to low because each byte receives the LSB
-        shifted out of the next higher byte. The original sign bit is saved
-        up front (w[3] changes during shifting); `save` lives in T[10] to
-        avoid the T[5..9] cells used by _byte_msb/_byte_lsb.
-        """
-        cs = T[0]
-        lsb = T[1]
+    def _shift_right(self, w: list[int], n: int, T: list[int], signed: bool) -> "BF":
+        """Move whole bytes first and fill all vacated sign bits in one pass."""
+        whole, rest = divmod(n & 31, 8)
+        if not whole and not rest:
+            return self
+        live = len(w) - whole
         sign = T[2]
-        save = T[10]     # holds the sign bit; avoids T[5..9] used by _byte_msb/_byte_lsb
-        self.clear(cs)
-        self.clear(save)
-        if arith:
-            self._byte_msb(w[NBYTES - 1], sign, T)
-            self.move_val(sign, save)               # save = sign bit
-        for j in range(NBYTES - 1, -1, -1):
-            self._div2(w[j], T, remainder=lsb)
-            self.clear(T[3])
-            self.ncopy(cs, T[3], T[4])
-            self.at(T[3]).raw("[")
-            self.dec(T[3])
-            self.add(w[j], 128)
-            self.at(T[3]).raw("]")
-            self.clear(T[3])
-            self.clear(cs)
-            self.move_val(lsb, cs)
-        self.clear(cs)
-        if arith:
-            self.clear(T[3])
-            self.ncopy(save, T[3], T[4])
-            self.at(T[3]).raw("[")
-            self.dec(T[3])
-            self.add(w[NBYTES - 1], 128)
-            self.at(T[3]).raw("]")
-            self.clear(T[3])
-        self.clear(save)
-        self.clear(sign)
-        self.clear(lsb)
+        if signed:
+            self._byte_msb(w[-1], sign, T)
+        if whole:
+            for j, cell in enumerate(w):
+                self.clear(cell)
+                if j < live:
+                    self.move_val(w[j + whole], cell)
+        for _ in range(rest):
+            self._shr1(w[:live], T)
+        if signed:
+            self.loop(sign).dec(sign)
+            if rest:
+                self.add(w[live - 1], -(1 << (8 - rest)))
+            for cell in w[live:]:
+                self.dec(cell)
+            self.endloop(sign)
         return self
+
+    def _shl1(self, w: list[int], T: list[int]) -> None:
+        """Double bytes high to low so each carry enters an already shifted byte."""
+        value, msb = T[:2]
+        for j in range(len(w) - 1, -1, -1):
+            self.clear(value).move_val(w[j], value)
+            if j + 1 < len(w):
+                self._byte_msb(value, msb, T)
+                self.move_val(msb, w[j + 1])
+            self.loop(value).dec(value).add(w[j], 2).endloop(value)
+
+    def _shr1(self, w: list[int], T: list[int], low_bit: int | None = None) -> None:
+        """Feed each remainder to the preceding byte, optionally saving bit zero."""
+        bit = T[1]
+        for j, cell in enumerate(w):
+            self._div2(cell, T, remainder=bit if j else low_bit)
+            if j:
+                self.loop(bit).dec(bit).add(w[j - 1], 128).endloop(bit)
 
     def _byte_msb(self, a: int, out: int, T: list[int]) -> "BF":
         """out = MSB of a (0/1); a preserved. Uses ge_const(a, 128), O(256)."""
@@ -251,12 +189,12 @@ class WordOpsMixin:
         inner loop. Instead keep (p, q) with exactly one set: per decrement
         swap them and increment cnt when p == 1 (even count of decrements).
         """
-        work, flag, join, half, temp = T[5:10]
+        work, flag, join, _, temp = T[5:10]
         if (flag, join) == (work + 1, work + 2):
             self.clear(work).move_val(a, work)
             odd = remainder if remainder is not None else temp
-            self.halve_byte(work, flag, join, half, odd)
-            self.move_val(half, a)
+            # Moving a into work makes a available for the quotient.
+            self.halve_byte(work, flag, join, a, odd)
             if remainder is None:
                 self.clear(odd)
             return self
@@ -291,43 +229,50 @@ class WordOpsMixin:
         return self
 
     def w_mul_hi_var(self, a: list[int], b: list[int], out: list[int],
-                     T: list[int]) -> "BF":
-        """out = high32(a * b), unsigned. T needs 38 private byte cells.
+                     T: list[int], *, low: list[int] | None = None) -> "BF":
+        """Compute the unsigned high word and optionally the low word of a * b.
 
-        A:Q holds the 64-bit product under construction. Each round adds b
-        to A when Q's low bit is set, then shifts the 65-bit carry:A:Q right.
-        Inputs remain intact until the final copy, including when out aliases one.
+        Process a from the least significant bit. After i bits the accumulator
+        is floor((a mod 2**i) * b / 2**i). A round adds b for a set bit and
+        shifts the 33-bit sum right. Each shifted-out bit is final. When
+        both words are needed it replaces the consumed multiplier bit in
+        q[0] from the top. Rotate the finished byte to the back after eight
+        rounds. Four rotations leave q in little-endian order. Both inputs
+        are snapshotted before writing either of the two distinct outputs.
         """
         assert len(T) >= 38
-        q, acc, old, work = T[:4], T[4:8], T[8:12], T[12:34]
-        carry, bit, count, low = T[34:38]
+        q, acc, rhs, work = T[:4], T[4:8], T[8:12], T[12:23]
+        carry, bit, count, remaining = T[34:38]
+        self.clear(work[0])
         self.w_copy(q, a, work[0])
+        self.w_copy(rhs, b, work[0])
         self.w_set_const(acc, 0)
-        self.setv(count, 32)
-        self.at(count).raw("[")
-        self.dec(count)
+        self.setv(remaining, NBYTES)
+        self.loop(remaining).dec(remaining)
+        self.setv(count, 8)
+        self.loop(count).dec(count)
+        self._div2(q[0], work, remainder=bit)
         self.clear(carry)
-        self._byte_lsb(q[0], bit, work[:10])
-        self.at(bit).raw("[")
-        self.dec(bit)
-        self.w_copy(old, acc, work[0])
-        self.w_add_var(acc, b, work, keep_src=True)
-        self.w_lt_var(acc, old, old, work)
-        self.move_val(old[0], carry)
-        self.at(bit).raw("]")
-        self._byte_lsb(acc[0], low, work[:10])
-        self.w_shr_const(acc, 1, work)
-        self.at(carry).raw("[")
-        self.dec(carry)
-        self.add(acc[3], 128)
-        self.at(carry).raw("]")
-        self.w_shr_const(q, 1, work)
-        self.at(low).raw("[")
-        self.dec(low)
-        self.add(q[3], 128)
-        self.at(low).raw("]")
-        self.at(count).raw("]")
-        self.w_copy(out, acc, work[0])
+        self.loop(bit).dec(bit)
+        self.w_add_var(acc, rhs, work[:6], carry_out=carry)
+        self.endloop(bit)
+        self._shr1(acc, work, low_bit=bit if low is not None else None)
+        if low is not None:
+            self.loop(bit).dec(bit).add(q[0], 128).endloop(bit)
+        self.loop(carry).dec(carry).add(acc[-1], 128).endloop(carry)
+        self.endloop(count)
+        if low is not None:
+            self.move_val(q[0], bit)
+        for j in range(1, NBYTES):
+            self.move_val(q[j], q[j - 1])
+        if low is not None:
+            self.move_val(bit, q[-1])
+        self.endloop(remaining)
+        for dst, src in zip(out, acc):
+            self.clear(dst).move_val(src, dst)
+        if low is not None:
+            for dst, src in zip(low, q):
+                self.clear(dst).move_val(src, dst)
         for cell in T:
             self.clear(cell)
         return self
@@ -369,7 +314,7 @@ class WordOpsMixin:
         self.iszero(flag[0], cond, work[0])
         self.at(cond).raw("[")
         self.dec(cond)
-        self.w_add_var(rem, neg_b, work, keep_src=True)
+        self.w_add_var(rem, neg_b, work[:6], keep_src=True)
         self.inc(q[0])
         self.at(cond).raw("]")
         self.at(count).raw("]")

@@ -119,6 +119,24 @@ class ByteBF(BF):
         self.at(b).raw("]")
         return self
 
+    def update_borrow(self, left: int, flag: int, join: int, right: int,
+                      borrow: int) -> "BF":
+        """Consume two bytes and propagate the borrow of left - right.
+
+        A larger right sets borrow. A remaining left clears it. Equal bytes
+        leave the incoming bit intact, including the case 255 - 255 - 1.
+        Both inputs and the two scratch cells are zero on return.
+        """
+        if (flag, join) == (left + 1, left + 2):
+            self.decrement_pair(left, flag, join, right, borrow, 1)
+        else:
+            self.clear(flag).clear(join).loop(right).dec(right)
+            self.iszero(left, flag, join)
+            self.loop(flag).dec(flag).clear(right).inc(left).setv(borrow, 1).endloop(flag)
+            self.dec(left).endloop(right)
+        self.loop(left).clear(left).clear(borrow).endloop(left)
+        return self
+
     # ==================== Constants ====================
     def w_set_const(self, w: list[int], val: int) -> "BF":
         val &= 0xFFFFFFFF
@@ -142,59 +160,44 @@ class ByteBF(BF):
 
     # ==================== Increment / decrement ====================
     def w_inc(self, w: list[int], T: list[int]) -> "BF":
-        """w += 1 (mod 2^32) via a byte carry chain.
-
-        The carry flag cannot also be the loop condition: the inner assignment
-        would overwrite the outer test and lose the carry. Unroll serially:
-            b0 += 1 ; c = iszero(b0)
-            if c { b1 += 1 ; c = iszero(b1) } else c = 0
-            if c { b2 += 1 ; c = iszero(b2) } else c = 0
-            if c { b3 += 1 }
-        """
-        c, t, u = T[0], T[1], T[2]
-        self.clear(c)
-        self.inc(w[0])
-        self.iszero(w[0], c, t)
-        for j in range(1, NBYTES):
-            self.clear(u)
-            self.ncopy(c, u, t)          # u = c (c preserved)
-            self.at(u).raw("[")
-            self.dec(u)
-            self.inc(w[j])
-            self.iszero(w[j], c, t)
-            self.at(u).raw("]")
-        self.clear(c)
-        self.clear(t)
-        self.clear(u)
-        return self
+        """Increment modulo 2^32, testing for zero after the increment."""
+        return self._unit_change(w, T, 1)
 
     def w_dec(self, w: list[int], T: list[int]) -> "BF":
-        """w -= 1 (mod 2^32), byte borrow chain (mirror of w_inc)."""
+        """Decrement modulo 2^32, testing for zero before the decrement."""
+        return self._unit_change(w, T, -1)
 
-        def borrow_of(byte_addr: int) -> None:
-            self.clear(t)
-            self.ncopy(byte_addr, t, u)
-            self.inc(t)
-            self.iszero(t, c, u)
-            self.clear(t)
+    def _unit_change(self, w: list[int], T: list[int], delta: int) -> "BF":
+        """Alternate two carry flags so each one-shot loop consumes its guard.
 
-        c, t, u = T[0], T[1], T[2]
-        self.clear(c)
-        self.dec(w[0])
-        borrow_of(w[0])
-        for j in range(1, NBYTES):
-            self.clear(u)
-            self.ncopy(c, u, t)
-            self.at(u).raw("[")
-            self.dec(u)
-            self.dec(w[j])
-            borrow_of(w[j])
-            self.at(u).raw("]")
-        self.clear(c)
-        self.clear(t)
-        self.clear(u)
+        The outgoing flag is already zero if the loop is skipped. There is
+        no need to compute overflow from the most significant byte.
+        """
+        step = 1 if delta > 0 else -1
+        carry, following, tmp = T[:3]
+        self.clear(carry)
+        for j, cell in enumerate(w[:-1]):
+            if j:
+                self.loop(carry).dec(carry)
+            if j == 0 and abs(delta) > 1:
+                # For +k test x >= 256-k. For -k the wrapped result
+                # (x-k) mod 256 is in that range exactly when x < k.
+                if step < 0:
+                    self.add(cell, delta)
+                self.ge_const(cell, 256 - abs(delta), following, T[3:7])
+                if step > 0:
+                    self.add(cell, delta)
+            elif step < 0:
+                self.iszero(cell, following, tmp).dec(cell)
+            else:
+                self.inc(cell).iszero(cell, following, tmp)
+            if j:
+                self.endloop(carry)
+            carry, following = following, carry
+        self.loop(carry).dec(carry).add(w[-1], step).endloop(carry)
         return self
 
+    # ==================== Compare with constant ====================
     def lt_const(self, a: int, d: int, out: int, T: list[int]) -> "BF":
         """out = (a < d) ? 1 : 0 for compile-time constant d (0..255); a preserved. O(256).
 
@@ -269,55 +272,34 @@ class ByteBF(BF):
 
     # ==================== 32-bit constant add ====================
     def w_add_const(self, w: list[int], val: int, T: list[int]) -> "BF":
-        """w = (w + val) mod 2^32 for compile-time constant val.
+        """Add a constant modulo 2^32 with a single threshold per byte.
 
-        Per byte, overflow of `old + cb + cin` is detected with ge_const on the
-        old byte (`new < old` is wrong: old=0xFF, cb=0xFF, cin=1 wraps to 0xFF).
-
-        T needs 10 cells: T[0..3] for ge_const, T[4]=cin copy, T[5]=carry,
-        T[6]=g0, T[7]=g1, T[8]=ovf, T[9]=mux temp.
+        Adding cb wraps if the original byte is at least 256 - cb. Adding
+        the incoming carry wraps only if the intermediate byte was 255.
+        Either event sets the outgoing carry. The top byte discards it.
         """
-        val &= 0xFFFFFFFF
-        cin, ctmp, g0, g1, ovf, mx = T[5], T[4], T[6], T[7], T[8], T[9]
+        # Small displacements need only a one-bit adjustment above byte 0.
+        delta = ((val + 0x80000000) & 0xffffffff) - 0x80000000
+        if 0 < abs(delta) <= 255:
+            return self._unit_change(w, T, delta)
+        cin, cout, wrapped, tmp = T[4:8]
         self.clear(cin)
-        for j in range(NBYTES):
-            cb = (val >> (8 * j)) & 0xFF
-            self.clear(ctmp)
-            self.ncopy(cin, ctmp, T[0])          # ctmp = cin (cin preserved)
-            if cb == 0:
-                self.ge_const(w[j], 255, g1, [T[0], T[1], T[2], T[3]])
-                self.clear(g0)
+        for j, cell in enumerate(w):
+            cb = (val >> (8 * j)) & 0xff
+            if j == NBYTES - 1:
+                self.add(cell, cb).move_val(cin, cell)
+                break
+            if cb:
+                self.ge_const(cell, 256 - cb, cout, T[:4])
+                self.add(cell, cb)
             else:
-                k = 256 - cb
-                self.ge_const(w[j], k, g0, [T[0], T[1], T[2], T[3]])
-                self.ge_const(w[j], k - 1, g1, [T[0], T[1], T[2], T[3]])
-            # Perform the addition: w[j] += cb + cin
-            self.add(w[j], cb)
-            self.b_add(w[j], cin)
-            # ovf = ctmp ? g1 : g0
-            self.clear(ovf)
-            self.clear(mx)
-            self.ncopy(ctmp, mx, T[0])
-            self.at(mx).raw("[")
-            self.dec(mx)
-            self.ncopy(g1, ovf, T[0])
-            self.at(mx).raw("]")
-            self.clear(mx)
-            self.ncopy(ctmp, mx, T[0])
-            self.clear(T[0])
-            self.move_val(mx, T[0])              # T[0] = ctmp
-            self.setv(mx, 1)
-            self.at(T[0]).raw("[")
-            self.dec(T[0])
-            self.clear(mx)                       # ctmp==1 ⇒ mx=0
-            self.at(T[0]).raw("]")
-            self.at(mx).raw("[")
-            self.dec(mx)
-            self.ncopy(g0, ovf, T[0])
-            self.at(mx).raw("]")
-            self.clear(cin)
-            self.move_val(ovf, cin)
-        self.clear(cin)                          # drop carry out of the top byte
+                self.clear(cout)
+            if j:
+                self.loop(cin).dec(cin).inc(cell)
+                self.iszero(cell, wrapped, tmp)
+                self.loop(wrapped).dec(wrapped).setv(cout, 1).endloop(wrapped)
+                self.endloop(cin)
+            self.move_val(cout, cin)
         for t in T:
             self.clear(t)
         return self

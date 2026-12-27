@@ -194,6 +194,17 @@ main:
     ret
 ''', ram_bytes=4096, brainfuck=True)
 
+    def test_nested_dispatch_and_load_continuations(self):
+        # Alternate targets on both sides of the partition tree. Each load
+        # returns to a different block and the last branch goes backwards.
+        lines = ['.text', 'main:', 'li t0, 3', 'li a0, 0', 'li t2, 7',
+                 'sw t2, -4(sp)', 'j step0']
+        for i in [*range(0, 72, 2), *range(1, 72, 2)]:
+            target = f'step{i + 1}' if i < 71 else 'done'
+            lines += [f'step{i}:', 'lw t1, -4(sp)', 'add a0, a0, t1', f'j {target}']
+        lines += ['done:', 'addi t0, t0, -1', 'bnez t0, step0', 'ret']
+        self.compare('\n'.join(lines), ram_bytes=8192, brainfuck=True)
+
     def test_static_invalid_access_and_size(self):
         asm = assemble('main: lw a0,-196(sp)\nret\n')
         with self.assertRaises(LowerError):

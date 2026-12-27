@@ -112,87 +112,38 @@ class Translator:
     def _tick(self, name: str) -> None:
         self.stats[name] = self.stats.get(name, 0) + 1
 
-    # ---------------- bit extraction / bit manipulation ----------------
-    def _extract_bit(self, src: int, i: int, S: list[int]) -> int:
-        """Return a cell address whose value is bit i of src (0/1). src is preserved.
+    def _mask_byte(self, cell: int, mask: int, op: str, S: list[int]) -> None:
+        """Apply a constant mask with one pass over the relevant low bits.
 
-        ## Principle
-        `bit_i = 1  ⟺  (src mod 2^(i+1)) >= 2^i`
-
-        `mod 2^(i+1)` is implemented by repeated subtraction of 2^(i+1) (a power of
-        two, at most 256/2^(i+1) iterations, a constant). Then `ge_const` compares
-        with `2^i`.
-
-        Cost is O(256), independent of both the runtime value and the tape position.
+        AND reconstructs the selected bits. OR adds mask - (cell & mask),
+        and XOR adds mask - 2*(cell & mask), all modulo 256. The copy used
+        for extracting bits is independent of the accumulating result.
         """
-        per = 1 << (i + 1)
-        half = 1 << i
-        u = S[10]
-        ge = S[11]
-        # u = src
-        self.b.clear(u)
-        self.b.ncopy(src, u, S[12])
-        if per < 256:
-            self.b.ge_const(u, per, ge, [S[12], S[13], S[14], S[16]])
-            self.b.at(ge).raw("[")
-            self.b.add(u, (-per) & 0xFF)
-            self.b.ge_const(u, per, ge, [S[12], S[13], S[14], S[16]])
-            self.b.at(ge).raw("]")
-        # bit = (u >= half)
-        out = S[17]
-        self.b.ge_const(u, half, out, [S[12], S[13], S[14], S[16]])
-        self.b.clear(u)
-        self.b.clear(S[12])
-        self.b.clear(S[13])
-        self.b.clear(S[14])
-        self.b.clear(S[16])
-        return out
-
-    def _set_bit(self, a: int, i: int, S: list[int]) -> None:
-        """Set bit i of a to 1 (no-op if it is already set)."""
-        w = 1 << i
-        f = self._extract_bit(a, i, S)
-        # if f == 0 then a += w
-        inv = S[18]
-        self.b.clear(inv)
-        self.b.ncopy(f, inv, S[13])
-        self.b.setv(S[13], 1)
-        self.b.at(inv).raw("[")
-        self.b.dec(inv)
-        self.b.clear(S[13])
-        self.b.at(inv).raw("]")
-        self.b.at(S[13]).raw("[")
-        self.b.dec(S[13])
-        self.b.add(a, w)
-        self.b.at(S[13]).raw("]")
-        self.b.clear(inv)
-        self.b.clear(f)
-
-    def _flip_bit(self, a: int, i: int, S: list[int]) -> None:
-        """Flip bit i of a."""
-        w = 1 << i
-        f = self._extract_bit(a, i, S)
-        # f==1 -> a -= w ; f==0 -> a += w
-        inv = S[18]
-        self.b.clear(inv)
-        self.b.ncopy(f, inv, S[13])
-        self.b.setv(S[13], 1)
-        self.b.at(inv).raw("[")
-        self.b.dec(inv)
-        self.b.clear(S[13])              # f==1 -> zero out the branch flag
-        self.b.at(inv).raw("]")
-        # f==1 branch: a -= w
-        self.b.at(f).raw("[")
-        self.b.dec(f)
-        self.b.add(a, (-w) & 0xFF)
-        self.b.at(f).raw("]")
-        # f==0 branch: a += w
-        self.b.at(S[13]).raw("[")
-        self.b.dec(S[13])
-        self.b.add(a, w)
-        self.b.at(S[13]).raw("]")
-        self.b.clear(f)
-        self.b.clear(inv)
+        b = self.b
+        if mask == 0:
+            if op == "and":
+                b.clear(cell)
+            return
+        if mask == 255:
+            if op == "or":
+                b.setv(cell, 255)
+            elif op == "xor":
+                self._byte_not(cell, S)
+            return
+        value, flag, join, half, bit = S[:5]
+        b.clear(value).clear(flag).ncopy(cell, value, flag)
+        if op == "and":
+            b.clear(cell)
+            factor = 1
+        else:
+            b.add(cell, mask)
+            factor = -1 if op == "or" else -2
+        for i in range(mask.bit_length()):
+            b.halve_byte(value, flag, join, half, bit)
+            if mask & (1 << i):
+                b.loop(bit).dec(bit).add(cell, factor << i).endloop(bit)
+            b.move_val(half, value)
+        b.clear(value)
 
     # ---------------- tests / flags ----------------
     def _emit_flag(self, w: list[int], S: list[int]) -> int:
@@ -245,41 +196,12 @@ class Translator:
             else:
                 self.b.w_add_const(W, delta, S[:10])
             self._tick("sub-imm" if subtract else "add-imm")
-        elif op in ("A", "&"):
+        elif op in "AOX&|^":
+            kind = {"A": "and", "&": "and", "O": "or", "|": "or",
+                    "X": "xor", "^": "xor"}[op]
             for j in range(4):
-                vb = (v >> (8 * j)) & 0xFF
-                if vb == 0:
-                    self.b.clear(W[j])
-                elif vb != 255:
-                    bits = S[0:8]
-                    self.b.byte_to_bits(W[j], bits, S[8:14])
-                    self.b.clear(W[j])
-                    for i, bit in enumerate(bits):
-                        self.b.loop(bit).dec(bit)
-                        if vb & (1 << i):
-                            self.b.add(W[j], 1 << i)
-                        self.b.endloop(bit)
-            self._tick("and-imm")
-        elif op in ("O", "|"):
-            for j in range(4):
-                vb = (v >> (8 * j)) & 0xFF
-                if vb == 255:
-                    self.b.setv(W[j], 255)
-                    continue
-                for i in range(8):
-                    if (vb >> i) & 1:
-                        self._set_bit(W[j], i, S)
-            self._tick("or-imm")
-        elif op in ("X", "^"):
-            for j in range(4):
-                vb = (v >> (8 * j)) & 0xFF
-                if vb == 255:
-                    self._byte_not(W[j], S)
-                    continue
-                for i in range(8):
-                    if (vb >> i) & 1:
-                        self._flip_bit(W[j], i, S)
-            self._tick("xor-imm")
+                self._mask_byte(W[j], (v >> (8 * j)) & 0xff, kind, S)
+            self._tick(kind + "-imm")
         elif op == "~":
             for j in range(4):
                 self._byte_not(W[j], S)
@@ -334,16 +256,17 @@ class Translator:
         elif op == "w":                     # O = C (full-cell copy)
             self._cell_copy(k, self.P[it.tape], S, it.tape)
             self._tick("write@")
-        elif op == "q":                     # C += O (O preserved)
-            self.b.w_add_var(W, O, GT, keep_src=True); self._tick("add@")
-        elif op == "r":                     # C -= O (O preserved)
-            TMP = S[32:36]
-            self.b.w_copy(TMP, O, S[31])
-            for j in range(4):
-                self._byte_not(TMP[j], S)
-            self.b.w_add_var(W, TMP, GT, keep_src=False)
-            self.b.w_inc(W, [S[i] for i in T_ADD])
-            self._tick("sub@")
+        elif op in "qr":
+            # Restoring a distant operand from a temporary at the destination
+            # crosses the entire gap several times per byte. Stage the word
+            # once using a source-local temporary and consume the staged copy.
+            distant = abs(k - self.P[it.tape]) > 1
+            if distant:
+                temp = scratch(k, 0)
+                self.b.clear(temp).w_copy(S[32:36], O, temp)
+                O = S[32:36]
+            self.b.w_add_var(W, O, GT[:6], keep_src=not distant, subtract=op == "r")
+            self._tick("sub@" if op == "r" else "add@")
         elif op in "&|^":
             kind = {"&": "and", "|": "or", "^": "xor"}[op]
             # w_bitop preserves the source word. Read O directly to avoid overlapping
@@ -360,7 +283,7 @@ class Translator:
             raise LowerError(f"第 {it.pos} 行：@ 形态的 {op} 尚未实现")
 
     def _indexed_word(self, it: Ins, *, store: bool) -> None:
-        """Walk index bytes from high to low (16-bit ``@`` or 24-bit ``%``)."""
+        """Walk the high index bytes followed by two four-bit digits."""
         if it.arg < 256:
             raise LowerError(f"第 {it.pos} 行：间接访存基址至少为 256")
         b = self.b
@@ -369,23 +292,30 @@ class Translator:
         if abs24 and it.arg < 65536:
             raise LowerError(f"第 {it.pos} 行：24 位间接访存基址至少为 65536")
         if abs24:
-            self._walk_max = max(self._walk_max, home + 0xFFFFFF * SLOT + WALK + 8)
-            top, top_mark, high, high_mark, low, low_mark, temp = (
-                home + WALK + i for i in range(7))
+            top, top_mark, high, high_mark, middle, middle_mark, low, low_mark, temp = (
+                home + WALK + i for i in range(9))
         else:
-            self._walk_max = max(self._walk_max, home + 65535 * SLOT + WALK + 8)
             top = top_mark = None
-            high, high_mark, low, low_mark, temp = (
-                home + WALK + i for i in range(5))
+            high, high_mark, middle, middle_mark, low, low_mark, temp = (
+                home + WALK + i for i in range(7))
         carry = list(range(temp + 1, temp + 5))
+        max_index = 0xffffff if abs24 else 0xffff
+        self._walk_max = max(self._walk_max, max_index * SLOT + carry[-1])
         index = self.W(it.tape)
         operand = bytes_of(self.P[it.tape] + 1, it.tape)
         data = bytes_of(it.arg, it.tape)
         # Keep the copy temporary near the low source cells; using the high
         # scratch cell as tmp makes each low<->high byte copy cross the bank
         # stride several extra times in the emitted BF source.
-        low_tmp = self.S(it.tape)[0]
-        b.ncopy(index[0], low, low_tmp)
+        # Split the low byte at the source. Two walks of at most 15 slots
+        # replace up to 255 transfers of the operand and remaining index.
+        low_tmp, value, flag, join, half, bit, nibble = self.S(it.tape)[:7]
+        b.clear(low_tmp).clear(value).clear(nibble).ncopy(index[0], value, low_tmp)
+        for i in range(4):
+            b.halve_byte(value, flag, join, half, bit)
+            b.loop(bit).dec(bit).add(nibble, 1 << i).endloop(bit)
+            b.move_val(half, value)
+        b.move_val(nibble, low).move_val(value, middle)
         b.ncopy(index[1], high, low_tmp)
         if abs24:
             b.ncopy(index[2], top, low_tmp)
@@ -402,8 +332,9 @@ class Translator:
 
         staged = carry if store else []
         if abs24:
-            walk(top, top_mark, 65536 * SLOT, [high, low, *staged])
-        walk(high, high_mark, 256 * SLOT, [low, *staged])
+            walk(top, top_mark, 65536 * SLOT, [high, middle, low, *staged])
+        walk(high, high_mark, 256 * SLOT, [middle, low, *staged])
+        walk(middle, middle_mark, 16 * SLOT, [low, *staged])
         walk(low, low_mark, SLOT, staged)
         if store:
             for src, dst in zip(carry, data):
@@ -422,6 +353,7 @@ class Translator:
             b.pos = previous
 
         rewind(low_mark, SLOT)
+        rewind(middle_mark, 16 * SLOT)
         rewind(high_mark, 256 * SLOT)
         if abs24:
             rewind(top_mark, 65536 * SLOT)
@@ -498,7 +430,7 @@ class Translator:
         sb = bytes_of(src, tape)
         # Put the temporary cell used to restore the source data next to the source,
         # avoiding a second cross-tape round trip.
-        t = scratch(src, 31)
+        t = scratch(src, 0)
         for j in range(NBYTES):
             self.b.clear(db[j])
         self.b.clear(t)
@@ -538,64 +470,27 @@ class Translator:
         self._cmp_u_const(W, v, S)
 
     def _cmp_u_const(self, W: list[int], v: int, S: list[int]) -> None:
-        """w = (w < v) ? 1 : 0, unsigned.
+        """Return the final borrow of W - v, consuming the input word.
 
-        Scan from the highest byte down to the lowest, maintaining:
-            lt = already determined that w < v
-            eq = all higher bytes so far are equal
-
-        For each byte j:
-            if eq:
-                lt |= (w[j] < vb)
-                eq  = (w[j] == vb)
-
-        Use `ge_const` to test ordering, and test equality by subtracting the constant
-        byte and checking for zero.
+        For a constant byte 1..254, compare against that byte plus the
+        incoming borrow. At 0 and 255, equality propagates the borrow and
+        every other input determines it directly. This avoids representing
+        256 in a byte and makes comparisons with small pivots inexpensive.
         """
-        eq, lt = S[15], S[16]
-        g, lt_w, ge_w = S[17], S[18], S[19]
-        self.b.setv(eq, 1)
-        self.b.clear(lt)
-        for j in range(3, -1, -1):
-            vb = (v >> (8 * j)) & 0xFF
-            # g = one-shot copy of eq (eq is preserved)
-            self.b.clear(g)
-            self.b.ncopy(eq, g, S[13])
-            self.b.at(g).raw("[")
-            self.b.dec(g)
-            # ---- lt |= (w[j] < vb) ----
-            if vb:
-                self._lt_c(W[j], vb, lt_w, S)
-                self.b.loop(lt_w).dec(lt_w).setv(lt, 1).endloop(lt_w)
-            if j:
-                self.b.clear(ge_w)
-                self.b.ncopy(W[j], ge_w, S[13])
-                self.b.add(ge_w, -vb)
-                self.b.iszero(ge_w, eq, S[13])
-                self.b.clear(ge_w)
-            self.b.at(g).raw("]")
-            self.b.clear(g)
-        # write the result into W
-        for j in range(4):
-            self.b.clear(W[j])
-        self.b.at(lt).raw("[")
-        self.b.dec(lt)
-        self.b.inc(W[0])
-        self.b.at(lt).raw("]")
-        self.b.clear(eq)
-        self.b.clear(lt)
-
-    def _lt_c(self, a: int, k: int, out: int, S: list[int]) -> None:
-        """out = (a < k) ? 1 : 0 with constant k. a is preserved. O(256)."""
-        self.b.ge_const(a, k, out, [S[10], S[11], S[12], S[13]])
-        inv = S[14]
-        self.b.clear(inv)
-        self.b.move_val(out, inv)
-        self.b.setv(out, 1)
-        self.b.at(inv).raw("[")
-        self.b.dec(inv)
-        self.b.clear(out)
-        self.b.at(inv).raw("]")
+        b = self.b
+        value, flag, join, count, borrow = S[:5]
+        b.clear(borrow)
+        for j, cell in enumerate(W):
+            byte = (v >> (8 * j)) & 0xff
+            if byte in (0, 255):
+                b.add(cell, -byte)
+                b.loop(cell).clear(cell).setv(borrow, int(byte == 255)).endloop(cell)
+            else:
+                b.clear(value).move_val(cell, value)
+                b.setv(count, byte).move_val(borrow, count)
+                b.decrement_pair(value, flag, join, count, borrow, 1)
+                b.clear(value)
+        b.move_val(borrow, W[0])
 
     # ---------------- main translation ----------------
     def translate_ins(self, it: Ins) -> None:
@@ -690,16 +585,9 @@ class Translator:
             self.b.w_copy(O, tmp, S[0])
             self._tick("swap")
             return
-        if op == "q":
-            self.b.w_add_var(W, O, GT, keep_src=False); self._tick("add")
-        elif op == "r":
-            # C - O = C + (~O) + 1 (two's-complement subtraction)
-            self.b.not_word(O, S[0], S[1]) if hasattr(self.b, "not_word") else None
-            for j in range(4):
-                self._byte_not(O[j], S)
-            self.b.w_add_var(W, O, GT, keep_src=False)
-            self.b.w_inc(W, [S[i] for i in T_ADD])
-            self._tick("sub")
+        if op in "qr":
+            self.b.w_add_var(W, O, GT[:6], keep_src=False, subtract=op == "r")
+            self._tick("sub" if op == "r" else "add")
         elif op in "&|^":
             kind = {"&": "and", "|": "or", "^": "xor"}[op]
             self.b.w_bitop(W, O, kind, GT, S[T_OUT])
@@ -728,6 +616,67 @@ class Translator:
             self.b.loop(byte).clear(flag).clear(byte).endloop(byte)
         self.b.move_val(flag, word[0])
         self._tick('eq-imm')
+
+    def _byte_less_than(self, it: Ins, lane: int, pivot: int) -> None:
+        """Lower a copy, byte extraction and unsigned comparison together.
+
+        Copy the selected byte before clearing the output, since cN@k may
+        reference the current word. The paired decrement leaves result set
+        exactly when the constant outlasts the selected byte.
+        """
+        b = self.b
+        value, flag, join, count, result = self.S(it.tape)[:5]
+        source = bytes_of(it.arg, it.tape)[lane]
+        b.clear(value).clear(flag).ncopy(source, value, flag)
+        b.clear(result).setv(count, pivot)
+        b.decrement_pair(value, flag, join, count, result, 1).clear(value)
+        word = self.W(it.tape)
+        b.w_set_const(word, 0).move_val(result, word[0])
+        self._tick('ltu-byte')
+
+    def _wide_product(self, prog: list[Ins], i: int) -> int:
+        """Fuse c@a *@b, head movement, [c@a] u@b when both read the same pair.
+
+        The low destination must leave the factors intact for the second
+        product. The high destination may itself be one of those factors.
+        Return the number of stage1 instructions consumed, or zero on a miss.
+        """
+        copy, mul = prog[i:i + 2]
+        tape = copy.tape
+        low = self.P[tape]
+        if mul.form != 'abs' or mul.tape != tape or low in (copy.arg, mul.arg):
+            return 0
+        high = low
+        j = i + 2
+        while j < len(prog) and prog[j].op in '<>' and prog[j].tape == tape:
+            move = prog[j]
+            distance = 1 if move.arg is None else move.arg
+            high += distance if move.op == '>' else -distance
+            if high < 0:
+                return 0
+            j += 1
+        if high == low or j >= len(prog):
+            return 0
+        first = high
+        if prog[j].op == 'c' and prog[j].form == 'abs' and prog[j].tape == tape:
+            first = prog[j].arg
+            j += 1
+        if j >= len(prog):
+            return 0
+        upper = prog[j]
+        if upper.op != 'u' or upper.form != 'abs' or upper.tape != tape:
+            return 0
+        # A copy onto the right operand changes the value read by u.
+        second = first if upper.arg == high else upper.arg
+        if sorted((first, second)) != sorted((copy.arg, mul.arg)):
+            return 0
+        temps = self.S(tape) + [scratch(low + 1, k) for k in range(6)]
+        self.b.w_mul_hi_var(bytes_of(copy.arg, tape), bytes_of(mul.arg, tape),
+                            bytes_of(high, tape), temps, low=bytes_of(low, tape))
+        self.P[tape] = high
+        self._tick('mul-wide')
+        self.n_ins += j + 1 - i
+        return j + 1 - i
 
     def _record_segment(self, start: int, end: int, owner: str) -> None:
         if end <= start:
@@ -784,12 +733,16 @@ class Translator:
         if self.explain:
             self._record_detail(start, end, owner, items, head)
 
-    def _emit_item(self, it: Ins, eq_value: int | None, count: int) -> None:
-        if eq_value is None:
-            self.translate_ins(it)
-        else:
+    def _emit_item(self, it: Ins, eq_value: int | None,
+                   byte_test: tuple[int, int] | None, count: int) -> None:
+        if byte_test is not None:
+            self._byte_less_than(it, *byte_test)
+        elif eq_value is not None:
             self._equal_const(it.tape, eq_value)
-            self.n_ins += count
+        else:
+            self.translate_ins(it)
+            return
+        self.n_ins += count
 
     def _translate(self, src: str, *, cache_fragments: bool = False) -> None:
         prog = parse(src)
@@ -801,10 +754,10 @@ class Translator:
                     f"行归属映射长度 {len(owners)} 与 stage1 行数 {nlines} 不一致")
         fragments = OrderedDict()
         cache_bytes = 0
-        skip = False
+        skip = 0
         for i, it in enumerate(prog):
             if skip:
-                skip = False
+                skip -= 1
                 continue
             owner = None
             start = 0
@@ -817,15 +770,31 @@ class Translator:
             # both instructions overwrite the original word with a boolean.
             nxt = prog[i+1] if i+1 < len(prog) else None
             eq_value = None
+            byte_test = None
             count = 1
+            if it.op == 'c' and it.form == 'abs' and nxt is not None and nxt.op == '*':
+                consumed = self._wide_product(prog, i)
+                if consumed:
+                    skip = consumed - 1
+                    if self._record:
+                        self._finish_item(start, owner, prog[i:i + consumed])
+                    continue
             if (it.op == 'X' and it.form == 'imm' and nxt is not None
                     and nxt.tape == it.tape and nxt.op == 'L'
                     and nxt.form == 'imm' and nxt.arg == 1):
                 eq_value = it.arg
                 count = 2
-                skip = True
             elif it.op == 'L' and it.form == 'imm' and it.arg == 1:
                 eq_value = 0
+            elif (it.op == 'c' and it.form == 'abs' and i + 3 < len(prog)
+                  and nxt.op == 'H' and nxt.arg in (0, 8, 16, 24)):
+                mask, test = prog[i + 2], prog[i + 3]
+                if (mask.op == 'A' and mask.arg == 255 and test.op == 'L'
+                        and all(ins.tape == it.tape and ins.form == 'imm'
+                                for ins in (nxt, mask, test)) and test.arg <= 255):
+                    byte_test = (nxt.arg // 8, test.arg)
+                    count = 4
+            skip = count - 1
 
             if cache_fragments and it.op not in "><Y":
                 # The BF displacement depends on the slot used by the instruction and
@@ -833,13 +802,13 @@ class Translator:
                 # highest address touched inside the macro is already accounted for in
                 # max_addr.
                 key = (it.op, it.form, it.arg, it.tape, self.P[it.tape],
-                       self.b.pos, eq_value)
+                       self.b.pos, eq_value, byte_test)
                 cached = fragments.get(key)
                 if cached is None:
                     mark = self.b.stream_mark()
                     depth = self._loop_depth
                     stats = self.stats.copy()
-                    self._emit_item(it, eq_value, count)
+                    self._emit_item(it, eq_value, byte_test, count)
                     text = self.b.stream_fragment(mark)
                     if text:
                         ticks = tuple((name, n - stats.get(name, 0))
@@ -861,9 +830,9 @@ class Translator:
                         self.stats[name] = self.stats.get(name, 0) + n
                     fragments.move_to_end(key)
             else:
-                self._emit_item(it, eq_value, count)
+                self._emit_item(it, eq_value, byte_test, count)
             if self._record:
-                self._finish_item(start, owner, [it, nxt] if count == 2 else [it])
+                self._finish_item(start, owner, prog[i:i + count])
         if self._loop_depth != 0:
             raise LowerError("内部错误：循环深度不平衡")
         self.b.max_addr = max(self.b.max_addr, self._walk_max)

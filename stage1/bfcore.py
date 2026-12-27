@@ -314,8 +314,8 @@ class BF:
         self.at(src).raw("]")
         return self
 
-    def ncopy(self, src: int, dst: int, tmp: int) -> "BF":
-        """Non-destructive copy: dst += src, src unchanged, tmp ends at 0.
+    def ncopy(self, src: int, dst: int, tmp: int, *, subtract: bool = False) -> "BF":
+        """Add or subtract src from dst, restoring src from a zero temporary.
 
         `tmp` is cleared on exit; never pass `dst` as `tmp` (dst would be
         cleared first). All three addresses must differ.
@@ -324,7 +324,7 @@ class BF:
             raise BFError("ncopy 需要三个不同地址")
         self.at(src).raw("[")
         self.dec(src)
-        self.at(dst).raw("+")
+        self.at(dst).raw("-" if subtract else "+")
         self.at(tmp).raw("+")
         self.at(src).raw("]")
         self.at(tmp).raw("[")

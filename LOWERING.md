@@ -79,12 +79,14 @@ that.
 | `+N` / `-N` | 4-byte carry chain | O(32) |
 | `aN#v` (add immediate) | `w_add_const`: byte-wise static add | O(32) |
 | `AN#v` / `ON#v` / `XN#v` | static mask; set / flip / clear selected bits | O(number of selected bits) |
-| `q` `r` `&` `\|` `^` (runtime operand) | `byte_bitop` / `w_add_var`, bit decomposition | O(256) constant |
-| `*` `s` `t` (runtime) | `_mul_or_cmp`: shift-add / word comparison | O(256²) constant |
+| `q` `r` (runtime) | `w_add_var` with a byte carry or borrow | 4 byte rounds |
+| `&` `\|` `^` (runtime) | `byte_bitop` splits and recombines bits | 4 × 8 bits |
+| `*` (runtime) | shift-add on the bytes that contribute to the low word | up to 32 rounds |
+| `s` `t` (runtime) | word comparison by borrow | 4 byte rounds |
 | `u` (unsigned high product) | 32-round shift-add, keeping high word and carry | 32 word rounds |
 | `d` / `e` (unsigned div / rem) | 32-round restoring division | 32 word rounds |
-| `fN@k` / `FN@k` (16-bit indirect word access) | bounded walk over slots in two 256-slot groups | O(256 + index) |
-| `fN%k` / `FN%k` (24-bit indirect word access) | adds a third walk level with stride `65536 * SLOT` | O(256 + index) |
+| `fN@k` / `FN@k` (16-bit indirect word access) | strides of 256, 16 and 1 slots | up to 285 steps each way |
+| `fN%k` / `FN%k` (24-bit indirect word access) | adds a stride of 65,536 slots | up to 540 steps each way |
 
 `u`, `d`, `e` use the current slot and the next slot's private scratch, then
 clear it. RV32M signed high multiply adjusts the unsigned high word according to
@@ -92,26 +94,33 @@ the input signs; signed division handles absolute values and then corrects the
 quotient or remainder sign. Division by zero and `INT_MIN / -1` follow the
 RV32M definition.
 
-All costs are constants independent of runtime values and tape position.
+When a low product and an unsigned high product use the same factors,
+`_wide_product` can compute both in 32 rounds. For example, starting at
+cell 2, `c1@0 *1@1 >1 c1@0 u1@1` writes the low word to cell 2 and the
+high word to cell 3. The generator saves each bit shifted out of the sum
+in the space left by a consumed multiplier bit. It checks both operands
+after accounting for the intervening copies and head moves.
 
-### 3.3 Byte-add carry detection
+### 3.3 Carry and borrow
 
-Adding two bytes with a carry-in needs care: `a + b >= 256` cannot be tested as
-`result < a` in one step when a carry-in is also present. For example, with
-`a = 0xFF`, `b = 0xFF`, `cin = 1`, the result is `0xFF`, and `0xFF < 0xFF` is
-false even though the byte overflowed.
+`w_add_var` compares the wrapped byte with its original value. A smaller
+sum sets the carry, a larger sum clears it, and equality preserves the
+incoming bit. In the equality case the addend plus carry was either 0 or
+256. For example, `255 + 255 + 1` produces 255 and retains carry 1.
+Subtraction reverses the comparison to propagate a borrow.
 
-The implementation splits the carry into two tests and ORs them:
+For a displacement of 1 to 255 in either direction, `w_add_const` handles
+the low byte first and propagates a unit change through the remaining
+bytes. For example, subtracting 16 borrows when the resulting low byte
+is at least 240. The shift helper writes the quotient directly to the
+vacated byte and can send the remainder to the next lower byte.
 
-```
-carry1 = (a + b) < a              # valid for b >= 1
-carry2 = (mid + cin) < mid        # carry from carry-in
-cout   = carry1 | carry2
-```
+### 3.4 Streaming compression
 
-The first test compares the new byte with the old byte after adding `b`; the
-second compares the intermediate sum with the value after adding `cin`. See
-`stage1/wordops.py` for the macro implementation.
+`compiler.py` feeds the BF stream to a single LZMA worker in generation
+order. At most eight chunks are in flight. This lets long pointer runs
+compress while the translator emits more complicated word operations.
+The compiler checks every queued write before finalizing the BFC file.
 
 ## 4. Control flow: direct mapping
 
@@ -180,20 +189,18 @@ partitions the banks by word address with a binary tree; partial-mask boundary
 words use a small masked fallback tree. Initialization writes every non-zero
 mapped word in chunks of at most 1024 words (`INIT_CHUNK_WORDS`), so large RAM
 and read-only data are emitted linearly without exceeding a bank's index range.
-Each 16-bit `f` or `F` line expands to about 700 KB of BF text; the 24-bit form
-expands more because its third walk level has a `65536 * SLOT` stride. The bank
-tree is generated once in the shared services rather than once per access site.
+The cost of reaching a bank depends on its base. At slot 0, `f1@256` emits
+691,159 BF commands and `F1@256` emits 542,454. At the minimum 24-bit base,
+`f1%65536` emits 189,058,315 commands and `F1%65536` emits 151,275,522.
+The shared memory services
+contain the bank selection and register writeback trees.
 
-Control flow: basic blocks split at jump targets, dynamic loads/stores and
-ecall. All blocks are wrapped in an outer `RUN` loop and guarded by
-`GUARD = (NEXT == k)`; large block counts use a binary partition tree over
-block ids. `jalr` maps runtime targets to block ids by comparing block
-addresses. Dynamic memory accesses call the shared read/write services, which
-keep the `f`/`F` expansions and the register-writeback tree out of every access
-site and keep uncompressed BF size bounded.
+The outer `RUN` loop dispatches on the byte address in `NEXT`. Large images
+partition block starts by address byte, then check full addresses at the
+leaves. This also handles targets computed at runtime by `jalr`.
 
-Because each stage1 instruction expands into tens or hundreds of BF characters,
-the generated BF file is roughly two orders of magnitude larger than the stage1
-source. The runtime folding in `bfr` is therefore essential: it lets one
-dispatch cover a whole run of `+ - > <` characters, which keeps execution time
-practical on programs with billions of BF steps.
+These counts measure emitted BF text. The parser folds consecutive identical
+pointer moves into a single operation and preserves their original weight for
+step accounting. A longer stride can therefore increase the number of BF
+steps substantially even when the number of dispatches changes little.
+See [FINDINGS.md](FINDINGS.md) for measurements of complete programs.

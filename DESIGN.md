@@ -106,9 +106,9 @@ There are two ways to run RV32I on top of stage1:
 
 Option (b) is used, for three reasons:
 
-1. **Performance.** An interpreter must fetch and decode each instruction at
-   runtime, costing roughly 100+ stage1 instructions per RV32I instruction.
-   Direct compilation leaves only the real work; fetch and decode disappear.
+1. **Performance.** Stage2 decodes each RV32I instruction at compile time.
+   At runtime the generated program dispatches by basic block, so a sequence
+   of arithmetic instructions can share one address check.
 2. **Lower implementation cost.** Decoding, immediate expansion, 32-bit division
    and the rest of the compiler work happen in the Python generator using host
    integers, not in stage1 code. Only the generated program needs to run under
@@ -121,23 +121,22 @@ stage2 therefore treats RV32I as a high-level language whose target is stage1.
 
 ## 4. Control flow
 
-RV32I has an arbitrary CFG; stage1 has loops but no `goto`. The compiler:
+The compiler splits RV32 code into basic blocks at jump targets, dynamic
+memory accesses and Linux system calls. In the outer `RUN` loop, `NEXT` holds a
+block's byte address or a shared service number. A direct jump writes a
+constant address. An indirect jump writes the address computed by `jalr`.
 
-1. splits the image into basic blocks at jump targets, dynamic loads/stores and
-   ecall;
-2. compiles each block into a guarded stage1 segment:
-   `GUARD = (NEXT == k)`, with the block body inside a flag block `{1 ... }1`;
-3. wraps all blocks in an outer `RUN` loop. Each block sets `NEXT` to its
-   successor; the next outer iteration enters that block. `halt` (ecall exit)
-   clears `RUN`.
+For fewer than 64 blocks the compiler emits a sequence of exact address tests.
+Larger images use a binary tree. Each node selects the highest byte in which
+the first and last block addresses differ and divides the range near its
+median, keeping equal byte values together. Each leaf tests up to four full
+addresses. For example, starts at `0x12fc` and `0x1300` can be separated by
+comparing byte 1 with `0x13`. A full address guard still rejects `0x1302`.
 
-For a branch from block `A` to block `B`, block `A` simply writes `B` into
-`NEXT` and falls out to the end of its guard; the next iteration of `RUN` tests
-each guard and enters `B`. Each block therefore needs one O(1) guard comparison
-instead of an O(blocks) dispatch tree. `NEXT`, `GUARD` and `MATCHFLAG` are
-adjacent cells, so guard and partition tests stay cheap. `jalr` targets are
-runtime values; they are mapped back to block numbers by comparing the target
-address against each block address and setting a match flag.
+Each partition takes one arm even if the selected block changes `NEXT`. A
+forward branch can reach another guard in the same leaf during this pass.
+Other block targets enter on the next iteration. The single-byte `RUN` flag
+controls termination.
 
 Dynamic memory accesses call shared read and write services: the bank selection
 and `f`/`F` expansions are emitted once, keeping uncompressed BF size bounded

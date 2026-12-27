@@ -88,11 +88,11 @@ direct access, while runtime-computed addresses use the shared memory service.
   65536. Banks are selected dynamically with `f`/`F`; partial-mask boundary
   words use a small fallback tree. Generated program size therefore grows
   linearly with the number of mapped words, including RAM and read-only data,
-  and initialization is emitted in chunks of at most 1024 words. Each 16-bit
-  `f`/`F` line expands to about 700 KB of BF text; the 24-bit form expands
-  substantially more because its third walk level uses a 65536-slot stride.
-  Dynamic accesses go through shared read/write services rather than
-  duplicating bank selection at each site.
+  and initialization is emitted in chunks of at most 1024 words. The size of
+  an indexed read or write depends on the bank base and the distance to the
+  operand. The 24-bit form adds a 65,536-slot stride. Shared read and write
+  services keep this code in one place. See [LOWERING.md](LOWERING.md) for
+  example command counts.
 - Dynamic loads and stores end their basic block and call a shared service; the
   service returns to the continuation block through the outer dispatch loop.
   This keeps uncompressed BF and heatmap output bounded, at the cost of a

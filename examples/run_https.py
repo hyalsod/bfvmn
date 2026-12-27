@@ -42,6 +42,10 @@ BUILD_INPUTS = (
     "examples/https_rsa_debug.h",
     "compiler.py",
     "stage1/s1_to_bf.py",
+    "stage1/bfcore.py",
+    "stage1/bytebf.py",
+    "stage1/runtimeops.py",
+    "stage1/wordops.py",
     "stage2/rv32i_to_s1.py",
     "stage2/rvasm.py",
 )

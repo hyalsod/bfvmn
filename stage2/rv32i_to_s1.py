@@ -17,7 +17,7 @@ SYSCALLS.md for the Linux RV32 syscall convention.
     tape1 cell 0..31      x0..x31 (RV32I general registers; x0 is always 0 and never written)
     tape1 cell 32..40     scratch t0..t8
     tape1 cell 41..47     NEXT, GUARD, MATCHFLAG, RUN, EXIT, PC, DVAL
-    tape1 cell 48..62     dynamic memory-service state and bank-selection temporaries
+    tape1 cell 48..63     dynamic memory-service state and partition flags
     tape1 cell 64..130    Linux syscall state (linux_syscalls.py)
     tape1 cell 256+k      mapped memory word k (one word per cell, little-endian bytes)
 
@@ -36,20 +36,15 @@ RV32I is an arbitrary CFG while stage1 only has loops, no goto.  Approach:
 
 1. Split the image into basic blocks at **jump targets**, dynamic loads/stores
    and Linux ecall instructions.
-2. Compile each block into a stage1 fragment guarded by "block id == this block":
-        GUARD = (NEXT == k)
-        GUARD[ ... execute this block body ... ]
-   Blocks are tested in turn and reuse the same guard cell; larger images use
-   a binary partition tree over block ids.
-3. The `RUN` loop dispatches blocks, then the shared services.  Each block
-   writes its successor into `NEXT`.  Indirect jumps translate the target
-   address into a block id through a shared service.  `halt` eventually clears
-   `RUN`.
+2. Guard each block with a comparison of NEXT and its start address.
+   Large images partition addresses before testing a short run of guards.
+3. Dispatch blocks and shared services inside RUN. Direct jumps write a
+   known address into NEXT, indirect jumps supply a computed address.
+   A forward edge within a leaf can reach another guard in the same pass.
 
-Dynamic loads and stores use the shared read and write services so their
-`f`/`F` expansions are emitted once instead of once per access site.  Each
-outer iteration checks each block guard once; each guard compares against a
-constant block id.
+Dynamic loads and stores call shared read and write services so their
+indexed memory expansions appear once per service. The saved continuation
+address selects the next block after the service completes.
 
 ## Why compile directly instead of writing an interpreter
 
@@ -65,6 +60,7 @@ from __future__ import annotations
 import json
 import struct
 import sys
+from bisect import bisect_left
 from pathlib import Path
 from collections.abc import Callable
 from linux_syscalls import LinuxSyscallsMixin
@@ -232,7 +228,7 @@ class Emit:
     T6 = 38
     T7 = 39
     T8 = 40
-    NEXT = 41          # successor block id
+    NEXT = 41          # successor byte address or service number
     GUARD = 42         # block guard flag, adjacent to NEXT
     MATCHFLAG = 43     # dispatch partition flag, adjacent to NEXT
     RUN = 44           # outer dispatch loop flag
@@ -480,30 +476,10 @@ class Emit:
 class RV32Compiler(LinuxSyscallsMixin):
     """Compile a RV32I image into a stage1 program.
 
-    ## Structure
-    The whole program is:
-
-        RUN = 1
-        RUN[  RUN-                 # outer dispatch loop (exits when halt clears RUN)
-              <guard for block 0>
-              <guard for block 1>
-              ...
-        ]
-
-    Each block guard is:
-        flag = (NEXT == block id)
-        flag[ flag-   <block body>   ]
-
-    At the end of a block body NEXT is set to the successor block id.  Since
-    NEXT is already updated when each body ends, the next outer iteration
-    enters the right block.
-
-    ## Why guards use == comparisons instead of a binary tree
-    Real programs have tens to hundreds of blocks.  Comparing block by block is
-    O(number of blocks), but each block performs only one equality test (an O(1)
-    window comparison); in practice this emits far less code than a binary tree
-    and avoids the complex balanced-tree generation logic.  For a
-    correctness-first goal this choice is more robust.
+    NEXT holds a byte address or service number. RUN is a one-byte flag
+    that stays set until termination. A large block table uses unsigned
+    range tests to select a small group, then exact address comparisons
+    to enter blocks. The body must leave the guard clear at its exit.
     """
 
     #: Default start address of the stack and workspace; moves automatically if
@@ -528,7 +504,7 @@ class RV32Compiler(LinuxSyscallsMixin):
     #: large images.
     INIT_CHUNK_WORDS = 1024
     DISPATCH_LIMIT = 64
-    DISPATCH_GROUP = 16  # leaf ranges scan up to this many guards linearly
+    DISPATCH_GROUP = 4   # bound the number of full-address equality tests
     STATIC_CELL_MAX = 1024  # max stage1 cell index for static load/store
 
     def __init__(self, prog_image: bytes, symbols: dict, entry: int,
@@ -825,7 +801,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.setc(e.NEXT, self.entry)
         # Outer dispatch loop: exits naturally once halt clears RUN
         e.set_owner("dispatch")
-        e.loop_open(e.RUN)
+        e.flag_open(e.RUN)
         if self.kernel_mode:
             e.addi(e.MTIME_LO, 4)
         if len(self.blocks) < self.DISPATCH_LIMIT:
@@ -854,20 +830,35 @@ class RV32Compiler(LinuxSyscallsMixin):
         self.halt()
         e.flag_close(e.GUARD)
         e.at(0, e.RUN)
-        e.loop_close(e.RUN)
+        e.flag_close(e.RUN)
         self.line_owners = e.owner_lines()
         return e.code()
 
     def _gen_block_tree(self, lo: int, hi: int) -> None:
+        """Partition by one address byte, keeping exact guards at the leaves.
+
+        All starts in this range share the bytes above the highest differing
+        byte. Split at a change in that byte near the median. A target outside
+        the range may reach a leaf, but cannot pass its full-address tests.
+        """
         if hi - lo <= self.DISPATCH_GROUP:
             for bid in range(lo, hi):
                 self.gen_block_guard(bid)
             return
-        mid = (lo + hi) // 2
+        differing = self.blocks[lo][0] ^ self.blocks[hi - 1][0]
+        shift = ((differing.bit_length() - 1) // 8) * 8
+        median = (lo + hi) // 2
+        group = self.blocks[median][0] >> shift
+        # Equal byte values must all go down the same arm. Tuple comparison
+        # puts the one-element search key before any block at that address.
+        before = bisect_left(self.blocks, (group << shift,), lo, median)
+        after = bisect_left(self.blocks, ((group + 1) << shift,), median, hi)
+        mid = min((i for i in (before, after) if lo < i < hi), key=lambda i: abs(i - median))
         self.e.set_owner("dispatch")
-        self._partition(self.e.NEXT, self.blocks[mid][0], self.e.MATCHFLAG,
+        pivot = (self.blocks[mid][0] >> shift) & 255
+        self._partition(self.e.NEXT, pivot, self.e.MATCHFLAG,
                         lambda: self._gen_block_tree(lo, mid),
-                        lambda: self._gen_block_tree(mid, hi))
+                        lambda: self._gen_block_tree(mid, hi), byte_shift=shift)
 
     def linux_syscall_numbers(self) -> set[int] | None:
         """Find numbers assigned within each ecall's block, or keep the full table."""
@@ -888,7 +879,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         return numbers
 
     def gen_block_guard(self, bid: int) -> None:
-        """Execute the block body once when NEXT == bid."""
+        """Execute the block body once when NEXT equals its start address."""
         e = self.e
         start = self.blocks[bid][0]
         owner = f"guard:0x{start:08x}"
@@ -899,9 +890,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         self.gen_block_body(bid)
         e.set_owner(owner)
         e.flag_close(e.GUARD)
-        # Every guard must pull the head back to RUN: the outer `[1 ... ]1`
-        # requires both ends on the same cell; the body moved the head, so
-        # without returning it the next iteration would start at the wrong cell.
+        # Rejoin the outer loop with a known stage1 head position.
         e.at(0, e.RUN)
 
     def gen_block_body(self, bid: int) -> None:
@@ -1179,21 +1168,33 @@ class RV32Compiler(LinuxSyscallsMixin):
         self.e.copy(self.e.NEXT, cell)
 
     def _partition(self, value: int, pivot: int, flag: int,
-                   left: Callable[[], None], right: Callable[[], None]) -> None:
-        """Emit mutually exclusive branches on an unsigned range boundary."""
+                   left: Callable[[], None], right: Callable[[], None],
+                   *, byte_shift: int | None = None) -> None:
+        """Take one subtree, even when its body updates the dispatch address.
+
+        Nested partitions reuse both flags. The left arm clears the right
+        flag *after* its subtree returns. The right arm consumes it before
+        recursing. Both flags are therefore zero at each partition exit.
+        """
         e = self.e
         e.copy(flag, value)
+        if byte_shift is not None:
+            # Keep the extraction and test adjacent for stage1 lowering.
+            e.raw(f"H1#{byte_shift} A1#255")
         e.raw(f"L1#0x{pivot:08x}")
+        # GUARD is scratch during dispatch. Memory services already use it
+        # as their enclosing guard, so use the nearby second flag there.
+        other = e.GUARD if value == e.NEXT else e.DISP2
+        e.setc(other, 1)
         e.flag_open(flag)
         e.zero(flag)
         left()
+        e.zero(other)
         e.flag_close(flag)
-        e.copy(flag, value)
-        e.raw(f"L1#0x{pivot:08x} X1#1")
-        e.flag_open(flag)
-        e.zero(flag)
+        e.flag_open(other)
+        e.zero(other)
         right()
-        e.flag_close(flag)
+        e.flag_close(other)
 
     # ---------------- OP-IMM ----------------
     def gen_op_imm(self, d: dict, addr: int) -> None:
@@ -1654,12 +1655,9 @@ class RV32Compiler(LinuxSyscallsMixin):
         if store:
             e.copy(e.MEM_VALUE, e.reg(d["rs2"]))
         else:
-            # The read service clears MEM_VALUE and derives the byte count
-            # from MEM_KIND.
             e.setc(e.MEM_RD, d["rd"])
             e.setc(e.MEM_KIND, f3)
-        if store:
-            e.setc(e.MEM_COUNT, widths[f3])
+        e.setc(e.MEM_COUNT, widths[f3])
         resume = fallthrough if self.block_of(fallthrough) is not None else e.SERVICE_END
         e.setc(e.MEM_RETURN, resume)
         e.setc(e.NEXT, e.SERVICE_STORE if store else e.SERVICE_LOAD)
@@ -1901,31 +1899,14 @@ class RV32Compiler(LinuxSyscallsMixin):
         """Read bytes from high address to low address; aligned 4-byte loads use one word access."""
         e = self.e
         e.zero(e.MEM_VALUE)
-        # Load width comes from MEM_KIND: 0/4=byte, 1/5=halfword, 2=word.
-        e.setc(e.MEM_COUNT, 1)
-        e.eq_const(e.MEM_KIND, 2, e.T4, e.T5)
-        e.flag_open(e.T4)
-        e.zero(e.T4)
-        e.setc(e.MEM_COUNT, 4)
-        e.flag_close(e.T4)
-        for half_kind in (1, 5):
-            e.eq_const(e.MEM_KIND, half_kind, e.T4, e.T5)
-            e.flag_open(e.T4)
-            e.zero(e.T4)
-            e.setc(e.MEM_COUNT, 2)
-            e.flag_close(e.T4)
-        # Fast path: count == 4 and (addr & 3) == 0 -> one word read.
+        # The call site knows the width. Only word loads need an alignment
+        # test, and all counts fit in a single byte throughout the loop.
         e.zero(e.MEM_MASK)
         e.eq_const(e.MEM_COUNT, 4, e.T7, e.T5)
         e.flag_open(e.T7)
         e.zero(e.T7)
-        e.copy(e.T4, e.MEM_ADDR)
-        e.at(0, e.T4)
+        e.copy(e.MEM_MASK, e.MEM_ADDR)
         e.raw("A1#3 L1#1")
-        e.flag_open(e.T4)
-        e.zero(e.T4)
-        e.setc(e.MEM_MASK, 1)
-        e.flag_close(e.T4)
         e.flag_close(e.T7)
         e.eq_const(e.MEM_MASK, 0, e.T7, e.T5)
         e.flag_open(e.T7)
@@ -1934,7 +1915,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.addi(e.T8, -1)
         e.add_to(e.MEM_ADDR, e.T8)
         e.flag_close(e.T7)
-        e.loop_open(e.MEM_COUNT)
+        e.flag_open(e.MEM_COUNT)
         self._select_mapped_word(False)
         e.flag_open(e.MEM_MASK)
         e.zero(e.MEM_MASK)
@@ -1942,8 +1923,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.setc(e.MEM_COUNT, 1)
         e.setc(e.T7, 1)
         e.flag_close(e.MEM_MASK)
-        e.at(0, e.T7)
-        e.raw("X1#1")
+        self.invert_flag(e.T7)
         e.flag_open(e.T7)
         e.zero(e.T7)
         self._shift_mem_lanes((e.MEM_WORD,), False)
@@ -1954,30 +1934,14 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.addi(e.MEM_ADDR, -1)
         e.flag_close(e.T7)
         e.addi(e.MEM_COUNT, -1)
-        e.loop_close(e.MEM_COUNT)
+        e.flag_close(e.MEM_COUNT)
         for kind, bit, mask in ((0, 0x80, 0xffffff00), (1, 0x8000, 0xffff0000)):
             e.eq_const(e.MEM_KIND, kind, e.T4, e.T5)
             e.flag_open(e.T4)
             e.zero(e.T4)
             self._sign_extend(e.MEM_VALUE, bit, mask)
             e.flag_close(e.T4)
-        # Write the loaded value to the destination register through a binary
-        # tree over rd 1..31 (x0 is never written).
-        def emit_rd_tree(lo: int, hi: int) -> None:
-            if lo == hi:
-                return
-            if hi - lo == 1:
-                e.eq_const(e.MEM_RD, lo, e.MEM_RFLAG, e.T5)
-                e.flag_open(e.MEM_RFLAG)
-                e.zero(e.MEM_RFLAG)
-                e.copy(e.reg(lo), e.MEM_VALUE)
-                e.flag_close(e.MEM_RFLAG)
-                return
-            mid = (lo + hi) // 2
-            self._partition(e.MEM_RD, mid, e.MEM_BFLAG,
-                            lambda: emit_rd_tree(lo, mid),
-                            lambda: emit_rd_tree(mid, hi))
-        emit_rd_tree(1, 32)
+        self._write_rd_tree(e.MEM_VALUE)
 
     def _gen_mem_write_byte(self) -> None:
         """Write the low byte of MEM_VALUE at MEM_ADDR, preserving other bytes."""
@@ -2006,8 +1970,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.raw("A1#3 L1#1")
         e.flag_close(e.T7)
         e.copy(e.T6, e.T4)
-        e.at(0, e.T6)
-        e.raw("X1#1")
+        self.invert_flag(e.T6)
         e.flag_open(e.T4)
         e.zero(e.T4)
         e.copy(e.MEM_WORD, e.MEM_VALUE)
@@ -2015,12 +1978,12 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.flag_close(e.T4)
         e.flag_open(e.T6)
         e.zero(e.T6)
-        e.loop_open(e.MEM_COUNT)
+        e.flag_open(e.MEM_COUNT)
         self._gen_mem_write_byte()
         e.shr(e.MEM_VALUE, 8)
         e.addi(e.MEM_ADDR, 1)
         e.addi(e.MEM_COUNT, -1)
-        e.loop_close(e.MEM_COUNT)
+        e.flag_close(e.MEM_COUNT)
         e.flag_close(e.T6)
 
     def _write_rd_tree(self, value_cell: int) -> None:
@@ -2028,20 +1991,16 @@ class RV32Compiler(LinuxSyscallsMixin):
         e = self.e
 
         def emit(lo: int, hi: int) -> None:
-            if lo == hi:
-                return
             if hi - lo == 1:
-                e.eq_const(e.MEM_RD, lo, e.MEM_RFLAG, e.T5)
-                e.flag_open(e.MEM_RFLAG)
-                e.zero(e.MEM_RFLAG)
-                e.copy(e.reg(lo), value_cell)
-                e.flag_close(e.MEM_RFLAG)
+                # MEM_RD comes from the instruction's five-bit rd field.
+                if lo:
+                    e.copy(e.reg(lo), value_cell)
                 return
             mid = (lo + hi) // 2
             self._partition(e.MEM_RD, mid, e.MEM_BFLAG,
-                            lambda: emit(lo, mid), lambda: emit(mid, hi))
+                            lambda: emit(lo, mid), lambda: emit(mid, hi), byte_shift=0)
 
-        emit(1, 32)
+        emit(0, 32)
 
     def gen_atomic_service_guard(self) -> None:
         e = self.e
@@ -2208,7 +2167,7 @@ class RV32Compiler(LinuxSyscallsMixin):
     def invert_flag(self, cell: int) -> None:
         """cell = 1 - cell (only for 0/1 values)."""
         self.e.at(0, cell)
-        self.e.raw("X1#0x00000001")
+        self.e.raw("L1#1")
 
     # ---------------- SYSTEM ----------------
     def gen_system(self, d: dict) -> None:
