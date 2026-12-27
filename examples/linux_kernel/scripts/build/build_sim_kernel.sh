@@ -11,6 +11,14 @@ ROOTFS="${ROOTFS:-$WORK/rootfs}"
 REPO="${REPO:-/mnt/c/Data/code/bfvmn}"
 CONFIG="$REPO/examples/linux_kernel/configs/minimal-console-nommu-rv32.config"
 
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-kernel}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-bfvmn.hyalsod.com}"
+GIT_COMMIT="$(git -c safe.directory="$REPO" -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || true)"
+if [ -z "${LOCALVERSION:-}" ] && [ -n "$GIT_COMMIT" ]; then
+    LOCALVERSION="-g$GIT_COMMIT"
+fi
+export LOCALVERSION="${LOCALVERSION:-}"
+
 for p in "$REPO/examples/linux_kernel/patches"/*.patch; do
     if patch -p1 -d "$SRC" --dry-run --silent < "$p" >/dev/null 2>&1; then
         patch -p1 -d "$SRC" < "$p" >/dev/null

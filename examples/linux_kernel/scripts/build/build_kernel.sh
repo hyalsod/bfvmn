@@ -24,6 +24,14 @@ CROSS="${CROSS_COMPILE:-riscv64-linux-gnu-}"
 MIRROR="${KERNEL_MIRROR:-https://mirrors.tencent.com/linux-kernel/v6.x}"
 JOBS="${JOBS:-$(nproc)}"
 
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-kernel}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-bfvmn.hyalsod.com}"
+GIT_COMMIT="$(git -c safe.directory="$REPO" -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || true)"
+if [ -z "${LOCALVERSION:-}" ] && [ -n "$GIT_COMMIT" ]; then
+    LOCALVERSION="-g$GIT_COMMIT"
+fi
+export LOCALVERSION="${LOCALVERSION:-}"
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --work) WORK="$2"; shift 2 ;;

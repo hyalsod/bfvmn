@@ -7,10 +7,11 @@ set -euo pipefail
 ROOT="${ROOT:-/root/phase0/rootfs}"
 OUT="${1:-/root/phase0/rootfs.cpio}"
 
-mkdir -p "$ROOT/bin" "$ROOT/dev" "$ROOT/proc" "$ROOT/sys" "$ROOT/tmp"
+mkdir -p "$ROOT/bin" "$ROOT/dev" "$ROOT/etc" "$ROOT/proc" "$ROOT/sys" "$ROOT/tmp"
 rm -f "$ROOT/bin/sh" "$ROOT/bin/bash" "$ROOT/bin/uname" \
       "$ROOT/bin/echo" "$ROOT/bin/cat" "$ROOT/bin/ls" \
-      "$ROOT/bin/pwd" "$ROOT/bin/true" "$ROOT/bin/false"
+      "$ROOT/bin/pwd" "$ROOT/bin/true" "$ROOT/bin/false" \
+      "$ROOT/bin/whoami"
 ln -sf busybox "$ROOT/bin/sh"
 ln -sf busybox "$ROOT/bin/bash"
 ln -sf busybox "$ROOT/bin/uname"
@@ -20,6 +21,11 @@ ln -sf busybox "$ROOT/bin/ls"
 ln -sf busybox "$ROOT/bin/pwd"
 ln -sf busybox "$ROOT/bin/true"
 ln -sf busybox "$ROOT/bin/false"
+ln -sf busybox "$ROOT/bin/whoami"
+
+cat > "$ROOT/etc/passwd" <<'EOF'
+root:x:0:0:root:/root:/bin/sh
+EOF
 
 cat > "$ROOT/init" <<'EOF'
 #!/bin/sh

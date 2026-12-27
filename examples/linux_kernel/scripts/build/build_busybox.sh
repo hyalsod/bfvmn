@@ -31,11 +31,13 @@ want = {
     'CONFIG_LFS': 'y',
     'CONFIG_FEATURE_SH_STANDALONE': 'y',
     'CONFIG_FEATURE_PREFER_APPLETS': 'y',
+    'CONFIG_FEATURE_SH_NOFORK': 'y',
     'CONFIG_SH_IS_ASH': 'y',
     'CONFIG_BASH_IS_ASH': 'y',
     'CONFIG_ASH': 'y',
     'CONFIG_ASH_BASH_COMPAT': 'y',
     'CONFIG_UNAME': 'y',
+    'CONFIG_WHOAMI': 'y',
     'CONFIG_ECHO': 'y',
     'CONFIG_PRINTF': 'y',
     'CONFIG_CAT': 'y',
@@ -82,6 +84,47 @@ for key, val in want.items():
         else:
             out.append(f'{key}="{val}"')
 p.write_text('\n'.join(out) + '\n')
+
+# The nommu kernel shares memory between fork parent and child, so the shell
+# must run applets in-process instead of forking. Mark every enabled applet
+# NOFORK so FEATURE_SH_NOFORK handles them without a child process. The
+# //applet: comments feed include/applets.h generation during make.
+replacements = [
+    ('coreutils/cat.c',
+     '//applet:IF_CAT(APPLET(cat, BB_DIR_BIN, BB_SUID_DROP))',
+     '//applet:IF_CAT(APPLET_NOFORK(cat, cat, BB_DIR_BIN, BB_SUID_DROP, cat))'),
+    ('coreutils/ls.c',
+     '//applet:IF_LS(APPLET_NOEXEC(ls, ls, BB_DIR_BIN, BB_SUID_DROP, ls))',
+     '//applet:IF_LS(APPLET_NOFORK(ls, ls, BB_DIR_BIN, BB_SUID_DROP, ls))'),
+    ('coreutils/sleep.c',
+     '//applet:IF_SLEEP(APPLET(sleep, BB_DIR_BIN, BB_SUID_DROP))',
+     '//applet:IF_SLEEP(APPLET_NOFORK(sleep, sleep, BB_DIR_BIN, BB_SUID_DROP, sleep))'),
+    ('init/halt.c',
+     '//applet:IF_POWEROFF(APPLET_ODDNAME(poweroff, halt, BB_DIR_SBIN, BB_SUID_DROP, poweroff))',
+     '//applet:IF_POWEROFF(APPLET_NOFORK(poweroff, halt, BB_DIR_SBIN, BB_SUID_DROP, poweroff))'),
+    ('init/halt.c',
+     '//applet:IF_REBOOT(  APPLET_ODDNAME(reboot,   halt, BB_DIR_SBIN, BB_SUID_DROP, reboot))',
+     '//applet:IF_REBOOT(  APPLET_NOFORK(reboot,   halt, BB_DIR_SBIN, BB_SUID_DROP, reboot))'),
+]
+for rel, old, new in replacements:
+    p = Path(rel)
+    text = p.read_text()
+    if old in text:
+        p.write_text(text.replace(old, new))
+    elif new not in text:
+        raise SystemExit(f'missing applet entry in {rel}: {old}')
+
+# PID 1 is the ash shell, not BusyBox init, so there is no init process to
+# handle poweroff/reboot signals. Always call reboot() directly.
+halt = Path('init/halt.c')
+text = halt.read_text()
+marker = '\tif (flags & 8) /* -w */\n\t\treturn EXIT_SUCCESS;\n'
+patch = ('\n\t/* No init process runs on this nommu image; always call reboot(). */\n'
+         '\tflags |= 4;\n')
+if 'always call reboot()' not in text:
+    if marker not in text:
+        raise SystemExit('missing halt.c marker')
+    halt.write_text(text.replace(marker, marker + patch, 1))
 PY
 
 yes '' | make ARCH=riscv CROSS_COMPILE=riscv32-linux-musl- oldconfig >/dev/null 2>&1 || true

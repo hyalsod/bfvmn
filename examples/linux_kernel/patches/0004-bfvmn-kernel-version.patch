@@ -1,0 +1,18 @@
+From: bfvmn linux_kernel port
+Subject: [PATCH] kbuild: mark bfvmn kernel release with -bfvmn
+
+Add the bfvmn specialization suffix to the kernel EXTRAVERSION so the
+release string starts with 6.12.0-bfvmn. The git suffix is appended by
+CONFIG_LOCALVERSION_AUTO from the parent repository at build time.
+
+--- a/Makefile
++++ b/Makefile
+@@ -2,7 +2,7 @@
+ VERSION = 6
+ PATCHLEVEL = 12
+ SUBLEVEL = 0
+-EXTRAVERSION =
++EXTRAVERSION = -bfvmn
+ NAME = Baby Opossum Posse
+ 
+ # *DOCUMENTATION*
