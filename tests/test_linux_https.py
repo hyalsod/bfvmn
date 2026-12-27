@@ -1,6 +1,8 @@
-"""Opt-in TLS integration test. Set BFVMN_BEARSSL to the BearSSL source path."""
+"""HTTPS runner I/O tests and an opt-in BearSSL integration test."""
 
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+import io
 import os
 from pathlib import Path
 import socket
@@ -10,11 +12,95 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "stage0"))
 sys.path.insert(0, str(ROOT / "examples"))
 from build import ensure
+import run_https
+from run_guest_https import run_guest
+
+
+class HttpsOutputTest(unittest.TestCase):
+    def test_live_log_and_binary_response(self):
+        # The child cannot finish until the parent has displayed and saved
+        # its first messages, including a body fragment with no newline.
+        script = r"""
+from pathlib import Path
+import sys, time
+console, log, output = map(Path, sys.argv[1:])
+print('[bfr] running', file=sys.stderr, flush=True)
+print('https: connected', file=sys.stderr, flush=True)
+sys.stdout.buffer.write(b'HTTP/1.0 200 OK\r\n\r\n\x00\xff')
+sys.stdout.buffer.flush()
+while not (b'guest: https: connected' in console.read_bytes()
+           and b'runner: [bfr] running' in console.read_bytes()
+           and b'https: connected' in log.read_bytes()
+           and output.read_bytes().endswith(b'\x00\xff')):
+    time.sleep(0.01)
+print('https: TLS read request 5 bytes', file=sys.stderr, flush=True)
+sys.stdout.buffer.write(b'\nhttps: body line\n')
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            log = work / "logs" / "run.log"
+            output = work / "responses" / "response.bin"
+            console = work / "console.txt"
+            command = [sys.executable, "-c", script, str(console), str(log), str(output)]
+            with console.open("w", encoding="utf-8") as terminal, redirect_stdout(terminal):
+                status = run_guest(command, output, log, 10, runner_prefix="runner: ")
+            self.assertEqual(status, 0)
+            self.assertEqual(output.read_bytes(), b"HTTP/1.0 200 OK\r\n\r\n\x00\xff\nhttps: body line\n")
+            recorded = log.read_bytes()
+            for part in (b"[bfr] running", b"https: connected", b"HTTP/1.0 200 OK",
+                         b"\x00\xff", b"https: TLS read request 5 bytes", b"https: body line"):
+                self.assertIn(part, recorded)
+            self.assertNotIn(b"guest: ", recorded)
+            self.assertNotIn(b"body line", console.read_bytes())
+
+    def test_public_paths_and_body(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            ca = work / "root.der"
+            ca.write_bytes(b"0test")
+            console = io.StringIO()
+
+            def runner(command, output, log, timeout, **kwargs):
+                self.assertNotIn("--trace-syscalls", command)
+                self.assertEqual(timeout, 0)
+                output.write_bytes(b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nbody")
+                return 0
+
+            with (patch.multiple(run_https, ROOT=work, find_bearssl=lambda path: work,
+                                 find_runner=lambda: work / "bfr", find_gcc=lambda: work / "gcc",
+                                 build_stamp=lambda: "test"),
+                  patch.object(socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("127.0.0.1", 443))]),
+                  patch.object(subprocess, "run") as build,
+                  patch.object(run_https, "run_guest", side_effect=runner) as run,
+                  redirect_stdout(console)):
+                build.return_value.returncode = 0
+                args = ["public", "https://localhost/", "--ca", str(ca), "--no-trace-syscalls",
+                        "--timeout", "0", "--print-body"]
+                self.assertEqual(run_https.main(args), 0)
+                self.assertIn("--debug-stderr", build.call_args.args[0])
+                command, output, log, _ = run.call_args.args
+                key = Path(command[-1]).stem.removeprefix("client-")
+                self.assertEqual(output, work / "build" / "https-public" / f"response-{key}.bin")
+                self.assertEqual(log, output.with_name(f"run-{key}.log"))
+                self.assertIn("\nbody\nresult: OK", console.getvalue())
+                custom = ["--log", str(work / "custom.log"), "-o", str(work / "custom.bin")]
+                self.assertEqual(run_https.main(args + custom), 0)
+                self.assertEqual(run.call_args.args[1:3], (work / "custom.bin", work / "custom.log"))
+
+    def test_timeout_drains_pipes(self):
+        script = "import sys, time\nprint('https: waiting', file=sys.stderr, flush=True)\ntime.sleep(30)"
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            work = Path(folder)
+            log = work / "run.log"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_guest([sys.executable, "-c", script], work / "response.bin", log, 1)
+            self.assertIn(b"https: waiting", log.read_bytes())
 
 
 @unittest.skipUnless(os.environ.get("BFVMN_BEARSSL"), "requires BearSSL source and an extended runtime")

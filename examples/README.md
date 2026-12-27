@@ -492,12 +492,12 @@ Do not set a short real-time socket timeout in the guest: certificate
 verification and key exchange in Brainfuck can take minutes, and a short
 `SO_RCVTIMEO` interrupts a correct handshake.
 
-Local end-to-end tests use Python `cryptography` to issue temporary
-certificates. Set `BFVMN_BEARSSL` to the BearSSL source path and run
-`python tests/test_linux_https.py`.
+`python tests/test_linux_https.py` checks live output and logging with a
+subprocess. Set `BFVMN_BEARSSL` to the BearSSL source path to include the local
+end-to-end test, which uses Python `cryptography` to issue temporary certificates.
 
 `examples/run_guest_https.py` starts a local TLS 1.2 test server, runs the guest
-and checks the full response. The client reports stages on stdout (trust
+and checks the full response. The client reports stages (trust
 anchor, certificate chain, RSA/ECDSA verification, EC multiplication,
 connection, TLS handshake, request sent, response complete); expensive
 cryptographic operations print only start/end lines. It also prints the trust
@@ -530,10 +530,28 @@ python examples/run_https.py local --aot
 python examples/run_https.py public https://www.bearssl.org/ --print-body
 ```
 
-`run_https.py public` prints BFR diagnostics and execution statistics with a
-`runner:` prefix after the guest exits. Use `--no-trace-syscalls` to suppress the
-per-call trace while keeping the timing summary. The output file contains
-the HTTP headers and body.
+Both modes print guest progress (`guest:`), BFR diagnostics and syscall traces as
+lines arrive. Public mode prefixes BFR lines with `runner:`. Use
+`--no-trace-syscalls` to suppress per-call traces while keeping the timing summary.
+The wrappers pass `--debug-stderr` to [build_linux_https.py](build_linux_https.py)
+so TLS diagnostics go to stderr even between pieces of a binary response.
+Direct builds default to writing guest progress and HTTP data to stdout.
+
+Each run writes the HTTP status line, headers and binary body to `--output` and
+records raw BFR stdout and stderr together in `--log`. Both files are flushed
+during execution, so a timeout leaves the data received so far. The defaults are
+
+| Mode | Response | Log |
+| --- | --- | --- |
+| `local` | `build/guest-https-test/latest-output.bin` | `build/guest-https-test/latest-run.log` |
+| `public` | `build/https-public/response-<key>.bin` | `build/https-public/run-<key>.log` |
+
+Public mode uses the same key as `client-<key>.bfc`. Reusing a path overwrites
+that file. Use `--print-body` to display the body as UTF-8 after the run.
+
+```powershell
+python examples/run_https.py public https://www.bearssl.org/ --log build/site.log --output build/site.bin
+```
 
 `run_https.py local` creates or reuses the root CA and `localhost` server
 certificate under `build/guest-https-test/`. `--cert-type rsa|ec` selects RSA

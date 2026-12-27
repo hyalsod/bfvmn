@@ -65,6 +65,8 @@ def main():
     parser.add_argument("--path", default="/")
     parser.add_argument("--rsa-progress", type=int, default=1,
                         help="report every N RSA exponent windows (0: start/finish only)")
+    parser.add_argument("--debug-stderr", action="store_true",
+                        help="send guest diagnostics to stderr and reserve stdout for HTTP")
     parser.add_argument("-o", "--output", type=Path, default=Path("build/https.bfc"))
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9.-]{1,253}", args.host):
@@ -92,6 +94,8 @@ def main():
                  "-DBR_USE_URANDOM=0", "-DBR_USE_UNIX_TIME=0",
                  f"-DHTTPS_RSA_PROGRESS_INTERVAL={args.rsa_progress}", "-I", str(work),
                  "-I", str(bearssl / "inc"), "-I", str(bearssl / "src")]
+        if args.debug_stderr:
+            flags.append("-DHTTPS_DEBUG_STDERR")
 
         def build_object(item):
             i, src = item

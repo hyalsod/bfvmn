@@ -27,6 +27,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+if __package__:
+    from .run_guest_https import run_guest
+else:
+    from run_guest_https import run_guest
+
 ROOT = Path(__file__).resolve().parents[1]
 BEARSSL_VERSION = "bearssl-0.6"
 BEARSSL_URL = "https://bearssl.org/bearssl-0.6.tar.gz"
@@ -402,7 +407,7 @@ def run_public(args: argparse.Namespace) -> int:
             sys.executable, str(ROOT / "examples" / "build_linux_https.py"),
             str(bearssl), host, address, str(ca_path),
             "--port", str(port), "--path", path,
-            "--rsa-progress", str(args.rsa_progress), "-o", str(program),
+            "--rsa-progress", str(args.rsa_progress), "--debug-stderr", "-o", str(program),
         ]
         if subprocess.run(build, cwd=ROOT, env=child_env(gcc)).returncode != 0:
             raise SystemExit("构建失败")
@@ -417,32 +422,29 @@ def run_public(args: argparse.Namespace) -> int:
     if args.trace_syscalls:
         command.append("--trace-syscalls")
     command.append(str(program))
+    output = args.output or (work / f"response-{key}.bin")
+    log = args.log or (work / f"run-{key}.log")
     print(f"runner: {' '.join(command)}", flush=True)
     try:
-        result = subprocess.run(command, capture_output=True, timeout=args.timeout or None)
+        status = run_guest(command, output, log, args.timeout, runner_prefix="runner: ")
     except subprocess.TimeoutExpired as exc:
+        print(f"log: {log}", flush=True)
         raise SystemExit(f"运行超过 {args.timeout:g} 秒已终止") from exc
-    debug, response = split_guest_output(result.stdout)
-    for line in debug:
-        text = line.decode("utf-8", "replace").rstrip("\r\n")
-        if text:
-            print(f"guest: {text}", flush=True)
-    for line in result.stderr.decode("utf-8", "replace").splitlines():
-        print(f"runner: {line}", flush=True)
-    output = args.output or (work / f"response-{key}.bin")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(response)
-    print(f"output: {len(response)} 字节 -> {output}", flush=True)
-    ok = result.returncode == 0 and response.startswith(b"HTTP/1.")
-    if response:
-        print(f"result: {response.split(b'\r\n', 1)[0].decode('ascii', 'replace')}", flush=True)
+    print(f"output: {output.stat().st_size} 字节 -> {output}", flush=True)
+    print(f"log: {log}", flush=True)
+    with output.open("rb") as response:
+        status_line = response.readline().rstrip(b"\r\n")
+    ok = status == 0 and status_line.startswith(b"HTTP/1.")
+    if status_line:
+        print(f"result: {status_line.decode('ascii', 'replace')}", flush=True)
     if args.print_body:
-        header_end = response.find(b"\r\n\r\n")
-        body = response[header_end + 4:] if header_end >= 0 else response
+        raw = output.read_bytes()
+        header_end = raw.find(b"\r\n\r\n")
+        body = raw[header_end + 4:] if header_end >= 0 else raw
         sys.stdout.write(body.decode("utf-8", "replace"))
         if body and not body.endswith(b"\n"):
             sys.stdout.write("\n")
-    print("result: OK" if ok else f"result: FAILED（退出码 {result.returncode}）", flush=True)
+    print("result: OK" if ok else f"result: FAILED（退出码 {status}）", flush=True)
     return 0 if ok else 1
 
 
@@ -470,6 +472,7 @@ def main(argv: list[str] | None = None) -> int:
     public.add_argument("--rebuild", action="store_true", help="忽略缓存强制重建")
     public.add_argument("--timeout", type=float, default=7200, help="运行超时秒数（默认 7200）")
     public.add_argument("-o", "--output", type=Path, help="响应保存路径")
+    public.add_argument("--log", type=Path, help="运行日志保存路径（默认 build/https-public/run-<key>.log）")
     public.add_argument("--print-body", action="store_true", help="打印响应正文")
 
     args, extra = parser.parse_known_args(argv)

@@ -36,7 +36,7 @@ optional features are skipped when their prerequisites are missing.
 | stage1 reference interpreter and polyfill | `test_translation.py`, `test_polyfill.py`, `test_polyfill_binop.py`, `test_polyfill_bitwise.py`, `test_shifts.py`, `test_word_add.py`, `test_word_bitop.py`, `test_bytebf_core.py`, `test_bytebf_incdec.py` | each stage1 operation against the reference interpreter |
 | BF runner and format | `test_bf_loops.py`, `test_bf_io_flush.py`, `test_bfc.py` | loop semantics, I/O flushing, `.bfc` round-trip, step-count equality between `.bf` and `.bfc` |
 | Heatmaps and reports | `test_heatmap.py`, `test_asm_heatmap.py`, `test_explain.py` | folding-independent heatmaps, region maps, HTML reports |
-| Linux syscalls and HTTPS | `test_linux_syscalls.py`, `test_linux_sockets.py`, `test_linux_https.py` | syscall lowering and host transport, socket behavior, guest HTTPS with BearSSL |
+| Linux syscalls and HTTPS | `test_linux_syscalls.py`, `test_linux_sockets.py`, `test_linux_https.py` | syscall lowering and host transport, socket behavior, live HTTPS logs and binary responses, optional BearSSL integration |
 
 Environment switches:
 

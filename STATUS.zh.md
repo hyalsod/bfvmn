@@ -33,7 +33,7 @@ C 的测试依赖 [README.zh.md](README.zh.md) 中所述的 RISC-V GCC 工具链
 | stage1 参考解释器与 polyfill | `test_translation.py`、`test_polyfill.py`、`test_polyfill_binop.py`、`test_polyfill_bitwise.py`、`test_shifts.py`、`test_word_add.py`、`test_word_bitop.py`、`test_bytebf_core.py`、`test_bytebf_incdec.py` | 每条 stage1 操作与参考解释器对拍 |
 | BF 执行器与格式 | `test_bf_loops.py`、`test_bf_io_flush.py`、`test_bfc.py` | 循环语义、I/O 刷写、`.bfc` 往返、`.bf` 与 `.bfc` 步数一致 |
 | 热力图与报告 | `test_heatmap.py`、`test_asm_heatmap.py`、`test_explain.py` | 折叠无关的热力图、区域映射、HTML 报告 |
-| Linux 系统调用与 HTTPS | `test_linux_syscalls.py`、`test_linux_sockets.py`、`test_linux_https.py` | 系统调用降级与宿主传输、socket 行为、BearSSL 客体 HTTPS |
+| Linux 系统调用与 HTTPS | `test_linux_syscalls.py`、`test_linux_sockets.py`、`test_linux_https.py` | 系统调用降级与宿主传输、socket 行为、HTTPS 实时日志与二进制响应、可选的 BearSSL 集成测试 |
 
 环境变量：
 

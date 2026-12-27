@@ -26,26 +26,40 @@ static int write_all(int fd, const void *data, size_t len)
     return 1;
 }
 
-#define DEBUG(text) write_all(1, text, sizeof(text) - 1)
-
-static void debug_number(unsigned value)
-{
-    char digits[10];
-    size_t pos = sizeof(digits);
-    do {
-        digits[--pos] = (char)('0' + value % 10u);
-        value /= 10u;
-    } while (value);
-    write_all(1, digits + pos, sizeof(digits) - pos);
-}
-
 static HttpsDebugX509 debug_x509;
 static HttpsDebugCrypto debug_crypto;
 
 static void debug_write(const void *ctx, const char *data, size_t len)
 {
     (void)ctx;
+#ifdef HTTPS_DEBUG_STDERR
+    /* The syscall trace shares stderr. Assemble each diagnostic before the
+       write so trace records cannot split its text and numeric fragments.
+       The longest line lists all certificate subjects and the trust anchor. */
+    static char line[(HTTPS_DEBUG_CHAIN_CERTS + 1) * (HTTPS_DEBUG_SUBJECT_CAP + 4) + 64];
+    static size_t used;
+    while (len) {
+        size_t room = sizeof(line) - used;
+        size_t n = len < room ? len : room;
+        memcpy(line + used, data, n);
+        used += n;
+        data += n;
+        len -= n;
+        if (used == sizeof(line) || line[used - 1] == '\n') {
+            write_all(2, line, used);
+            used = 0;
+        }
+    }
+#else
     write_all(1, data, len);
+#endif
+}
+
+#define DEBUG(text) debug_write(NULL, text, sizeof(text) - 1)
+
+static void debug_number(unsigned value)
+{
+    https_debug_write_number(debug_write, NULL, value);
 }
 
 static void store_dn(void *unused, const void *data, size_t len)
@@ -230,7 +244,10 @@ int main_(void)
             DEBUG("https: TLS handshake complete, request sent\n");
             ok = copy_response(&io);
             if (ok) {
-                DEBUG("\nhttps: response complete\n");
+#ifndef HTTPS_DEBUG_STDERR
+                DEBUG("\n");
+#endif
+                DEBUG("https: response complete\n");
                 https_debug_write_chain(&debug_x509, dn, dn_size);
             } else {
                 DEBUG("https: response parsing or transfer failed, BearSSL error ");

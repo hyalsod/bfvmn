@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
-"""Run the Brainfuck HTTPS guest against a local TLS test server."""
+"""Run a Brainfuck HTTPS guest and optionally serve a local TLS response.
+
+Both run_https.py modes use run_guest to drain the two BFR pipes concurrently.
+Each run records raw bytes from both pipes in one log. Guests built by the
+wrappers reserve stdout for HTTP and send complete https: lines to stderr,
+alongside the runner's diagnostics and optional syscall trace. Standalone
+guest images can also mix https: lines and the response on stdout.
+"""
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from itertools import chain
 from pathlib import Path
 import socket
 import ssl
@@ -40,8 +49,21 @@ def serve(listener: socket.socket, context: ssl.SSLContext,
 
 
 def pump_stdout(stream, log, response) -> None:
+    # A standalone --program can start with guest diagnostics. Otherwise the
+    # entire stream is HTTP, including any body lines that look like logs.
+    first = stream.readline()
+    if not first.startswith(b"https:"):
+        chunk = first
+        while chunk:
+            log.write(chunk)
+            log.flush()
+            response.write(chunk)
+            response.flush()
+            chunk = stream.read1(65536)
+        return
+
     pending = None
-    for line in iter(stream.readline, b""):
+    for line in chain((first,), stream):
         log.write(line)
         log.flush()
         if line.startswith(b"https:"):
@@ -62,11 +84,45 @@ def pump_stdout(stream, log, response) -> None:
         response.flush()
 
 
-def pump_stderr(stream, log) -> None:
-    for line in iter(stream.readline, b""):
+def pump_stderr(stream, log, runner_prefix: str = "") -> None:
+    for line in stream:
         log.write(line)
         log.flush()
-        print(line.decode("utf-8", "replace"), end="", flush=True)
+        prefix = "guest: " if line.startswith(b"https:") else runner_prefix
+        print(prefix + line.decode("utf-8", "replace").rstrip("\r\n"), flush=True)
+
+
+def run_guest(command: list[str], output_path: Path, log_path: Path, timeout: float,
+              *, runner_prefix: str = "") -> int:
+    """Stream BFR output, draining both pipes before closing files even on timeout."""
+    if (output_path.resolve() == log_path.resolve() or
+            (output_path.exists() and log_path.exists() and output_path.samefile(log_path))):
+        raise SystemExit("--output and --log must refer to different files")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    with (output_path.open("wb") as output, log_path.open("wb") as log,
+          subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process,
+          ThreadPoolExecutor(max_workers=2) as readers):
+        # A failed reader (e.g. disk full) leaves BFR blocked on a full pipe.
+        def stop_on_error(reader):
+            if reader.exception() is not None:
+                process.kill()
+
+        try:
+            stdout = readers.submit(pump_stdout, process.stdout, log, output)
+            stderr = readers.submit(pump_stderr, process.stderr, log, runner_prefix)
+            stdout.add_done_callback(stop_on_error)
+            stderr.add_done_callback(stop_on_error)
+            status = process.wait(timeout=timeout or None)
+            stdout.result()
+            stderr.result()
+        except BaseException:
+            process.kill()
+            raise
+    elapsed = time.monotonic() - started
+    print(f"runner: exit {status}, elapsed {elapsed:.1f} seconds", flush=True)
+    return status
 
 
 def parse_args() -> argparse.Namespace:
@@ -111,7 +167,7 @@ def main() -> int:
         build = [sys.executable, str(ROOT / "examples" / "build_linux_https.py"),
                  str(args.bearssl), "localhost", "127.0.0.1", str(args.root_ca),
                  "--port", str(args.port), "--path", args.path,
-                 "--rsa-progress", str(args.rsa_progress), "-o", str(program)]
+                 "--rsa-progress", str(args.rsa_progress), "--debug-stderr", "-o", str(program)]
         subprocess.run(build, cwd=ROOT, check=True)
     for path, description in ((program, "guest program"), (args.runner, "runner"),
                               (args.cert, "server certificate"), (args.key, "server key")):
@@ -146,37 +202,17 @@ def main() -> int:
     if args.jit:
         command.append("--jit")
     command.append(str(program))
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.log.parent.mkdir(parents=True, exist_ok=True)
     print(f"run: {' '.join(command)}", flush=True)
-    started = time.monotonic()
     try:
-        with args.output.open("wb") as output, args.log.open("wb") as log:
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            stdout_reader = threading.Thread(target=pump_stdout,
-                                             args=(process.stdout, log, output),
-                                             daemon=True)
-            stderr_reader = threading.Thread(target=pump_stderr,
-                                             args=(process.stderr, log),
-                                             daemon=True)
-            stdout_reader.start()
-            stderr_reader.start()
-            try:
-                status = process.wait(timeout=args.timeout or None)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                print(f"runner: timed out after {args.timeout:g} seconds", flush=True)
-                return 1
-            stdout_reader.join()
-            stderr_reader.join()
+        status = run_guest(command, args.output, args.log, args.timeout)
+        server.join(timeout=5)
+    except subprocess.TimeoutExpired:
+        print(f"runner: timed out after {args.timeout:g} seconds", flush=True)
+        print(f"log: {args.log}", flush=True)
+        return 1
     finally:
-        pass
-    server.join(timeout=5)
-    listener.close()
+        listener.close()
     actual = args.output.read_bytes()
-    elapsed = time.monotonic() - started
-    print(f"runner: exit {status}, elapsed {elapsed:.1f} seconds", flush=True)
     print(f"output: {len(actual)} bytes in {args.output}", flush=True)
     print(f"log: {args.log}", flush=True)
     if server.is_alive():

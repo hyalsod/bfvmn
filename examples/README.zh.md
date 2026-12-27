@@ -462,11 +462,12 @@ python examples/build_linux_https.py path/to/bearssl-0.6 www.bearssl.org $addres
 不要在客体里给这类连接设置很短的真实时间 socket 超时：Brainfuck 中的证书验证和
 密钥交换可能需要数分钟，过短的 `SO_RCVTIMEO` 会在协议仍然正确时中断握手。
 
-本地端到端测试使用 Python `cryptography` 临时签发证书。将 `BFVMN_BEARSSL` 设为
-BearSSL 源码路径后运行 `python tests/test_linux_https.py`。
+`python tests/test_linux_https.py` 使用子进程检查实时输出和日志。将
+`BFVMN_BEARSSL` 设为 BearSSL 源码路径后还会运行本地端到端测试，使用 Python
+`cryptography` 临时签发证书。
 
 `examples/run_guest_https.py` 启动本地 TLS 1.2 测试服务器、运行客体并核对完整
-响应。客户端通过 stdout 报告信任锚、证书链、RSA/ECDSA 验签、EC 点乘、连接、
+响应。客户端报告信任锚、证书链、RSA/ECDSA 验签、EC 点乘、连接、
 TLS 握手、请求发送和响应完成等阶段；耗时密码运算只在开始和结束各输出一行。
 客户端还输出信任锚的主题与密钥、每张证书的主题、密钥和 CA 标志，并在响应结束后
 输出一行 `https: trust chain:`，按顺序列出已验证证书及信任锚。失败时打印 BearSSL
@@ -495,9 +496,28 @@ python examples/run_https.py local --aot
 python examples/run_https.py public https://www.bearssl.org/ --print-body
 ```
 
-`run_https.py public` 在客体退出后以 `runner:` 前缀显示 BFR 诊断信息和执行统计。
-加上 `--no-trace-syscalls` 可以关闭逐次系统调用跟踪，同时保留耗时汇总。
-输出文件保存 HTTP 响应头和正文。
+两种模式都逐行实时显示客体进度（`guest:`）、BFR 诊断信息和系统调用跟踪。
+公网模式为 BFR 输出加上 `runner:` 前缀。用 `--no-trace-syscalls` 可以关闭逐次
+系统调用跟踪，同时保留耗时汇总。两个脚本构建客体时都向
+[build_linux_https.py](build_linux_https.py) 传入 `--debug-stderr`，分段接收二进制
+响应期间的 TLS 诊断也会写入 stderr。直接运行构建脚本时，客体默认将进度和 HTTP
+数据一起写入 stdout。
+
+每次运行都把 HTTP 状态行、响应头和二进制正文写入 `--output` 指定的文件，并把
+BFR 的 stdout 和 stderr 原始字节合并写入 `--log` 指定的日志。两个文件在运行中
+持续刷新，超时后保留已收到的内容。默认路径如下。
+
+| 模式 | 响应 | 日志 |
+| --- | --- | --- |
+| `local` | `build/guest-https-test/latest-output.bin` | `build/guest-https-test/latest-run.log` |
+| `public` | `build/https-public/response-<key>.bin` | `build/https-public/run-<key>.log` |
+
+公网模式使用与 `client-<key>.bfc` 相同的键。重复使用同一路径会覆盖该文件。
+加上 `--print-body` 可以在运行结束后按 UTF-8 显示正文。
+
+```powershell
+python examples/run_https.py public https://www.bearssl.org/ --log build/site.log --output build/site.bin
+```
 
 `run_https.py local` 在 `build/guest-https-test/` 下生成或复用本地根 CA 和
 `localhost` 服务器证书。`--cert-type rsa|ec` 选择 RSA（默认）或 P-256 ECDSA
