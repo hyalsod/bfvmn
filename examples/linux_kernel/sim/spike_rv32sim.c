@@ -681,12 +681,17 @@ static void uart_feed_rx(void) {
 #elif defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
     if (uart_input_armed && !uart_rx_pending && !uart_input_eof) {
         long n = linux_read(0, &uart_input_byte, 1);
-        if (n == 1)
+        if (n == 1) {
+            /* Some terminals send BS (0x08) for Backspace; the guest tty's
+             * default VERASE is DEL (0x7f). Translate only inside this
+             * simulator so other bfr programs see the raw byte. */
+            if (uart_input_byte == 0x08u)
+                uart_input_byte = 0x7fu;
             uart_rx_byte = uart_input_byte;
-        else if (n == 0)
-            uart_input_eof = 1u;
-        if (n == 1)
             uart_rx_pending = 1u;
+        } else if (n == 0) {
+            uart_input_eof = 1u;
+        }
     }
 #endif
 }

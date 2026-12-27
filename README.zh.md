@@ -56,7 +56,7 @@ BF 指令。在 Windows x86-64 上，从 C 重建并使用冷缓存时，完整�
 Linux 6.12 `!MMU` RV32IMA 内核带着 busybox initramfs 运行。当前 BF 路线把
 freestanding RV32IMA 模拟器
 [`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) 编译为
-`spike_rv32sim_linux.bfc`（2,664,506 字节）。加上 `--linux-syscalls` 后，模拟器加载
+`spike_rv32sim_linux.bfc`（2,663,678 字节）。加上 `--linux-syscalls` 后，模拟器加载
 `vmlinux.sim.bin` 和 `virt4m.dtb`，在 BF 目标上解释执行客体。内核启动到 `/init`，
 后者启动 BusyBox ash 交互 shell；shell 退出后控制台显示预期的内核 panic。
 

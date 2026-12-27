@@ -63,7 +63,7 @@ Omit `--no-trace-syscalls` to see the syscall trace shown below.
 Linux 6.12 `!MMU` RV32IMA kernel with a busybox initramfs. The current BF route
 compiles the freestanding RV32IMA simulator
 [`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) into
-`spike_rv32sim_linux.bfc` (2,664,506 bytes). With `--linux-syscalls` it loads
+`spike_rv32sim_linux.bfc` (2,663,678 bytes). With `--linux-syscalls` it loads
 `vmlinux.sim.bin` and `virt4m.dtb` through Linux syscalls and interprets the
 guest on the BF target. The kernel reaches `/init`, which starts BusyBox ash as
 an interactive shell; the console shows the expected panic when the shell

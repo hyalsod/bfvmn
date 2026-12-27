@@ -10,8 +10,8 @@ Brainfuck 前检查内核、DTB 和 console 模型。
 
 宿主构建使用 `fread` 读取内核和 DTB。不提供 `--input` 时，模拟器会把模拟
 UART 连接到宿主终端。终端会切换到逐字节模式，由 ash 负责回显和行编辑。在
-Windows 上，Backspace（`0x08`）会转换为 DEL（`0x7f`），以匹配 guest tty 的
-默认 `VERASE`：
+Windows 上，来自宿主终端或 BF Linux syscall console 输入的 Backspace（`0x08`）
+会在模拟器内部转换为 DEL（`0x7f`），以匹配 guest tty 的默认 `VERASE`：
 
 ```bash
 gcc -O2 -Wall -Wextra -DSPIKE_HOST \

@@ -11,8 +11,9 @@ DTB and console model before compiling the same source to Brainfuck.
 The host build uses `fread` for the kernel and DTB. With no `--input` option,
 the simulator connects its emulated UART to the host terminal. The terminal is
 put into byte mode so ash receives command bytes and remains responsible for
-echoing and line editing. On Windows, Backspace (`0x08`) is translated to DEL
-(`0x7f`) to match the guest tty's default `VERASE`:
+echoing and line editing. On Windows, Backspace (`0x08`) from the host
+terminal or from the BF Linux-syscall console input is translated to DEL
+(`0x7f`) inside the simulator to match the guest tty's default `VERASE`:
 
 ```bash
 gcc -O2 -Wall -Wextra -DSPIKE_HOST \
