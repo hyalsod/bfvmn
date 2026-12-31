@@ -56,13 +56,13 @@ implementation for validating kernel/DTB input and UART behavior.
 - without `--linux-syscalls`, kernel and DTB are read from the BF input
   stream as ASCII hex: 8 hex digits for the little-endian kernel length,
   then kernel bytes, then DTB bytes until EOF;
-- with `--linux-syscalls`, the BF build opens `SPIKE_KERNEL_PATH`,
-  `SPIKE_DTB_PATH`, and `SPIKE_DISK_PATH` (defaults
-  `examples/linux_kernel/build/vmlinux.sim.bin` and
-  `examples/linux_kernel/build/virt16m.dtb` for the kernel and DTB,
-  and `examples/linux_kernel/build/rootfs.ext2` for the root disk).
-  Paths are relative to the repository root and reads are capped at 4096
-  bytes by the syscall transport. The disk buffer holds up to 4 MiB;
+- with `--linux-syscalls`, [Spike](SPIKE.md#run-the-same-kernel-under-brainfuck)
+  accepts kernel and DTB paths and an optional `--disk FILE` after the
+  runner's `--`. With no positional arguments the default images are
+  `vmlinux.sim.bin`, `virt16m.dtb` and `rootfs.ext2` in
+  `examples/linux_kernel/build/`. Reads use `pread64` in chunks of up to
+  4096 bytes. A nonzero guest step limit enables on-demand kernel and disk
+  reads. The disk buffer holds up to 4 MiB.
 - load progress and periodic guest progress lines use the `spike:` prefix
   on the BF output stream; `--progress-steps N` and `--no-progress` control
   the periodic guest reports in host runs and, after `--`, in BF runs;

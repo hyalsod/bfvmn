@@ -14,9 +14,9 @@
  *   stream as ASCII hex: 8 hex digits with the kernel length in
  *   little-endian byte order, then the kernel bytes, then the DTB bytes
  *   until EOF (vm_getbyte returns 0).
- *   With --linux-syscalls (BFVMN_LINUX_SYSCALLS), kernel and DTB are read
- *   directly from SPIKE_KERNEL_PATH and SPIKE_DTB_PATH with openat/read;
- *   the default paths are relative to the repository root.
+ *   With --linux-syscalls, pass kernel.bin dtb [--disk FILE] [--input FILE]
+ *   after bfr's "--". Without positional paths the SPIKE_*_PATH defaults
+ *   are relative to the repository root.
  *   Load and guest progress lines are written through vm_putbyte() (or
  *   Linux write(1)), prefixed with "spike: ".
  *   Console input is enabled after ash writes its first "# " prompt. The host
@@ -25,7 +25,7 @@
  *   Between timer deadlines, counters are committed in batches. MMIO
  *   and SYSTEM instructions synchronize before observing machine state.
  *   UART THR writes call vm_putbyte(). The simulation runs until the guest
- *   writes the structured exit mailbox, unless an explicit host diagnostic
+ *   writes the structured exit mailbox, unless an explicit diagnostic
  *   instruction limit is supplied.
  *
  * Host build (-DSPIKE_HOST):
@@ -36,8 +36,8 @@
  *   spike_rv32sim_host --hex spike_input.hex [--interactive] [--input FILE]
  *       [--max-steps N] [--progress-steps N | --no-progress]
  *   Guest UART output goes to stdout; diagnostics go to stderr.
- *   The BF Linux-syscall build accepts the progress options as guest arguments
- *   after `--`; the default interval is SPIKE_PROGRESS_STEPS.
+ *   The BF Linux-syscall build also accepts the step and progress options.
+ *   The default interval is SPIKE_PROGRESS_STEPS.
  *
  * All 64-bit state is kept as low/high 32-bit word pairs because the bfvmn
  * subset has no 64-bit integer types.
@@ -467,6 +467,7 @@ static void uart_feed_rx(void);
 #elif defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
 static unsigned char uart_input_byte;
 static unsigned int uart_input_eof;
+static int uart_input_fd;  /* Zero selects nonblocking stdin. */
 static void uart_feed_rx(void);
 #endif
 
@@ -522,13 +523,73 @@ static int in_ram(unsigned int addr, unsigned int size) {
     return size <= RAM_SIZE && addr - RAM_BASE <= RAM_SIZE - size;
 }
 
+#if !defined(SPIKE_HOST) && defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+/* Reading several MiB through BFSC2 is costly even for a short step limit.
+ * Keep a private copy of every touched page, including on the first write.
+ * Callers check ranges before DMA. The last page ends at the file size. */
+#define IMAGE_PAGE 4096u
+static unsigned char kernel_present[RAM_SIZE / IMAGE_PAGE];
+static unsigned char disk_present[DISK_SIZE / IMAGE_PAGE];
+static unsigned int kernel_bytes;
+static unsigned int last_kernel_page = 0xffffffffu;
+static int kernel_fd;
+static int disk_fd;
+
+static void read_image(int fd, unsigned char *dst, unsigned int off,
+                       unsigned int len) {
+    while (len) {
+        unsigned int want = len < IMAGE_PAGE ? len : IMAGE_PAGE;
+        long n = linux_pread64(fd, dst + off, want, off);
+        if (n <= 0) {
+            spike_log_reset();
+            spike_log_str("spike: image read failed at offset ");
+            spike_log_dec(off);
+            spike_log_flush();
+            linux_exit(1);
+        }
+        off += (unsigned int)n;
+        len -= (unsigned int)n;
+    }
+}
+
+static void ensure_pages(int fd, unsigned char *dst, unsigned char *present,
+                         unsigned int size, unsigned int off, unsigned int end) {
+    off &= ~(IMAGE_PAGE - 1u);
+    while (off < end) {
+        unsigned int page = off / IMAGE_PAGE;
+        if (!present[page]) {
+            unsigned int len = size - off;
+            read_image(fd, dst, off, len < IMAGE_PAGE ? len : IMAGE_PAGE);
+            present[page] = 1u;
+        }
+        off += IMAGE_PAGE;
+    }
+}
+
+/* Kernel offsets are page aligned. A word cannot straddle two pages.
+ * The last-page check keeps sequential fetches off the presence bitmap. */
+static inline void ensure_kernel_word(unsigned int off) {
+    unsigned int page = off & ~(IMAGE_PAGE - 1u);
+    unsigned int pos = page - kernel_load_offset;
+    if (page != last_kernel_page && pos < kernel_bytes) {
+        ensure_pages(kernel_fd, (unsigned char *)guest_ram + kernel_load_offset,
+                     kernel_present, kernel_bytes, pos, pos + 1u);
+        last_kernel_page = page;
+    }
+}
+#else
+#define ensure_kernel_word(off) ((void)0)
+#endif
+
 static unsigned int ram_read8(unsigned int off) {
+    ensure_kernel_word(off);
     return (guest_ram[off >> 2] >> ((off & 3u) * 8u)) & 0xffu;
 }
 
 static void ram_write8(unsigned int off, unsigned int val) {
     unsigned int wi = off >> 2;
     unsigned int sh = (off & 3u) * 8u;
+    ensure_kernel_word(off);
     unsigned int w = guest_ram[wi];
     w = (w & ~(0xffu << sh)) | ((val & 0xffu) << sh);
     guest_ram[wi] = w;
@@ -537,6 +598,7 @@ static void ram_write8(unsigned int off, unsigned int val) {
 static unsigned int ram_read(unsigned int off, unsigned int size) {
     unsigned int v;
     unsigned int i;
+    ensure_kernel_word(off);
     if (size == 4u && (off & 3u) == 0u)
         return guest_ram[off >> 2];
     if (size == 2u && (off & 1u) == 0u) {
@@ -553,6 +615,7 @@ static void ram_write(unsigned int off, unsigned int size, unsigned int val) {
     unsigned int wi;
     unsigned int sh;
     unsigned int w;
+    ensure_kernel_word(off);
     if (size == 4u && (off & 3u) == 0u) {
         guest_ram[off >> 2] = val;
         return;
@@ -848,16 +911,16 @@ static void uart_feed_rx(void) {
     }
 #elif defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
     if (uart_input_armed && !uart_rx_pending && !uart_input_eof) {
-        long n = linux_read(0, &uart_input_byte, 1);
+        long n = linux_read(uart_input_fd, &uart_input_byte, 1);
         if (n == 1) {
             /* Some terminals send BS (0x08) for Backspace; the guest tty's
              * default VERASE is DEL (0x7f). Translate only inside this
              * simulator so other bfr programs see the raw byte. */
-            if (uart_input_byte == 0x08u)
+            if (!uart_input_fd && uart_input_byte == 0x08u)
                 uart_input_byte = 0x7fu;
             uart_rx_byte = uart_input_byte;
             uart_rx_pending = 1u;
-        } else if (n == 0) {
+        } else if (n == 0 || (n < 0 && uart_input_fd)) {
             uart_input_eof = 1u;
         }
     }
@@ -1116,10 +1179,16 @@ static int disk_transfer(unsigned int addr, unsigned int off,
         memcpy(host_disk_snapshot + off, guest, len);
 #else
     unsigned int guest_off = addr - RAM_BASE;
+#if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+    if (disk_fd)
+        ensure_pages(disk_fd, (unsigned char *)disk_ram, disk_present,
+                     virtio_disk_sectors * VIRTIO_SECTOR_SIZE, off, off + len);
+#endif
     /* Linux block DMA is normally word-aligned. Keep the byte path for
      * individual unaligned segments without imposing alignment on the ring. */
     if (((guest_off | off) & 3u) == 0u) {
         while (len >= 4u) {
+            ensure_kernel_word(guest_off);
             if (to_guest)
                 guest_ram[guest_off >> 2] = disk_ram[off >> 2];
             else
@@ -2831,168 +2900,97 @@ static unsigned int load_hex_stream(void) {
 }
 
 #if !defined(SPIKE_HOST) && defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
-/* Load a file directly into guest_ram using Linux openat/read/close.
- * Each read is capped at 4096 bytes by the BFSC2 transport. */
-static unsigned int load_file_syscalls(const char *path, unsigned int off,
-                                       unsigned int maxlen) {
-    long fd;
-    unsigned int total = 0u;
-    unsigned int next_report = 65536u;
-
+/* Size checks precede narrowing to the RV32 offset used by the machine. */
+static int open_image(const char *path, unsigned int capacity, unsigned int *size) {
+    struct linux_stat64 st;
+    int fd;
     spike_log_reset();
     spike_log_str("spike: open ");
     spike_log_str(path);
     spike_log_flush();
-    fd = linux_openat(LINUX_AT_FDCWD, path, LINUX_O_RDONLY, 0);
-    if (fd < 0) {
-        spike_log_reset();
-        spike_log_str("spike: open failed errno=");
-        spike_log_dec((unsigned int)(-fd));
-        spike_log_str(" path=");
-        spike_log_str(path);
-        spike_log_flush();
-        return 0u;
+    fd = (int)linux_openat(LINUX_AT_FDCWD, path, LINUX_O_RDONLY, 0);
+    if (fd < 0)
+        return -1;
+    if (linux_fstat(fd, &st) < 0 || st.st_size <= 0 || st.st_size > capacity) {
+        linux_close(fd);
+        return -1;
     }
-    while (total < maxlen) {
-        unsigned int want = maxlen - total;
-        long n;
-        if (want > 4096u)
-            want = 4096u;
-        n = linux_read((int)fd, (unsigned char *)guest_ram + off + total, want);
-        if (n < 0) {
-            spike_log_reset();
-            spike_log_str("spike: read failed errno=");
-            spike_log_dec((unsigned int)(-n));
-            spike_log_flush();
-            linux_close((int)fd);
-            return 0u;
-        }
-        if (n == 0)
-            break;
-        total += (unsigned int)n;
-        if (total >= next_report && total < maxlen) {
-            spike_log_reset();
-            spike_log_str("spike: loaded ");
-            spike_log_dec(total);
-            spike_log_str(" bytes");
-            spike_log_flush();
-            while (next_report <= total)
-                next_report += 65536u;
-        }
-    }
-    linux_close((int)fd);
-    spike_log_reset();
-    spike_log_str("spike: loaded ");
-    spike_log_dec(total);
-    spike_log_str(" bytes from ");
-    spike_log_str(path);
-    spike_log_flush();
-    return dtb_header_valid(off, total) ? total : 0u;
+    *size = (unsigned int)st.st_size;
+    return fd;
 }
 
-/* Load the kernel image through Linux syscalls and honor its text_offset
- * header so both M-mode (offset 0) and S-mode (offset 0x400000) images work. */
-static unsigned int load_kernel_syscalls(const char *path) {
-    long fd;
-    unsigned int hdr[4];
-    unsigned int hdr_read = 0u;
-    unsigned int load_off = 0u;
-    unsigned int total = 0u;
-    unsigned int max_kernel = DTB_ADDR - RAM_BASE;
-    unsigned int maxlen;
-    unsigned int i;
-
+static int load_dtb_syscalls(const char *path) {
+    unsigned int size;
+    unsigned int off = DTB_ADDR - RAM_BASE;
+    int fd = open_image(path, RAM_SIZE - off, &size);
+    if (fd < 0)
+        return 0;
+    read_image(fd, (unsigned char *)guest_ram + off, 0u, size);
+    linux_close(fd);
     spike_log_reset();
-    spike_log_str("spike: open ");
-    spike_log_str(path);
-    spike_log_flush();
-    fd = linux_openat(LINUX_AT_FDCWD, path, LINUX_O_RDONLY, 0);
-    if (fd < 0) {
-        spike_log_reset();
-        spike_log_str("spike: open failed errno=");
-        spike_log_dec((unsigned int)(-fd));
-        spike_log_flush();
-        return 0u;
-    }
-    while (hdr_read < 16u) {
-        long n = linux_read((int)fd, (unsigned char *)hdr + hdr_read,
-                            16u - hdr_read);
-        if (n <= 0)
-            break;
-        hdr_read += (unsigned int)n;
-    }
-    if (hdr_read >= 12u) {
-        load_off = hdr[2];
-        if (load_off > max_kernel || (load_off & 0xfffu) != 0u)
-            load_off = 0u;
-    }
-    kernel_load_offset = load_off;
-    for (i = 0u; i < hdr_read; i++)
-        ram_write8(load_off + i, ((unsigned char *)hdr)[i]);
-    total = hdr_read;
-    maxlen = max_kernel - load_off;
-    while (total < maxlen) {
-        unsigned int want = maxlen - total;
-        long n;
-        if (want > 4096u)
-            want = 4096u;
-        n = linux_read((int)fd, (unsigned char *)guest_ram + load_off + total,
-                       want);
-        if (n < 0) {
-            spike_log_reset();
-            spike_log_str("spike: read failed errno=");
-            spike_log_dec((unsigned int)(-n));
-            spike_log_flush();
-            linux_close((int)fd);
-            return 0u;
-        }
-        if (n == 0)
-            break;
-        total += (unsigned int)n;
-    }
-    linux_close((int)fd);
-    spike_log_reset();
-    spike_log_str("spike: loaded kernel ");
-    spike_log_dec(total);
-    spike_log_str(" bytes at offset ");
-    spike_log_dec(load_off);
-    spike_log_flush();
-    return total;
-}
-
-static unsigned int load_disk_syscalls(const char *path) {
-    long fd;
-    unsigned int total = 0u;
-    spike_log_reset();
-    spike_log_str("spike: open disk ");
-    spike_log_str(path);
-    spike_log_flush();
-    fd = linux_openat(LINUX_AT_FDCWD, path, LINUX_O_RDONLY, 0);
-    if (fd < 0) {
-        spike_log_reset();
-        spike_log_str("spike: disk open failed errno=");
-        spike_log_dec((unsigned int)(-fd));
-        spike_log_flush();
-        return 0u;
-    }
-    while (total < DISK_SIZE) {
-        unsigned int want = DISK_SIZE - total;
-        long n;
-        if (want > 4096u)
-            want = 4096u;
-        n = linux_read((int)fd, (unsigned char *)disk_ram + total, want);
-        if (n <= 0)
-            break;
-        total += (unsigned int)n;
-    }
-    linux_close((int)fd);
-    virtio_disk_sectors = total / VIRTIO_SECTOR_SIZE;
-    spike_log_reset();
-    spike_log_str("spike: loaded disk ");
-    spike_log_dec(total);
+    spike_log_str("spike: loaded dtb ");
+    spike_log_dec(size);
     spike_log_str(" bytes");
     spike_log_flush();
-    return total;
+    return dtb_header_valid(off, size);
+}
+
+static int load_kernel_syscalls(const char *path, unsigned int limited) {
+    unsigned int hdr[16];
+    unsigned int size;
+    unsigned int capacity = DTB_ADDR - RAM_BASE;
+    unsigned int off = 0u;
+    kernel_fd = open_image(path, capacity, &size);
+    if (kernel_fd < 0)
+        return 0;
+    if (size >= sizeof(hdr)) {
+        read_image(kernel_fd, (unsigned char *)hdr, 0u, sizeof(hdr));
+        if (hdr[14] == 0x05435352u) {
+            off = hdr[2];
+            if (hdr[3] || hdr[5] || (off & 0xfffu) ||
+                off > capacity - size || hdr[4] > capacity - off)
+                return 0;
+        }
+    }
+    kernel_load_offset = off;
+    if (limited) {
+        kernel_bytes = size;
+        ensure_kernel_word(off);
+    } else {
+        read_image(kernel_fd, (unsigned char *)guest_ram + off, 0u, size);
+        linux_close(kernel_fd);
+    }
+    spike_log_reset();
+    spike_log_str(limited ? "spike: mapped kernel " : "spike: loaded kernel ");
+    spike_log_dec(size);
+    spike_log_str(" bytes at offset ");
+    spike_log_dec(off);
+    spike_log_flush();
+    return 1;
+}
+
+static int load_disk_syscalls(const char *path, unsigned int limited) {
+    unsigned int size;
+    int fd = open_image(path, DISK_SIZE, &size);
+    if (fd < 0)
+        return 0;
+    if (size % VIRTIO_SECTOR_SIZE) {
+        linux_close(fd);
+        return 0;
+    }
+    if (limited)
+        disk_fd = fd;
+    else {
+        read_image(fd, (unsigned char *)disk_ram, 0u, size);
+        linux_close(fd);
+    }
+    virtio_disk_sectors = size / VIRTIO_SECTOR_SIZE;
+    spike_log_reset();
+    spike_log_str(limited ? "spike: mapped disk " : "spike: loaded disk ");
+    spike_log_dec(size);
+    spike_log_str(" bytes");
+    spike_log_flush();
+    return 1;
 }
 #endif
 
@@ -3264,29 +3262,81 @@ static int spike_streq(const char *a, const char *b) {
     return *a == *b;
 }
 
-static unsigned int spike_parse_uint(const char *s) {
+static int spike_parse_uint(const char *s, unsigned int *out) {
     unsigned int value = 0u;
-    while (*s >= '0' && *s <= '9') {
-        value = value * 10u + (unsigned int)(*s - '0');
-        ++s;
+    unsigned int base = 10u;
+    if (*s == '0') {
+        if (s[1] == 'x' || s[1] == 'X') {
+            s += 2;
+            base = 16u;
+        } else {
+            base = 8u;
+        }
     }
-    return value;
+    if (!*s)
+        return 0;
+    while (*s) {
+        unsigned int digit = (unsigned int)hex_nibble(*s++);
+        if (digit >= base || value > (0xffffffffu - digit) / base)
+            return 0;
+        value = value * base + digit;
+    }
+    *out = value;
+    return 1;
 }
 
 int main_(int argc, char **argv) {
-    int argi;
-    for (argi = 1; argi < argc; ++argi) {
-        if (spike_streq(argv[argi], "--progress-steps") && argi + 1 < argc)
-            spike_progress_steps = spike_parse_uint(argv[++argi]);
-        else if (spike_streq(argv[argi], "--no-progress"))
+    unsigned int max_steps = 0u;
+    const char *kernel_path = SPIKE_KERNEL_PATH;
+    const char *dtb_path = SPIKE_DTB_PATH;
+    const char *disk_path = 0;
+    const char *input_path = 0;
+    int argi = 1;
+    int use_defaults = argc < 2 || argv[1][0] == '-';
+    /* bfr supplies argv[0]. An explicit image pair, like the host CLI,
+     * attaches no disk unless --disk is present. */
+    if (!use_defaults) {
+        if (argc < 3 || argv[2][0] == '-')
+            goto usage;
+        kernel_path = argv[1];
+        dtb_path = argv[2];
+        argi = 3;
+    }
+    for (; argi < argc; ++argi) {
+        const char *arg = argv[argi];
+        if (spike_streq(arg, "--input") && argi + 1 < argc)
+            input_path = argv[++argi];
+        else if (spike_streq(arg, "--disk") && argi + 1 < argc && !disk_path)
+            disk_path = argv[++argi];
+        else if (spike_streq(arg, "--max-steps") || spike_streq(arg, "--max-insn")) {
+            if (++argi >= argc || !spike_parse_uint(argv[argi], &max_steps))
+                goto usage;
+        } else if (spike_streq(arg, "--progress-steps")) {
+            if (++argi >= argc || !spike_parse_uint(argv[argi], &spike_progress_steps))
+                goto usage;
+        } else if (spike_streq(arg, "--no-progress"))
             spike_progress_steps = 0u;
+        else if (spike_streq(arg, "--interactive"))
+            continue;
+        else if (!spike_parse_uint(arg, &max_steps))
+            goto usage;
     }
 #else
 int main_(void) {
+    unsigned int max_steps = 0u;
 #endif
     unsigned int steps;
 #if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
-    {
+    if (input_path && !spike_streq(input_path, "-")) {
+        uart_input_fd = (int)linux_openat(LINUX_AT_FDCWD, input_path, LINUX_O_RDONLY, 0);
+        if (uart_input_fd < 0) {
+            spike_log_reset();
+            spike_log_str("spike: cannot open input ");
+            spike_log_str(input_path);
+            spike_log_flush();
+            linux_exit(1);
+        }
+    } else {
         long flags = linux_fcntl(0, LINUX_F_GETFL, 0);
         if (flags >= 0)
             linux_fcntl(0, LINUX_F_SETFL, flags | LINUX_O_NONBLOCK);
@@ -3294,20 +3344,27 @@ int main_(void) {
     spike_log_reset();
     spike_log_str("spike: loading kernel via Linux syscalls");
     spike_log_flush();
-    if (!load_kernel_syscalls(SPIKE_KERNEL_PATH)) {
+    if (!load_kernel_syscalls(kernel_path, max_steps)) {
         spike_log_reset();
         spike_log_str("spike: kernel load failed");
         spike_log_flush();
         linux_exit(1);
     }
-    if (!load_file_syscalls(SPIKE_DTB_PATH, DTB_ADDR - RAM_BASE,
-                            RAM_SIZE - (DTB_ADDR - RAM_BASE))) {
+    if (!load_dtb_syscalls(dtb_path)) {
         spike_log_reset();
         spike_log_str("spike: dtb load failed");
         spike_log_flush();
         linux_exit(1);
     }
-    load_disk_syscalls(SPIKE_DISK_PATH);
+    if (disk_path) {
+        if (!load_disk_syscalls(disk_path, max_steps)) {
+            spike_log_reset();
+            spike_log_str("spike: disk load failed");
+            spike_log_flush();
+            linux_exit(1);
+        }
+    } else if (use_defaults)
+        load_disk_syscalls(SPIKE_DISK_PATH, max_steps);
     reset_cpu();
     uart_update();
 #else
@@ -3316,9 +3373,13 @@ int main_(void) {
     reset_cpu();
 #endif
     spike_log_reset();
-    spike_log_str("spike: starting guest until kernel stop");
+    if (max_steps) {
+        spike_log_str("spike: starting guest max_steps=");
+        spike_log_dec(max_steps);
+    } else
+        spike_log_str("spike: starting guest until kernel stop");
     spike_log_flush();
-    steps = run_guest(0u);
+    steps = run_guest(max_steps);
     spike_log_reset();
     spike_log_str("spike: stopped steps=");
     spike_log_dec(steps);
@@ -3336,7 +3397,23 @@ int main_(void) {
     spike_log_hex32(mtime_hi);
     spike_log_hex32(mtime_lo);
     spike_log_flush();
+#if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+    if (uart_input_fd)
+        linux_close(uart_input_fd);
+    if (kernel_bytes)
+        linux_close(kernel_fd);
+    if (disk_fd)
+        linux_close(disk_fd);
+#endif
     /* The Linux syscall runner uses a0 as the process exit status. */
     return 0;
+#if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
+usage:
+    spike_log_reset();
+    spike_log_str("usage: kernel.bin dtb [--disk FILE] [--input FILE] "
+                  "[--max-steps N] [--progress-steps N | --no-progress]");
+    spike_log_flush();
+    linux_exit(2);
+#endif
 }
 #endif

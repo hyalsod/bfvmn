@@ -1,4 +1,4 @@
-# Native Spike simulator
+# Spike simulator
 
 [简体中文](SPIKE.zh.md)
 
@@ -68,6 +68,43 @@ poweroff -f
 At the host prompt, rerun the simulator command with the same `$disk`.
 In the guest, `cat /root/note` prints `saved`. Files written to `/tmp` and
 `/run` are stored on tmpfs and do not persist across boots.
+
+## Run the same kernel under Brainfuck
+
+The [compiler](../../../compiler.py) can build the simulator as a compressed
+Brainfuck program. Run the following from the repository root after building
+the native executable above. The two invocations share the same arguments.
+Set `BFR` to select a specific [runner](../../../stage0/bfr/README.md).
+
+~~~bash
+dir=examples/linux_kernel/build
+python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
+  --arch rv32im --linux-syscalls --ram-bytes 4096 -o "$dir/spike-linux.bfc"
+
+set -- "$dir/vmlinux.sim.bin" "$dir/virt16m.dtb" --disk "$dir/rootfs.ext2" \
+  --input examples/linux_kernel/scripts/test/poweroff.input \
+  --progress-steps 10000 --max-steps 350000
+/tmp/spike_rv32sim_host "$@"
+"${BFR:-build/bfr}" --linux-syscalls --jit --max-tape 536870912 \
+  "$dir/spike-linux.bfc" -- "$@"
+~~~
+
+After `--`, `--max-steps` limits guest RISC-V instructions. Before `--` it
+limits Brainfuck steps in the runner. Compare the `pc`, `priv` and `mtime`
+fields of corresponding progress lines. A stop at the instruction limit
+can occur well before ash receives the [poweroff script](../scripts/test/poweroff.input).
+
+With a nonzero guest limit, the BF simulator reads the DTB in full and
+fetches 4 KiB pages of the kernel and disk on first access, including
+writes. Keep the source files unchanged during the run. With no limit
+it reads the images in full before starting. Disk writes stay in memory.
+The BF disk must be nonempty, at most 4 MiB and a multiple of 512 bytes.
+`--disk-writeback` is native only.
+
+An explicit kernel and DTB pair starts without a disk unless `--disk` is
+given. Without the pair, the BF simulator uses the three default paths
+shown above and tolerates a missing default disk. `--input -` selects
+stdin. `--no-progress` disables periodic guest reports.
 
 ## Exit protocol
 

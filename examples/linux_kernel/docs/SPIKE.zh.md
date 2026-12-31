@@ -1,4 +1,4 @@
-# 原生 Spike 模拟器
+# Spike 模拟器
 
 [English](SPIKE.md)
 
@@ -63,6 +63,39 @@ poweroff -f
 回到宿主终端后，用同一个 `$disk` 再执行一遍模拟器启动命令。在客体运行
 `cat /root/note` 会打印 `saved`。写到 `/tmp` 和 `/run` 的文件保存在 tmpfs，
 重启后不会保留。
+
+## 在 Brainfuck 上运行同一内核
+
+[编译器](../../../compiler.py)可以把模拟器编译成压缩的 Brainfuck 程序。
+按上文构建好原生程序后，在仓库根目录执行以下命令。两次运行共用同一组
+模拟器参数。可通过 `BFR` 指定[运行器](../../../stage0/bfr/README.zh.md)。
+
+~~~bash
+dir=examples/linux_kernel/build
+python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
+  --arch rv32im --linux-syscalls --ram-bytes 4096 -o "$dir/spike-linux.bfc"
+
+set -- "$dir/vmlinux.sim.bin" "$dir/virt16m.dtb" --disk "$dir/rootfs.ext2" \
+  --input examples/linux_kernel/scripts/test/poweroff.input \
+  --progress-steps 10000 --max-steps 350000
+/tmp/spike_rv32sim_host "$@"
+"${BFR:-build/bfr}" --linux-syscalls --jit --max-tape 536870912 \
+  "$dir/spike-linux.bfc" -- "$@"
+~~~
+
+`--` 后的 `--max-steps` 限制客体 RISC-V 指令数，放在 `--` 前则限制
+运行器的 Brainfuck 步数。可对照两次运行相同步数下的 `pc`、`priv` 和
+`mtime`。达到指令上限时，系统可能还未启动到 ash 读取
+[关机脚本](../scripts/test/poweroff.input)的阶段。
+
+客体指令上限非零时，BF 模拟器完整读取 DTB，内核和磁盘则在首次读写时
+按 4 KiB 分页加载。运行期间请保持源文件不变。未限制指令数时，启动前会
+完整读取镜像。磁盘写入仅保存在内存中。BF 磁盘须为非空镜像，大小不超过
+4 MiB 且为 512 字节的整数倍。`--disk-writeback` 仅适用于原生版。
+
+显式传入内核和 DTB 时，只有指定 `--disk` 才会挂载磁盘。省略这两个路径时，
+BF 模拟器使用上面的三个默认路径，允许默认根盘缺失。`--input -` 选择标准
+输入，`--no-progress` 关闭周期性客体进度输出。
 
 ## 退出协议
 
