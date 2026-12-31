@@ -1,6 +1,6 @@
-# 测试覆盖与复现
-
 [English](STATUS.md)
+
+# 测试覆盖与复现
 
 本文说明每一级如何验证、哪些测试文件覆盖哪些组件，以及如何从干净的工作区复现
 一次运行。已实现 / 未实现的功能清单见 [LIMITATIONS.zh.md](LIMITATIONS.zh.md)。
@@ -30,12 +30,17 @@ C 的测试依赖 [README.zh.md](README.zh.md) 中所述的 RISC-V GCC 工具链
 | 端到端 C → BF | `test_e2e.py`、`test_array.py`、`test_md5.py`、`test_compiler_entry.py` | 完整链路、数组 / 栈帧、MD5 与 `hashlib` 对比、入口解析与 CLI 错误 |
 | RV32I 汇编器 | `test_rvasm.py` | 镜像和反汇编与真实 GCC/binutils 逐字节对比，伪操作、重定位、错误路径 |
 | RV32I → stage1 | [test_dynamic_memory.py](tests/test_dynamic_memory.py)、`test_rv32m.py`、`test_float.py` | 字节和半字在各偏移的读写、跨字访问、部分字权限、跨层 M 扩展、编译期浮点折叠与运行期报错 |
-| RV32I 代码生成 | [test_codegen_rv32.py](tests/test_codegen_rv32.py)、[test_sparse_memory.py](tests/test_sparse_memory.py) | 常量传播、间接跳转目标、大块零初始化区间、权限和存储体边界 |
+| RV32I 代码生成 | [test_codegen_rv32.py](tests/test_codegen_rv32.py)、[test_sparse_memory.py](tests/test_sparse_memory.py) | 常量传播、间接跳转目标、工作区布局与全局变量直接访存、大块零初始化区间、权限和存储体边界 |
+| Spike CPU | [test_spike_cpu.py](tests/test_spike_cpu.py)、[spike_cpu.c](tests/spike_cpu.c) | Sv32 重映射与权限、跨页故障、LR/SC、指令改写、定时器中断和关机 |
 | stage1 → BF 代码生成 | [test_codegen_s1.py](tests/test_codegen_s1.py)、[test_indexed_walk.py](tests/test_indexed_walk.py) | 复制与比较融合、流式输出、16 位和 24 位索引、稀疏初始化和临时单元清零 |
 | stage1 参考解释器与 polyfill | `test_translation.py`、`test_polyfill.py`、`test_polyfill_binop.py`、`test_polyfill_bitwise.py`、`test_shifts.py`、`test_word_add.py`、`test_word_bitop.py`、`test_bytebf_core.py`、`test_bytebf_incdec.py` | 每条 stage1 操作与参考解释器对拍 |
 | BF 执行器与格式 | `test_bf_loops.py`、`test_bf_io_flush.py`、`test_bfc.py` | 循环语义、I/O 刷写、`.bfc` 往返、`.bf` 与 `.bfc` 步数一致 |
 | 热力图与报告 | `test_heatmap.py`、`test_asm_heatmap.py`、`test_explain.py` | 折叠无关的热力图、区域映射、HTML 报告 |
 | Linux 系统调用与 HTTPS | `test_linux_syscalls.py`、`test_linux_sockets.py`、`test_linux_https.py` | 系统调用降级与宿主传输、socket 行为、HTTPS 实时日志与二进制响应、可选的 BearSSL 集成测试 |
+
+将宿主 GCC 加入 PATH 后运行 `python tests/test_spike_cpu.py`。每个用例都在
+独立的模拟器进程中运行，无需内核镜像。要对照 BF 上的 Linux 执行结果，
+请参阅 [Spike 手册](examples/linux_kernel/docs/SPIKE.zh.md)。
 
 环境变量：
 

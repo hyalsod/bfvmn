@@ -1,6 +1,6 @@
-# Spike simulator
-
 [简体中文](SPIKE.zh.md)
+
+# Spike simulator
 
 [spike_rv32sim.c](../sim/spike_rv32sim.c) models an RV32IMA machine with
 M/S/U privilege, one hart, an instruction-driven timer, a PLIC, and an 8250
@@ -12,6 +12,14 @@ bits. Successful instruction and data translations are cached. Writing
 16 MiB of RAM and models RV32IMA without compressed instructions, hardware
 floating point, or a network adapter.
 
+The instruction TLB has 64 entries and the data TLB has 16. Fetches,
+loads and stores each remember their last successfully checked RAM page.
+Traps, SYSTEM instructions and TLB flushes discard these shortcuts.
+Fetches read the current instruction from RAM, so a write to code is
+visible on the next fetch. Misaligned accesses and device I/O still use
+the normal checks. Stores with an active LR/SC reservation check for
+overlap using physical addresses.
+
 ## Console and block disk
 
 From the repository root, after [building the images](../README.md), run:
@@ -22,7 +30,7 @@ gcc -O2 -Wall -Wextra -DSPIKE_HOST \
 
 /tmp/spike_rv32sim_host examples/linux_kernel/build/vmlinux.sim.bin \
   examples/linux_kernel/build/virt16m.dtb \
-  --disk examples/linux_kernel/build/rootfs.ext2
+  --disk examples/linux_kernel/build/rootfs.ext2 --no-progress
 ```
 
 `--input FILE` sends script bytes after the first ash prompt. Omitting it or
@@ -105,6 +113,21 @@ An explicit kernel and DTB pair starts without a disk unless `--disk` is
 given. Without the pair, the BF simulator uses the three default paths
 shown above and tolerates a missing default disk. `--input -` selects
 stdin. `--no-progress` disables periodic guest reports.
+
+To boot through shutdown, reuse `dir` and the compiled program above.
+The script runs `exec poweroff -f` at the first ash prompt.
+
+```bash
+"${BFR:-build/bfr}" --linux-syscalls --jit --stats-json --max-tape 536870912 \
+  "$dir/spike-linux.bfc" -- "$dir/vmlinux.sim.bin" "$dir/virt16m.dtb" \
+  --disk "$dir/rootfs.ext2" --input examples/linux_kernel/scripts/test/poweroff.input \
+  --progress-steps 1000000 --max-steps 0
+```
+
+Check for `reason=power down code=00005555 mmio=00100000`. Divide the
+stopped instruction count by the seconds from `spike: starting guest` to
+`spike: stopped` for guest throughput. Record startup separately. The
+runner's `steps_per_second` counts Brainfuck operations.
 
 ## Exit protocol
 

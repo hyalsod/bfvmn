@@ -364,8 +364,18 @@ static void spike_log_flush(void) {
 #define PTE_A 0x040u
 #define PTE_D 0x080u
 
-/* Small CPU state first; guest_ram is the only large .bss array. */
+/* Keep the register file in the small writable bank on the BF target.
+ * Isolate slow paths so the RV32 compiler can keep the PC and decode
+ * temporaries in registers across successive instructions. */
+#ifdef SPIKE_HOST
+#define SPIKE_COLD_PATH
+#define SPIKE_INLINE inline
 static unsigned int regs[32];
+#else
+#define SPIKE_COLD_PATH __attribute__((noinline))
+#define SPIKE_INLINE inline __attribute__((always_inline))
+static unsigned int regs[32] __attribute__((section(".sbss")));
+#endif
 static unsigned int pc;  /* Entry and stop PC. run_guest keeps the live PC local. */
 static unsigned int priv;
 
@@ -475,21 +485,52 @@ static void uart_feed_rx(void);
  * touch one indexed cell instead of four byte accesses. */
 static unsigned int guest_ram[RAM_SIZE / 4u];
 
-/* Fetches use a separate last-page cache so data accesses cannot evict the
- * current code page. Data TLB tags contain the virtual page, privilege,
- * SUM/MXR, a valid bit and the completed access checks for this page. */
+/* Both TLBs use the low virtual page number bits as a direct index.
+ * Data tags include effective privilege, SUM/MXR and checked accesses.
+ * Fetch permissions depend only on privilege within one satp epoch.
+ * The page offset holds the epoch and a nonzero privilege code, leaving
+ * tag zero invalid even for U-mode at address zero. */
+#define PAGE_SIZE 4096u
+#define PAGE_MASK (~(PAGE_SIZE - 1u))
+#define WORD_PAGE_MASK (PAGE_MASK | 3u)
+#define INVALID_PAGE 0xffffffffu
+#define FETCH_EPOCH_STEP 4u
 #define TLB_ENTRIES 16u
 #define TLB_MASK (TLB_ENTRIES - 1u)
 #define TLB_VALID (1u << 5)
 #define TLB_PERMISSIONS (ACCESS_READ | ACCESS_WRITE | ACCESS_EXEC)
-static unsigned int fetch_tag;
-static unsigned int fetch_base;
+#define FETCH_ENTRIES 64u
+static unsigned int fetch_tags[FETCH_ENTRIES];
+static unsigned int fetch_biases[FETCH_ENTRIES];
+static unsigned int fetch_epoch;
 static unsigned int tlb_tag[TLB_ENTRIES];
 static unsigned int tlb_base[TLB_ENTRIES];
 
+/* The last successful RAM mapping for each access kind. RAM and image
+ * pages are 4 KiB aligned. After the first access, va + bias indexes a
+ * resident page in guest_ram, even for a superpage translation. The word
+ * mask also rejects misalignment. Invalidate on every context change. */
+static unsigned int code_page;
+static unsigned int code_bias;
+static unsigned int load_page;
+static unsigned int load_bias;
+static unsigned int store_page;
+static unsigned int store_bias;
+
+static void invalidate_ram_pages(void) {
+    code_page = INVALID_PAGE;
+    load_page = store_page = INVALID_PAGE;
+}
+
 static void tlb_flush(void) {
     unsigned int i;
-    fetch_tag = 0u;
+    invalidate_ram_pages();
+    fetch_epoch += FETCH_EPOCH_STEP;
+    if (fetch_epoch >= PAGE_SIZE) {
+        for (i = 0u; i < FETCH_ENTRIES; i++)
+            fetch_tags[i] = 0u;
+        fetch_epoch = 0u;
+    }
     for (i = 0u; i < TLB_ENTRIES; i++)
         tlb_tag[i] = 0u;
 }
@@ -527,9 +568,8 @@ static int in_ram(unsigned int addr, unsigned int size) {
 /* Reading several MiB through BFSC2 is costly even for a short step limit.
  * Keep a private copy of every touched page, including on the first write.
  * Callers check ranges before DMA. The last page ends at the file size. */
-#define IMAGE_PAGE 4096u
-static unsigned char kernel_present[RAM_SIZE / IMAGE_PAGE];
-static unsigned char disk_present[DISK_SIZE / IMAGE_PAGE];
+static unsigned char kernel_present[RAM_SIZE / PAGE_SIZE];
+static unsigned char disk_present[DISK_SIZE / PAGE_SIZE];
 static unsigned int kernel_bytes;
 static unsigned int last_kernel_page = 0xffffffffu;
 static int kernel_fd;
@@ -538,7 +578,7 @@ static int disk_fd;
 static void read_image(int fd, unsigned char *dst, unsigned int off,
                        unsigned int len) {
     while (len) {
-        unsigned int want = len < IMAGE_PAGE ? len : IMAGE_PAGE;
+        unsigned int want = len < PAGE_SIZE ? len : PAGE_SIZE;
         long n = linux_pread64(fd, dst + off, want, off);
         if (n <= 0) {
             spike_log_reset();
@@ -552,24 +592,24 @@ static void read_image(int fd, unsigned char *dst, unsigned int off,
     }
 }
 
-static void ensure_pages(int fd, unsigned char *dst, unsigned char *present,
+static SPIKE_COLD_PATH void ensure_pages(int fd, unsigned char *dst, unsigned char *present,
                          unsigned int size, unsigned int off, unsigned int end) {
-    off &= ~(IMAGE_PAGE - 1u);
+    off &= ~(PAGE_SIZE - 1u);
     while (off < end) {
-        unsigned int page = off / IMAGE_PAGE;
+        unsigned int page = off / PAGE_SIZE;
         if (!present[page]) {
             unsigned int len = size - off;
-            read_image(fd, dst, off, len < IMAGE_PAGE ? len : IMAGE_PAGE);
+            read_image(fd, dst, off, len < PAGE_SIZE ? len : PAGE_SIZE);
             present[page] = 1u;
         }
-        off += IMAGE_PAGE;
+        off += PAGE_SIZE;
     }
 }
 
 /* Kernel offsets are page aligned. A word cannot straddle two pages.
  * The last-page check keeps sequential fetches off the presence bitmap. */
 static inline void ensure_kernel_word(unsigned int off) {
-    unsigned int page = off & ~(IMAGE_PAGE - 1u);
+    unsigned int page = off & ~(PAGE_SIZE - 1u);
     unsigned int pos = page - kernel_load_offset;
     if (page != last_kernel_page && pos < kernel_bytes) {
         ensure_pages(kernel_fd, (unsigned char *)guest_ram + kernel_load_offset,
@@ -1557,7 +1597,7 @@ static void virtio_write32(unsigned int off, unsigned int val) {
 
 /* ---- bus ---- */
 
-static unsigned int mmio_read(unsigned int addr, unsigned int size) {
+static SPIKE_COLD_PATH unsigned int mmio_read(unsigned int addr, unsigned int size) {
     sync_counters();
     if (addr >= CLINT_BASE && addr - CLINT_BASE <= CLINT_SIZE - size) {
         unsigned int off = addr - CLINT_BASE;
@@ -1596,7 +1636,7 @@ static unsigned int mmio_read(unsigned int addr, unsigned int size) {
     return 0;
 }
 
-static void mmio_write(unsigned int addr, unsigned int size, unsigned int val) {
+static SPIKE_COLD_PATH void mmio_write(unsigned int addr, unsigned int size, unsigned int val) {
     sync_counters();
     if (addr >= CLINT_BASE && addr - CLINT_BASE <= CLINT_SIZE - size) {
         unsigned int off = addr - CLINT_BASE;
@@ -1702,7 +1742,7 @@ static int pte_access_ok(unsigned int pte, unsigned int access,
 
 /* Return the trap cause on failure. Sv32 PPNs can address 34 bits, but
  * addresses above 32 bits have no backing on this machine. */
-static unsigned int walk_sv32(unsigned int va, unsigned int access,
+static SPIKE_COLD_PATH unsigned int walk_sv32(unsigned int va, unsigned int access,
                               unsigned int effective_priv,
                               unsigned int *pa_out) {
     unsigned int ppn;
@@ -1727,7 +1767,8 @@ static unsigned int walk_sv32(unsigned int va, unsigned int access,
         unsigned int pte;
         if (ppn > 0xfffffu || !in_ram(pte_addr, 4u))
             return access_fault;
-        pte = ram_read(pte_addr - RAM_BASE, 4u);
+        ensure_kernel_word(pte_addr - RAM_BASE);
+        pte = guest_ram[(pte_addr - RAM_BASE) >> 2];
         if (!(pte & PTE_V) || ((pte & PTE_W) && !(pte & PTE_R)))
             return page_fault;
         ppn = pte >> 10;
@@ -1747,7 +1788,7 @@ static unsigned int walk_sv32(unsigned int va, unsigned int access,
     return page_fault;
 }
 
-static unsigned int translate_data(unsigned int va, unsigned int access,
+static SPIKE_INLINE unsigned int translate_data(unsigned int va, unsigned int access,
                                    unsigned int *pa_out) {
     unsigned int effective_priv = priv;
     unsigned int index;
@@ -1761,7 +1802,7 @@ static unsigned int translate_data(unsigned int va, unsigned int access,
         *pa_out = va;
         return 0u;
     }
-    tag = (va & ~0xfffu) | (effective_priv << 3) | TLB_VALID |
+    tag = (va & PAGE_MASK) | (effective_priv << 3) | TLB_VALID |
           ((mstatus & (MSTATUS_SUM | MSTATUS_MXR)) >> 12);
     index = (va >> 12) & TLB_MASK;
     old_tag = tlb_tag[index];
@@ -1773,13 +1814,16 @@ static unsigned int translate_data(unsigned int va, unsigned int access,
     if (!cause) {
         /* A first store must walk if the entry was filled by a read, so
          * any hardware dirty-bit update uses the current leaf PTE. */
+        /* Neither shortcut may survive replacement of its backing entry. */
+        load_page = store_page = INVALID_PAGE;
         tlb_tag[index] = tag | access | ACCESS_READ;
-        tlb_base[index] = *pa_out & ~0xfffu;
+        tlb_base[index] = *pa_out & PAGE_MASK;
     }
     return cause;
 }
 
-static unsigned int translate_fetch(unsigned int va, unsigned int *pa_out) {
+static SPIKE_COLD_PATH unsigned int translate_fetch(unsigned int va, unsigned int *pa_out) {
+    unsigned int index;
     unsigned int tag;
     unsigned int cause;
 
@@ -1787,21 +1831,22 @@ static unsigned int translate_fetch(unsigned int va, unsigned int *pa_out) {
         *pa_out = va;
         return 0u;
     }
-    tag = (va & ~0xfffu) | (priv << 3) | TLB_VALID;
-    if (fetch_tag == tag) {
-        *pa_out = fetch_base | (va & 0xfffu);
+    index = (va >> 12) & (FETCH_ENTRIES - 1u);
+    tag = (va & PAGE_MASK) + fetch_epoch + priv + 1u;
+    if (fetch_tags[index] == tag) {
+        *pa_out = fetch_biases[index] + va;
         return 0u;
     }
     cause = walk_sv32(va, ACCESS_EXEC, priv, pa_out);
     if (!cause) {
-        fetch_tag = tag;
-        fetch_base = *pa_out & ~0xfffu;
+        fetch_tags[index] = tag;
+        fetch_biases[index] = *pa_out - va;
     }
     return cause;
 }
 
 /* On a split access, report the first failing byte to the trap handler. */
-static unsigned int mem_read(unsigned int *addr, unsigned int size,
+static SPIKE_COLD_PATH unsigned int mem_read(unsigned int *addr, unsigned int size,
                              unsigned int *val) {
     unsigned int va = *addr;
     unsigned int pa;
@@ -1815,6 +1860,8 @@ static unsigned int mem_read(unsigned int *addr, unsigned int size,
             return cause;
         if (in_ram(pa, size)) {
             *val = ram_read(pa - RAM_BASE, size);
+            load_page = va & PAGE_MASK;
+            load_bias = pa - RAM_BASE - va;
             return 0u;
         }
         if ((pa & (size - 1u)) == 0u && is_mmio(pa, size)) {
@@ -1848,7 +1895,7 @@ static void ram_store(unsigned int pa, unsigned int size, unsigned int val) {
         reservation_valid = 0u;
 }
 
-static unsigned int mem_write(unsigned int *addr, unsigned int size,
+static SPIKE_COLD_PATH unsigned int mem_write(unsigned int *addr, unsigned int size,
                               unsigned int val) {
     unsigned int va = *addr;
     unsigned int pa;
@@ -1861,6 +1908,8 @@ static unsigned int mem_write(unsigned int *addr, unsigned int size,
             return cause;
         if (in_ram(pa, size)) {
             ram_store(pa, size, val);
+            store_page = va & PAGE_MASK;
+            store_bias = pa - RAM_BASE - va;
             return 0u;
         }
         if ((pa & (size - 1u)) == 0u && is_mmio(pa, size)) {
@@ -2126,6 +2175,7 @@ static unsigned int trap_s(unsigned int epc, unsigned int cause,
 
 static unsigned int take_trap(unsigned int epc, unsigned int cause,
                               unsigned int tval, int interrupt) {
+    invalidate_ram_pages();
     if (priv < 3u) {
         unsigned int deleg = interrupt ? mideleg : medeleg;
         if ((deleg >> cause) & 1u)
@@ -2141,7 +2191,7 @@ static void set_rd(unsigned int rd, unsigned int val) {
         regs[rd] = val;
 }
 
-static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
+static SPIKE_INLINE unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
     unsigned int opcode = insn & 0x7fu;
     unsigned int rd = (insn >> 7) & 0x1fu;
     unsigned int funct3 = (insn >> 12) & 7u;
@@ -2251,7 +2301,16 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
         unsigned int addr = regs[rs1] + (unsigned int)sext12(insn >> 20);
         unsigned int v = 0u;
         unsigned int cause;
-        if (funct3 == 0u) {
+        if (funct3 == 2u && (addr & WORD_PAGE_MASK) == load_page) {
+            set_rd(rd, guest_ram[(addr + load_bias) >> 2]);
+        } else if (funct3 == 4u && (addr & PAGE_MASK) == load_page) {
+#ifdef SPIKE_HOST
+            set_rd(rd, ram_read8(addr + load_bias));
+#else
+            /* RV32 stores the four byte lanes in little-endian order. */
+            set_rd(rd, ((unsigned char *)guest_ram)[addr + load_bias]);
+#endif
+        } else if (funct3 == 0u) {
             cause = mem_read(&addr, 1u, &v);
             if (cause)
                 return take_trap(cur_pc, cause, addr, 0);
@@ -2280,9 +2339,16 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
             return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
         }
     } else if (opcode == 0x23u) { /* STORE */
-        unsigned int v = ((insn >> 25) << 5) | ((insn >> 7) & 0x1fu);
-        unsigned int addr = regs[rs1] + (unsigned int)sext12(v);
+        /* Sign-extend the high field before adding the disjoint low bits. */
+        unsigned int high = (unsigned int)((int)insn >> 25) << 5;
+        unsigned int addr = regs[rs1] + high + rd;
         unsigned int cause;
+        /* ram_store checks overlapping physical aliases for LR/SC. */
+        if (funct3 == 2u && (addr & WORD_PAGE_MASK) == store_page &&
+            !reservation_valid) {
+            guest_ram[(addr + store_bias) >> 2] = regs[rs2];
+            return next_pc;
+        }
         if (funct3 == 0u)
             cause = mem_write(&addr, 1u, regs[rs2]);
         else if (funct3 == 1u)
@@ -2313,18 +2379,14 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
             return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
         }
         if (take) {
-            unsigned int v = ((insn >> 31) << 12) |
-                             (((insn >> 7) & 1u) << 11) |
-                             (((insn >> 25) & 0x3fu) << 5) |
-                             (((insn >> 8) & 0xfu) << 1);
-            next_pc = cur_pc + (unsigned int)((int)(v << 19) >> 19);
+            unsigned int sign = (unsigned int)((int)insn >> 31) << 12;
+            next_pc = cur_pc + sign + ((rd & 1u) << 11) +
+                      ((funct7 & 0x3fu) << 5) + (rd & 0x1eu);
         }
     } else if (opcode == 0x6fu) { /* JAL */
-        unsigned int v = ((insn >> 31) << 20) |
-                         (((insn >> 12) & 0xffu) << 12) |
-                         (((insn >> 20) & 1u) << 11) |
-                         (((insn >> 21) & 0x3ffu) << 1);
-        unsigned int target = cur_pc + (unsigned int)((int)(v << 11) >> 11);
+        unsigned int sign = (unsigned int)((int)insn >> 31) << 20;
+        unsigned int target = cur_pc + sign + (insn & 0xff000u) +
+                              ((rs2 & 1u) << 11) + ((insn >> 20) & 0x7feu);
         set_rd(rd, cur_pc + 4u);
         next_pc = target;
     } else if (opcode == 0x67u) { /* JALR */
@@ -2342,6 +2404,7 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
     } else if (opcode == 0x0fu) { /* MISC-MEM: FENCE / FENCE.I */
         /* no-op */
     } else if (opcode == 0x73u) { /* SYSTEM */
+        invalidate_ram_pages();
         sync_counters();
         if (funct3 == 0u) {
             if (insn == 0x00000073u) { /* ECALL */
@@ -2519,6 +2582,7 @@ static unsigned int highest_s_interrupt(unsigned int pending) {
 
 static void reset_cpu(void) {
     /* All other state is zero-initialized in .bss and this runs once. */
+    invalidate_ram_pages();
     pc = RAM_BASE + kernel_load_offset;
     if (kernel_load_offset != 0u) {
         /* S-mode Linux image: M-mode firmware state is preconfigured. */
@@ -2572,7 +2636,13 @@ static __attribute__((noinline)) void log_progress(unsigned int cur_pc) {
 /* Run until the kernel announces panic/poweroff, or until an explicit
  * non-zero instruction limit is reached. A zero limit means interactive mode
  * and deliberately has no idle-shell timeout. */
-static unsigned int run_guest(unsigned int max_steps) {
+#ifndef SPIKE_HOST
+/* Hoisting address constants across the large decode loop spills them
+ * to the RV32 stack, turning cheap immediates into dynamic BF loads. */
+#pragma GCC push_options
+#pragma GCC optimize("no-move-loop-invariants,no-tree-loop-im,no-gcse")
+#endif
+static SPIKE_COLD_PATH unsigned int run_guest(unsigned int max_steps) {
     unsigned int next_progress = spike_progress_steps;
     unsigned int cur_pc = pc;
     guest_steps = 0u;
@@ -2582,6 +2652,13 @@ static unsigned int run_guest(unsigned int max_steps) {
         unsigned int insn;
         if (!ticks_left) {
             unsigned int pending;
+            /* MMIO and SYSTEM both call sync_counters before record_stop.
+             * Retiring that instruction therefore always ends the batch. */
+            if (stop_reason) {
+                sync_counters();
+                pc = cur_pc;
+                return guest_steps;
+            }
             uart_update();
             sync_counters();
             if (spike_progress_steps && guest_steps == next_progress) {
@@ -2589,10 +2666,6 @@ static unsigned int run_guest(unsigned int max_steps) {
                 next_progress += spike_progress_steps;
                 if (next_progress < guest_steps)
                     next_progress = 0xffffffffu;
-            }
-            if (stop_reason) {
-                pc = cur_pc;
-                return guest_steps;
             }
             if (max_steps && guest_steps >= max_steps) {
                 stop_reason = SPIKE_STOP_LIMIT;
@@ -2636,13 +2709,14 @@ static unsigned int run_guest(unsigned int max_steps) {
                 schedule_check(limit);
             }
         }
-        if (cur_pc & 3u) {
-            cur_pc = take_trap(cur_pc, CAUSE_MISALIGNED_FETCH, cur_pc, 0);
-            continue;
-        }
-        {
+        if ((cur_pc & WORD_PAGE_MASK) != code_page) {
             unsigned int fetch_pa;
-            unsigned int cause = translate_fetch(cur_pc, &fetch_pa);
+            unsigned int cause;
+            if (cur_pc & 3u) {
+                cur_pc = take_trap(cur_pc, CAUSE_MISALIGNED_FETCH, cur_pc, 0);
+                continue;
+            }
+            cause = translate_fetch(cur_pc, &fetch_pa);
             if (cause) {
                 cur_pc = take_trap(cur_pc, cause, cur_pc, 0);
                 continue;
@@ -2651,17 +2725,20 @@ static unsigned int run_guest(unsigned int max_steps) {
                 cur_pc = take_trap(cur_pc, CAUSE_INSTRUCTION_FAULT, cur_pc, 0);
                 continue;
             }
-            insn = ram_read(fetch_pa - RAM_BASE, 4u);
+            ensure_kernel_word(fetch_pa - RAM_BASE);
+            code_page = cur_pc & PAGE_MASK;
+            code_bias = fetch_pa - RAM_BASE - cur_pc;
         }
+        /* Cache the translation only. Stores and DMA may change code. */
+        insn = guest_ram[(cur_pc + code_bias) >> 2];
         cur_pc = exec_insn(insn, cur_pc);
         ticks_left--;
-        if (stop_reason) {
-            sync_counters();
-            pc = cur_pc;
-            return guest_steps;
-        }
     }
 }
+
+#ifndef SPIKE_HOST
+#pragma GCC pop_options
+#endif
 
 static const char *stop_reason_name(void) {
     if (stop_reason == SPIKE_STOP_PANIC)

@@ -1,6 +1,6 @@
-# Spike 模拟器
-
 [English](SPIKE.md)
+
+# Spike 模拟器
 
 [spike_rv32sim.c](../sim/spike_rv32sim.c) 模拟单核 RV32IMA，包含 M/S/U
 特权级、按指令推进的定时器、PLIC 和 8250 UART。MMU 内核在 S 态从
@@ -8,6 +8,12 @@
 4 KiB 页与 4 MiB 大页、权限检查以及硬件更新访问位和脏位。模拟器缓存
 成功的指令和数据地址转换，写入 `satp` 或执行 `sfence.vma` 时清空缓存。
 机器有 16 MiB 内存，指令集为 RV32IMA，未实现网卡、C 压缩指令或硬件浮点。
+
+取指 TLB 有 64 项，数据 TLB 有 16 项。取指、读数据和写数据各自记录最近一次
+通过检查的 RAM 页。发生陷入、执行 SYSTEM 指令或刷新 TLB 时，这些记录失效。
+每次取指都从 RAM 读取指令，因此改写代码后下一次取指就能看到新值。
+未对齐访问和设备读写仍走常规检查。有有效的 LR/SC 保留时，写入还会按物理
+地址检查是否与保留范围重叠。
 
 ## 控制台和块设备
 
@@ -96,6 +102,21 @@ set -- "$dir/vmlinux.sim.bin" "$dir/virt16m.dtb" --disk "$dir/rootfs.ext2" \
 显式传入内核和 DTB 时，只有指定 `--disk` 才会挂载磁盘。省略这两个路径时，
 BF 模拟器使用上面的三个默认路径，允许默认根盘缺失。`--input -` 选择标准
 输入，`--no-progress` 关闭周期性客体进度输出。
+
+要从启动运行到关机，沿用上面的 `dir` 和编译产物。脚本在 ash 首次显示
+提示符后执行 `exec poweroff -f`。
+
+```bash
+"${BFR:-build/bfr}" --linux-syscalls --jit --stats-json --max-tape 536870912 \
+  "$dir/spike-linux.bfc" -- "$dir/vmlinux.sim.bin" "$dir/virt16m.dtb" \
+  --disk "$dir/rootfs.ext2" --input examples/linux_kernel/scripts/test/poweroff.input \
+  --progress-steps 1000000 --max-steps 0
+```
+
+关机时检查 `reason=power down code=00005555 mmio=00100000`。用停止时的
+客体指令数除以从 `spike: starting guest` 到 `spike: stopped` 的秒数，
+即可得到客体执行速度。启动耗时单独记录。运行器的 `steps_per_second`
+统计 Brainfuck 步数。
 
 ## 退出协议
 
