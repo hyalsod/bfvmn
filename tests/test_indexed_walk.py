@@ -1,9 +1,9 @@
 """Check stage1 indexed loads and stores against the reference interpreter.
 
-Set BFR to select an existing runner. Each execution uses an uncached BF
+Set BFR to select an existing runner. Each execution uses an uncached BFC
 program and checks output, selected full words and the dedicated walk cells.
 The two index widths share those cells across all three stage1 tapes.
-The size test streams to a discard sink without allocating the addressed
+The size test streams to a compressor without allocating the addressed
 memory, so it also covers bases beyond the runner's default tape limit.
 """
 
@@ -14,10 +14,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'stage1'))
+sys.path[:0] = [str(ROOT / 'stage1'), str(ROOT / 'stage0')]
 
+import bfc
 from bfcore import BF
 from bytebf import SLOT, WALK, bytes_of
 from ref_s1 import S1Error, run
@@ -29,10 +31,12 @@ BFR = Path(os.environ.get('BFR', ROOT / 'build' / 'bfr.exe'))
 class IndexedWalkTest(unittest.TestCase):
     def compare(self, source, slots):
         expected = run(source, limit=1000)
-        with tempfile.NamedTemporaryFile(suffix='.bf', delete=False) as stream:
+        encoder = bfc.Compressor()
+        Translator(sink=encoder.write).stream(source)
+        with tempfile.NamedTemporaryFile(suffix='.bfc', delete=False) as stream:
             program = Path(stream.name)
             self.addCleanup(program.unlink, missing_ok=True)
-            Translator(sink=stream.write).stream(source)
+            stream.write(encoder.finish())
         dump = program.with_suffix('.bin')
         self.addCleanup(dump.unlink, missing_ok=True)
         output = subprocess.check_output(
@@ -116,6 +120,18 @@ class IndexedWalkTest(unittest.TestCase):
             strides = [256, 16, 1] if gap == 256 else [257, 256, 16, 1]
             self.assertEqual([len(move) for move in rewinds], [s * SLOT for s in strides])
 
+    def test_wide_page_bias_boundary(self):
+        # At the last biased gap the page count is 240 + 15. One more
+        # slot requires the full displacement path. Both use all five
+        # strides and must rewind through the reused counter cells.
+        for gap in (241 * 4096 - 1, 241 * 4096):
+            base = 58 + gap
+            with self.subTest(gap=gap):
+                self.compare(f'''
+                    >2#58 k2#0xab01ffff >2 k2#0x12345678 <2
+                    k1#2 [1 F2%{base} >2 z2 <2 f2%{base} >2 .2 +2 <2 -1 ]1
+                ''', (58, 59, base, base + 0x1ffff))
+
     def test_constant_leg_and_full_high_byte(self):
         # From MEM_INDEX (58), cover distances 256/257 and 65535/65536,
         # plus two intermediate banks. At gap and index 0xffff the bank
@@ -147,15 +163,21 @@ class IndexedWalkTest(unittest.TestCase):
         self.assertGreaterEqual(translator.b.max_addr, (base + 1) * SLOT + 3)
 
     def test_large_base_has_bounded_code_size(self):
-        # A single direct move to the base would already require 64 MiB
-        # of BF. A walk needs only the loop bodies for its digit strides.
+        # Bound the compressed size as well as the cost of expanding the
+        # loop bodies. A compact file alone does not guarantee long strides.
         base = (1 << 20) + 17
         for op in ('f', 'F'):
             for form, bits in (('@', 16), ('%', 24)):
                 with self.subTest(op=op, form=form):
-                    translator = Translator(sink=lambda chunk: None)
-                    size = translator.stream(f'{op}1{form}{base}')
-                    self.assertLess(size, 1 << 20)
+                    encoder = bfc.Compressor()
+                    translator = Translator(sink=encoder.write)
+                    with patch.object(translator, '_walk', wraps=translator._walk) as walk:
+                        size = translator.stream(f'{op}1{form}{base}')
+                    strides = [1, 16, 256] if bits == 16 else [1, 16, 256, 4096, 65536]
+                    self.assertEqual([call.args[1] for call in walk.call_args_list],
+                                     [s * SLOT for s in strides])
+                    self.assertLess(size, (1 if bits == 16 else 70) << 20)
+                    self.assertLess(len(encoder.finish()), 12 << 10)
                     self.assertGreaterEqual(translator.b.max_addr,
                                             (base + (1 << bits)) * SLOT - 1)
 

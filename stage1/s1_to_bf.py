@@ -57,6 +57,10 @@ T_SPARE = [30, 31]               # spare cells
 # across cache sets instead of revisiting the same offset every 16 KiB.
 BANK_STRIDE = 257
 
+# A 4096-slot counter can absorb 240 fixed steps in addition to the
+# index nibble (0..15). Larger gaps need a full displacement calculation.
+MAX_PAGE_BIAS = 255 - 15
+
 
 class Translator:
     def __init__(self, sink=None, line_owners=None, explain=False):
@@ -265,7 +269,7 @@ class Translator:
             raise LowerError(f"第 {it.pos} 行：@ 形态的 {op} 尚未实现")
 
     def _walk(self, counters: list[int], stride: int, *, mark: int | None = None,
-              payload=(), batched: bool = False) -> None:
+              payload=(), batched: bool = False, mark_last: bool = False) -> None:
         """Move the remaining counters and payload by a signed byte stride.
 
         Normally only the first counter is consumed. In batched mode the
@@ -286,10 +290,14 @@ class Translator:
         # These lanes are disjoint. Keep the control transfer last and
         # the four payload bytes together just before it. This lets bfr
         # carry the counter and payload in registers across the back edge.
-        if mark is not None:
+        if mark is not None and not mark_last:
             b.inc(mark + stride)
         for cell in (*counters[1:], *payload, count):
             b.move_val(cell, cell + stride)
+        # On wide walks, mark the arrival on the way to the next test.
+        # This saves a round trip of up to 2 * 65536 * SLOT commands.
+        if mark is not None and mark_last:
+            b.inc(mark + stride)
         b.endloop(count + stride)
         b.pos = count
         for child, parent in zip(counters, outer):
@@ -300,9 +308,9 @@ class Translator:
     def _indexed_word(self, it: Ins, *, store: bool) -> None:
         """Walk from a nearby slot to base + masked index, then return.
 
-        WALK holds up to eight digits, three arrival markers, a copy
-        temporary and four payload bytes. A narrow walk can reuse the
-        last digit for a fourth marker. All are zero between walks.
+        WALK holds up to eight digits, arrival markers, a copy temporary
+        and four payload bytes. The longer strides reuse spent digits
+        as markers. All are zero between walks.
         Only the dedicated WALK cells travel. Ordinary scratch and the three
         words in every intermediate slot are left alone.
         """
@@ -321,17 +329,29 @@ class Translator:
         origin = max(min(self.P[it.tape], it.arg), last - MASK32)
         distance = it.arg - origin
         narrow = not wide and distance < 65536
+        biased = wide and distance // 4096 <= MAX_PAGE_BIAS
         bank_steps = 0
         if narrow:
             # Start near the index and keep the constant part separate
             # from the high byte, which can already hold 255.
             bank_steps, remainder = divmod(distance, BANK_STRIDE)
             origin += remainder
+            n = 3
+        elif biased:
+            # Leave the top byte free for all 255 possible 65536-slot
+            # steps. Fold the gap into the origin and the two middle counts.
+            origin += distance % 256
+            n = 5
+        else:
+            n = ((last - origin).bit_length() + 3) // 4
         start = origin * SLOT + WALK
         self._walk_max = max(self._walk_max, (last + 1) * SLOT - 1)
-        n = 3 if narrow else ((last - origin).bit_length() + 3) // 4
         digits = list(range(start, start + n))
         marks = [start + 8, start + 9, start + 10]
+        if wide:
+            # The first two counts have reached zero before either of
+            # these markers is used. No later step carries them forward.
+            marks.extend(digits[:2])
         temp = start + 11
         carry = list(range(start + 12, start + 16))
         operand = bytes_of(self.P[it.tape] + 1, it.tape)
@@ -350,11 +370,17 @@ class Translator:
             b.move_val(nibble, lower).move_val(value, upper)
 
         b.clear(tmp)
-        if narrow:
-            # A full high byte fits a single 256-slot stride counter.
-            b.clear(value).ncopy(index[0], value, tmp)
-            split_byte(digits[0], digits[1])
-            b.ncopy(index[1], digits[2], tmp)
+        if narrow or biased:
+            b.clear(value)
+            for i in range(width - 1):
+                b.ncopy(index[i], value, tmp)
+                split_byte(digits[2 * i], digits[2 * i + 1])
+            if biased:
+                # These are independent step counts, so no carry is
+                # required. Their maxima are 15 + 15 and 15 + 240.
+                b.add(digits[2], (distance >> 8) & 15)
+                b.add(digits[3], distance >> 12)
+            b.ncopy(index[width - 1], digits[-1], tmp)
         else:
             # Mask before adding the base. A carry from the index belongs
             # to the physical address even for a 16-bit access.
@@ -381,7 +407,7 @@ class Translator:
         legs = [(mark, SLOT << (4 * i)) for i, mark in enumerate(marks)]
         for level, (mark, stride) in enumerate(legs):
             self._walk(digits[level:], stride, mark=mark, payload=staged,
-                       batched=level == 2)
+                       batched=level == len(legs) - 1, mark_last=wide)
         if bank_steps:
             mark, stride = start + 7, BANK_STRIDE * SLOT
             b.add(digits[0], bank_steps)

@@ -32,8 +32,8 @@ For example, `f1@256` with index `0x1ffff` reads cell `256 + 65535 = 65791`
 into the cell just after the index.
 
 The walk starts no farther right than the base. For RV32 addresses the
-translator measures the gap as `max(base - index_slot, 0)`. It chooses one
-of two ways to cover that gap.
+translator measures the gap as `max(base - index_slot, 0)`. The index width
+and gap determine the strides.
 
 * **16-bit index with a gap below 65536 slots.** The low two hexadecimal
   digits of the index count strides of 1 and 16 slots. The entire high
@@ -45,25 +45,36 @@ of two ways to cover that gap.
   adds three such strides. The maximum gap is `255 × 257`, so this count
   fits in one byte even when the high index byte is also 255. The odd
   stride distributes the markers across cache sets on x86-64.
-* **Other 16-bit accesses and all 24-bit accesses.** The translator adds
+* **Other 16-bit accesses.** The translator adds
   the gap to the masked index and splits the displacement into hexadecimal
   digits. For `0x123` the head takes three single steps, two strides of 16
   and one of 256. Higher digits repeat the 256-slot stride in batches of
   16. This bounds the length of an individual move in the loop body even
   when the bank starts millions of cells away. The number of iterations
   still depends on the displacement.
+* **24-bit accesses.** The strides are 1, 16, 256, 4096 and 65536 slots.
+  A displacement of 1,048,576 slots takes 16 of the largest steps. When
+  `gap // 4096 <= 240`, the origin absorbs `gap % 256`. The translator adds
+  `(gap >> 8) & 15` and `gap >> 12` to the 256- and 4096-slot counts.
+  Each starts with one index nibble, so the larger count fits in a byte
+  even at `15 + 240`. The full high index byte counts 65536-slot steps.
+  For larger gaps the translator adds the gap to the masked index and
+  batches higher hexadecimal digits at the 65536-slot stride.
 
 Each arrival leaves a marker for its stride. The return loops consume the
 markers in reverse order, skipping strides with no arrivals. A store
 carries four data bytes out to the target. A load brings four bytes back.
 Each slot reserves 16 `WALK` cells for up to eight counters, three markers,
-one copy temporary and four data bytes. The extra jumps for a nearby
-16-bit bank use an otherwise free counter cell as a fourth marker. The
+one copy temporary and four data bytes. A nearby 16-bit bank borrows an
+unused counter for its fourth marker. A 24-bit walk reuses the first two
+consumed counters for the 4096- and 65536-slot markers. The
 walk clears these cells and preserves all three words in intermediate slots.
 
-The forward loop decrements the control byte, marks the arrival, moves
-the remaining counters and any four consecutive payload bytes, then moves
-the control byte last. These operations use disjoint lanes. This order lets
+The forward loop decrements the control byte, moves the remaining counters
+and any four consecutive payload bytes, then moves the control byte last.
+The 16-bit form marks the arrival before these transfers. The 24-bit form
+marks it afterwards to avoid a round trip across the stride. These
+operations use disjoint lanes. This order lets
 [bfr](stage0/bfr/README.md) carry the next control byte and the data word
 in registers. Clearing all four destination bytes before a word copy also
 exposes the zero destinations to the JIT.
@@ -130,7 +141,7 @@ that.
 | `u` (unsigned high product) | 32-round shift-add, keeping high word and carry | 32 word rounds |
 | `d` / `e` (unsigned div / rem) | 32-round restoring division | 32 word rounds |
 | `fN@k` / `FN@k` (16-bit index) | strides of 1, 16 and 256 slots, with a separate base adjustment for nearby banks | depends on index and base |
-| `fN%k` / `FN%k` (24-bit index) | strides of 1, 16 and 256 slots | depends on displacement |
+| `fN%k` / `FN%k` (24-bit index) | strides of 1, 16, 256, 4096 and 65536 slots | depends on index and base |
 | `YN@k:hex` | seek across large gaps in 16-slot strides, then write consecutive words | depends on gap and payload length |
 
 `u`, `d`, `e` use the current slot and the next slot's private scratch, then
