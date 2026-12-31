@@ -58,7 +58,50 @@ class WordBackendTest(unittest.TestCase):
                 self.assertEqual(actual[1][key], None if backend == "word" else ref[1][key], key)
             if backend == "word":
                 self.assertIsNone(actual[1]["steps_per_second"])
+                self.assertGreater(actual[1]["estimated_bf_steps"], 0)
+                for rate, count in (("word_ops_per_second", "dispatched_ops"),
+                                    ("estimated_bf_steps_per_second", "estimated_bf_steps")):
+                    # JSON rounds the duration to microseconds and rates to integers.
+                    elapsed = actual[1]["run_seconds"]
+                    speed = actual[1][rate]
+                    if speed == -1:
+                        self.assertLessEqual(elapsed, 0.0001)
+                    else:
+                        self.assertGreaterEqual(elapsed, 0.0001)
+                        self.assertAlmostEqual(speed * elapsed, actual[1][count],
+                                               delta=(speed + 1) * 0.5e-6 + elapsed * 0.5)
+            else:
+                self.assertNotIn("word_ops_per_second", actual[1])
+                self.assertNotIn("estimated_bf_steps", actual[1])
+                self.assertNotIn("estimated_bf_steps_per_second", actual[1])
             return actual[0]
+
+    def test_word_speed_display_and_loop_counts(self):
+        # The inner loop executes 15 times. The output returns to Rust,
+        # and the trailing pointer run adds BF work without a dispatch.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "loop.bf"
+            path.write_text("+++++[>+++[>++<-]<-]>>.>>", encoding="ascii")
+
+            def run(*options):
+                result = subprocess.run([self.runner, "--no-cache", *options, path],
+                                        capture_output=True, check=True, timeout=15)
+                self.assertEqual(result.stdout, b"\x1e")
+                return result.stderr.decode()
+
+            word = json.loads(run("--word", "--quiet", "--stats-json"))
+            reference = json.loads(run("--interp", "--quiet", "--stats-json"))
+            self.assertEqual(word["dispatched_ops"], 68)
+            self.assertEqual(word["estimated_bf_steps"], reference["steps"])
+            self.assertIsNone(word["steps"])
+            self.assertIsNone(word["steps_per_second"])
+            report = run("--word")
+            self.assertIn("[bfr] word speed:", report)
+            self.assertIn("[bfr] speed     :", report)
+            self.assertIn("(estimated BF)", report)
+            self.assertNotIn("[bfr] jit ", report)
+            self.assertEqual("[bfr] word code :" in report, word["jit_code_bytes"] > 0)
+            self.assertNotIn("estimated BF", run("--interp"))
 
     def test_arithmetic_and_comparisons(self):
         parts = []

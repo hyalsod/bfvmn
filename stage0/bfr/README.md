@@ -141,9 +141,24 @@ hosts, `--no-opt`, `--no-fold`, `--allow-negative`, `--dump-tape`, a nonzero
 `--max-steps` or a `--max-tape` value not divisible by 64. Heatmaps select
 the trace backend first. `auto` keeps the optimizing interpreter.
 
-In `--stats-json`, check `backend` for `word`, `interp` or `trace`. With
-`word`, `dispatched_ops` counts executed plan operations and `jit_code_bytes`
-reports the native image size, or zero for a Rust-only plan. Raw BF metrics
+The `backend` line identifies the selected engine. With `word`, the
+`word code` line gives the size of the x86-64 code generated for the plan.
+JSON keeps the shared `jit_code_bytes` field, which is zero for a Rust-only
+plan. Both rates use execution time alone. For example, 1,250,000 word
+operations and an estimated 1,500,000,000 BF steps in half a second give
+
+```text
+[bfr] word speed: 2.50 M word ops/s
+[bfr] speed     : 3.00 G steps/s (estimated BF)
+```
+
+In `--stats-json`, `dispatched_ops` counts executed plan operations and
+`word_ops_per_second` reports their rate. The runner estimates BF work
+from each operation's execution count and original command weights. For
+indexed transfers it also uses the distance and byte values moved.
+Loops inside fused operations can make `estimated_bf_steps` and
+`estimated_bf_steps_per_second` differ substantially from direct BF counts.
+Runs shorter than 100 µs show `n/a` for both rates (`-1` in JSON). Raw BF metrics
 `steps`, `steps_per_second`, `min_addr`, `max_addr`, `tape_span` and
 `tape_capacity` are `null`. Use `--interp` for BF step counts.
 
@@ -244,8 +259,7 @@ folded raw operations directly:
 - Region map: TSV lines `start<TAB>end<TAB>region` (`#` comments), half-open
   ranges covering `[0, n_cmd)` exactly. Output starts with
   `#region<TAB>id<TAB>exec` and ends with `#total`.
-- When no heatmap is enabled, no statistics arrays are allocated and no branch
-  is added to hot loops.
+- With heatmaps disabled, the runner allocates no heatmap arrays.
 
 ## Linux syscalls
 

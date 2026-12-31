@@ -1,7 +1,7 @@
 //! Native code for statically addressed operations in a verified word plan.
 //!
-//! RCX points to the compact word array, RDX to the dispatch count, and
-//! R9 counts this invocation. RAX holds a word or the next Rust-side PC.
+//! RCX points to the compact word array and RDX to per-PC visit counts.
+//! Count each straight-line block once. RAX holds a word or the next Rust PC.
 //! Only volatile registers are used. Return before I/O, variable indexing
 //! or uncommon arithmetic. A call following a tape resize gets a fresh
 //! base pointer. No guest byte is treated as machine code or a jump target.
@@ -13,6 +13,7 @@ pub(super) struct Image {
     ptr: *mut u8,
     pub size: usize,
     offsets: Vec<usize>,
+    blocks: Vec<std::ops::Range<usize>>,
     slots: usize,
 }
 
@@ -23,7 +24,7 @@ fn insn(buf: &mut Vec<u8>, prefix: &[u8], argument: u32) {
 
 fn leave(buf: &mut Vec<u8>, pc: usize) {
     insn(buf, &[0xb8], pc as u32);
-    buf.extend_from_slice(&[0x4c, 0x01, 0x0a, 0xc3]); // add [rdx],r9 / ret
+    buf.push(0xc3); // ret
 }
 
 impl Image {
@@ -36,9 +37,11 @@ impl Image {
             // SysV (rdi,rsi,rdx) -> Windows (rcx,rdx,r8).
             buf.extend_from_slice(&[0x48, 0x89, 0xf9, 0x49, 0x89, 0xd0, 0x48, 0x89, 0xf2]);
         }
-        buf.extend_from_slice(&[0x45, 0x31, 0xc9, 0x41, 0xff, 0xe0]); // xor r9d,r9d / jmp r8
+        buf.extend_from_slice(&[0x41, 0xff, 0xe0]); // jmp r8
         let mut offsets = Vec::with_capacity(code.len() + 1);
         let mut branches = Vec::new();
+        let mut blocks = Vec::new();
+        let mut start = 0;
         for (pc, &Instruction { op, dst, src, imm }) in code.iter().enumerate() {
             offsets.push(buf.len());
             if !matches!(
@@ -72,6 +75,8 @@ impl Image {
                     | b'+'
                     | b'z'
             ) {
+                // Rust counts this instruction and resumes at the next PC.
+                start = pc + 1;
                 leave(&mut buf, pc);
                 continue;
             }
@@ -79,7 +84,14 @@ impl Image {
                 return None;
             }
             let d = dst * 4;
-            buf.extend_from_slice(&[0x49, 0xff, 0xc1]); // inc r9
+            // All branch targets immediately follow a bracket. A block
+            // cannot be entered or left in the middle, even on a back edge.
+            if pc == start {
+                insn(&mut buf, &[0x48, 0xff, 0x82], (pc * 8) as u32); // inc qword [rdx+8*pc]
+                blocks.push(pc..pc + 1);
+            } else {
+                blocks.last_mut()?.end = pc + 1;
+            }
             match op {
                 b'k' => {
                     insn(&mut buf, &[0xc7, 0x81], d);
@@ -117,6 +129,7 @@ impl Image {
                     buf.push(if op == b'+' { imm as u8 } else { 0 });
                 }
                 b'{' | b'}' | b'[' | b']' => {
+                    start = pc + 1;
                     let byte = matches!(op, b'{' | b'}');
                     if byte && src > 24 {
                         return None;
@@ -204,20 +217,30 @@ impl Image {
             ptr,
             size: buf.len(),
             offsets,
+            blocks,
             slots,
         })
     }
 
-    pub fn resume(&self, pc: usize, mem: &mut [u32], dispatched: &mut u64) -> usize {
+    /// Restore the visit count for each instruction after the last resume.
+    pub fn expand_counts(&self, visits: &mut [u64]) {
+        for block in &self.blocks {
+            let count = visits[block.start];
+            visits[block.start + 1..block.end].fill(count);
+        }
+    }
+
+    pub fn resume(&self, pc: usize, mem: &mut [u32], visits: &mut [u64]) -> usize {
         assert!(mem.len() >= self.slots);
+        assert_eq!(visits.len(), self.offsets.len() - 1);
         let offset = self.offsets[pc];
-        // SAFETY: compile checked every memory operand against slots and
-        // resolved every branch to an instruction boundary. The executable
+        // SAFETY: word addresses are bounded by slots, visit counters by
+        // code length, and all branches target instruction boundaries. The executable
         // allocation and both exclusive borrows outlive this call.
         unsafe {
             let run: unsafe extern "C" fn(*mut u32, *mut u64, *const u8) -> u32 =
                 std::mem::transmute(self.ptr);
-            run(mem.as_mut_ptr(), dispatched, self.ptr.add(offset)) as usize
+            run(mem.as_mut_ptr(), visits.as_mut_ptr(), self.ptr.add(offset)) as usize
         }
     }
 }

@@ -221,8 +221,76 @@ fn copy_mask(imm: u32) -> u32 {
     (mask >> 3) * 255
 }
 
+/// Charge the original BF commands for each dispatch. An indexed macro
+/// contains large pointer runs inside loops, even for an index of zero.
+/// Count its zero-trip path here and add the traversals at execution time.
+fn instruction_weight(ops: &[RawOp], mut start: usize, end: usize, op: u8) -> u64 {
+    if !matches!(op, b'f' | b'F' | b'v' | b'V') {
+        return ops[start..end].iter().map(|raw| u64::from(raw.w)).sum();
+    }
+    let mut weight = 0;
+    while start < end {
+        let raw = ops[start];
+        weight += u64::from(raw.w);
+        start = if raw.kind == RAW_JZ {
+            raw.val as usize
+        } else {
+            start + 1
+        };
+    }
+    weight
+}
+
+/// Estimate the repeated pointer moves hidden by an indexed load or store.
+/// In stage1's _walk, moving a byte of value v over d cells takes 2*d*v
+/// pointer commands. A leg with n hops carries the other counters on every
+/// hop, plus its own decreasing count (n-1 down to 0). Include one outward
+/// and one return traversal. Narrow walks take another round trip to set
+/// the arrival marker. Local arithmetic and scratch loops are approximate.
+/// This estimate never controls execution.
+fn walk_steps(ins: Instruction, index: u32, payload: u32) -> u64 {
+    let gap = (ins.src - ins.dst) as u64;
+    let index = (index & ins.imm) as u64;
+    let bytes = payload
+        .to_le_bytes()
+        .into_iter()
+        .map(u64::from)
+        .sum::<u64>();
+    let mut distance = 2 * bytes * (gap + index);
+    let narrow = ins.imm == 0xffff;
+    let mut following = 0;
+    let mut leg = |n: u64, stride: u64| {
+        distance += stride * n * (n + 1 + 2 * (following + u64::from(narrow)));
+        following += n;
+    };
+    // Work backwards so each leg knows the sum of counts still to travel.
+    // The 257-slot bank walk sets its own counter after the narrow walk.
+    if narrow {
+        leg(index >> 8, 256);
+    } else {
+        leg(index >> 16, 65536);
+        leg(((index >> 12) & 15) + (gap >> 12), 4096);
+        leg(((index >> 8) & 15) + ((gap >> 8) & 15), 256);
+    }
+    leg((index >> 4) & 15, 16);
+    leg(index & 15, 1);
+    // The initial copies move the index digits to the WALK origin.
+    // Constant page offsets are added there and do not cross this gap.
+    if narrow {
+        let banks = gap / 257;
+        distance += 257 * banks * (banks + 3) + 2 * (gap % 257) * following;
+    } else {
+        let bias = (gap >> 12) + ((gap >> 8) & 15);
+        distance += 2 * (gap % 256) * (following - bias);
+    }
+    distance * SLOT as u64
+}
+
 pub struct Plan {
     code: Vec<Instruction>,
+    // Each weight includes the incoming pointer run. The last entry
+    // accounts for any trailing moves when execution reaches the end.
+    weights: Vec<u64>,
     slots: usize,
     limit: usize,
     #[cfg(target_arch = "x86_64")]
@@ -250,6 +318,8 @@ impl Plan {
             return None;
         }
         let mut code = Vec::<Instruction>::new();
+        let mut weights = Vec::new();
+        let mut first = 0;
         let mut stack = Vec::new();
         let mut pos = 0i64;
         let mut i = 0;
@@ -333,15 +403,19 @@ impl Plan {
                 }
                 _ => {}
             }
+            weights.push(instruction_weight(ops, first, i, ins.op));
+            first = i;
             code.push(ins);
         }
         if !stack.is_empty() {
             return None;
         }
+        weights.push(ops[first..].iter().map(|op| u64::from(op.w)).sum());
         #[cfg(target_arch = "x86_64")]
         let native = native::Image::compile(&code, slots);
         Some(Self {
             code,
+            weights,
             slots,
             limit,
             #[cfg(target_arch = "x86_64")]
@@ -359,16 +433,21 @@ impl Plan {
         let start = Instant::now();
         let mut mem = vec![0u32; self.slots];
         let mut pc = 0;
-        let mut dispatched = 0u64;
+        let mut visits = vec![0u64; self.code.len()];
+        // A long run can represent more than 2^64 BF commands.
+        let mut estimated = 0u128;
         let mut stop = StopReason::Normal;
         loop {
             #[cfg(target_arch = "x86_64")]
             if let Some(image) = &self.native {
-                pc = image.resume(pc, &mut mem, &mut dispatched);
+                pc = image.resume(pc, &mut mem, &mut visits);
             }
-            let Some(&ins) = self.code.get(pc) else { break };
+            let Some(&ins) = self.code.get(pc) else {
+                estimated += u128::from(self.weights[pc]);
+                break;
+            };
+            visits[pc] = visits[pc].wrapping_add(1);
             pc += 1;
-            dispatched = dispatched.wrapping_add(1);
             let Instruction { op, dst, src, imm } = ins;
             let d = dst as usize;
             let s = src as usize;
@@ -430,6 +509,9 @@ impl Plan {
                     } else {
                         mem[idx] = mem[d + 1];
                     }
+                    // After either operation the adjacent operand holds
+                    // the value transported by the original BF walk.
+                    estimated += u128::from(walk_steps(ins, a, mem[d + 1]));
                     continue;
                 }
                 b'z' => a & !(255 << src),
@@ -461,12 +543,25 @@ impl Plan {
             };
             mem[d] = result;
         }
+        let run_seconds = start.elapsed().as_secs_f64();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(image) = &self.native {
+            image.expand_counts(&mut visits);
+        }
+        // Weight only executed instructions. Internal loops in a fused
+        // macro are counted once, except for the walk correction above.
+        let mut dispatched = 0u64;
+        for (count, &weight) in visits.into_iter().zip(&self.weights) {
+            dispatched = dispatched.wrapping_add(count);
+            estimated += u128::from(count) * u128::from(weight);
+        }
         #[cfg(target_arch = "x86_64")]
         let bytes = self.native.as_ref().map_or(0, |img| img.size);
         #[cfg(not(target_arch = "x86_64"))]
         let bytes = 0;
         RunStats {
             backend: "word",
+            estimated_bf_steps: estimated,
             stop,
             dispatched,
             program_ops: info.n_ops,
@@ -475,7 +570,7 @@ impl Plan {
             program_cmds: info.n_cmd,
             max_depth: info.max_depth,
             optimized_ops: self.code.len(),
-            run_seconds: start.elapsed().as_secs_f64(),
+            run_seconds,
             jit_entries: usize::from(bytes > 0),
             ..RunStats::default()
         }

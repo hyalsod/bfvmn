@@ -100,7 +100,7 @@ Options:\n\
       --no-opt            skip optimizer passes (default: optimize)\n\
       --no-cache          do not read or write .bfr_cache\n\
       --backend NAME      interp | word | jit | aot | auto (default auto)\n\
-      --word              fuse recognized BF word operations without BF step counts\n\
+      --word              fuse recognized BF word operations and estimate BF steps\n\
       --interp            use the optimizing interpreter\n\
       --jit, --fast       use the runtime hot-region x86-64 JIT backend\n\
       --aot               use the AOT backend (build/load native .bfr_cache)\n\

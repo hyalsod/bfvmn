@@ -119,9 +119,22 @@ x86-64 代码处理静态地址上的运算和循环。Rust 处理输入输出�
 整除的 `--max-tape` 也会选择解释器。热力图优先使用追踪后端。默认的
 `auto` 仍选择优化解释器。
 
-用 `--stats-json` 的 `backend` 字段区分 `word`、`interp` 和 `trace`。
-在 `word` 下，`dispatched_ops` 统计实际执行的计划操作数，`jit_code_bytes`
-表示原生代码字节数，纯 Rust 执行时为零。原始 BF 指标 `steps`、
+用 `backend` 判断实际使用的后端。在 `word` 下，`word code` 显示为执行计划
+生成的 x86-64 机器码大小。JSON 沿用共用字段 `jit_code_bytes`，纯 Rust
+执行时为零。两项速度都只按执行时间计算。例如，半秒内执行了 1,250,000
+个字操作，估计对应 1,500,000,000 个 BF 步，终端会显示以下两行。
+
+```text
+[bfr] word speed: 2.50 M word ops/s
+[bfr] speed     : 3.00 G steps/s (estimated BF)
+```
+
+在 `--stats-json` 中，`dispatched_ops` 统计实际执行的计划操作数，
+`word_ops_per_second` 表示每秒执行的操作数。执行器按各操作的执行次数和
+原始 BF 命令权重估算步数，索引访存还计入搬运距离和字节值。融合操作的
+内部循环可能让 `estimated_bf_steps` 和 `estimated_bf_steps_per_second`
+与直接统计的结果相差较大。执行时间短于 100 微秒时，两项速度均显示
+`n/a`，JSON 中为 `-1`。原始 BF 指标 `steps`、
 `steps_per_second`、`min_addr`、`max_addr`、`tape_span` 和 `tape_capacity`
 均为 `null`。需要统计 BF 步数时请用 `--interp`。
 
@@ -197,7 +210,7 @@ x86-64 代码处理静态地址上的运算和循环。Rust 处理输入输出�
 - 区域映射：TSV 每行 `start<TAB>end<TAB>region`（`#` 开头为注释），左闭右开区间
   必须恰好覆盖 `[0, n_cmd)`。输出以 `#region<TAB>id<TAB>exec` 开头，以 `#total`
   结尾。
-- 未启用热力图时不分配统计数组，热路径不增加分支。
+- 未启用热力图时不分配热力图数组。
 
 ## Linux 系统调用
 

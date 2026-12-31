@@ -3,6 +3,8 @@
 //! Counts include steps (original BF character weights), dispatched and
 //! optimized operations, folded operations, tape range and timing. The same
 //! struct is printed to stderr by `main.rs` unless `--quiet` is set.
+//! Word execution records actual plan dispatches and a separate estimate
+//! of BF work. Keep exact BF fields unavailable on that path.
 
 use std::io::Write;
 
@@ -30,6 +32,7 @@ impl StopReason {
 #[derive(Clone, Debug)]
 pub struct RunStats {
     pub steps: u64,
+    pub estimated_bf_steps: u128,
     pub dispatched: u64,
     pub min_addr: i64,
     pub max_addr: i64,
@@ -64,6 +67,7 @@ impl Default for RunStats {
     fn default() -> Self {
         RunStats {
             steps: 0,
+            estimated_bf_steps: 0,
             dispatched: 0,
             min_addr: 0,
             max_addr: 0,
@@ -95,27 +99,26 @@ impl Default for RunStats {
 }
 
 impl RunStats {
-    fn speed_ratio(&self) -> f64 {
+    /// Use execution time only. A negative rate marks a sub-100 µs run.
+    fn rate(&self, count: u128) -> f64 {
         if self.run_seconds < 1e-4 {
             -1.0
-        } else if self.run_seconds > 0.0 {
-            self.steps as f64 / self.run_seconds
         } else {
-            0.0
+            count as f64 / self.run_seconds
         }
     }
 
-    fn fmt_rate(rate: f64) -> String {
+    fn fmt_rate(rate: f64, unit: &str) -> String {
         if rate < 0.0 {
             "n/a (run too short to time reliably)".to_string()
         } else if rate >= 1e9 {
-            format!("{:.2} G steps/s", rate / 1e9)
+            format!("{:.2} G {unit}/s", rate / 1e9)
         } else if rate >= 1e6 {
-            format!("{:.2} M steps/s", rate / 1e6)
+            format!("{:.2} M {unit}/s", rate / 1e6)
         } else if rate >= 1e3 {
-            format!("{:.2} K steps/s", rate / 1e3)
+            format!("{:.2} K {unit}/s", rate / 1e3)
         } else {
-            format!("{:.1} steps/s", rate)
+            format!("{rate:.1} {unit}/s")
         }
     }
 
@@ -129,10 +132,21 @@ impl RunStats {
 
     pub fn print_json<W: Write>(&self, w: &mut W) {
         // The compact word array has no raw BF pointer trace or step count.
-        let metric = |value: String| if self.backend == "word" { "null".into() } else { value };
+        let word = self.backend == "word";
+        let metric = |value: String| if word { "null".into() } else { value };
+        let word_metrics = if word {
+            format!(
+                ",\"word_ops_per_second\":{:.0},\"estimated_bf_steps\":{},\"estimated_bf_steps_per_second\":{:.0}",
+                self.rate(self.dispatched.into()),
+                self.estimated_bf_steps,
+                self.rate(self.estimated_bf_steps),
+            )
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             w,
-            "{{\"steps\":{},\"dispatched_ops\":{},\"program_ops\":{},\"program_commands\":{},\"program_bytes\":{},\"min_addr\":{},\"max_addr\":{},\"tape_span\":{},\"tape_capacity\":{},\"output_bytes\":{},\"snapshots\":{},\"pixel_frames\":{},\"jit_chunks\":{},\"jit_code_bytes\":{},\"jit_entries\":{},\"load_seconds\":{:.6},\"parse_seconds\":{:.6},\"run_seconds\":{:.6},\"wall_seconds\":{:.6},\"steps_per_second\":{},\"stop\":\"{}\",\"optimized_ops\":{},\"max_depth\":{},\"opt_seconds\":{:.6},\"backend\":\"{}\",\"guest_exited\":{},\"guest_status\":{}}}",
+            "{{\"steps\":{},\"dispatched_ops\":{},\"program_ops\":{},\"program_commands\":{},\"program_bytes\":{},\"min_addr\":{},\"max_addr\":{},\"tape_span\":{},\"tape_capacity\":{},\"output_bytes\":{},\"snapshots\":{},\"pixel_frames\":{},\"jit_chunks\":{},\"jit_code_bytes\":{},\"jit_entries\":{},\"load_seconds\":{:.6},\"parse_seconds\":{:.6},\"run_seconds\":{:.6},\"wall_seconds\":{:.6},\"steps_per_second\":{}{word_metrics},\"stop\":\"{}\",\"optimized_ops\":{},\"max_depth\":{},\"opt_seconds\":{:.6},\"backend\":\"{}\",\"guest_exited\":{},\"guest_status\":{}}}",
             metric(self.steps.to_string()),
             self.dispatched,
             self.program_ops,
@@ -152,7 +166,7 @@ impl RunStats {
             self.parse_seconds,
             self.run_seconds,
             self.total_seconds,
-            metric(format!("{:.0}", self.speed_ratio())),
+            metric(format!("{:.0}", self.rate(self.steps.into()))),
             self.stop.as_str(),
             self.optimized_ops,
             self.max_depth,
@@ -173,7 +187,11 @@ impl RunStats {
             if self.folded { "folded" } else { "no-fold" }
         );
         if self.backend == "word" {
-            let _ = writeln!(w, "[bfr] executed  : {} word ops dispatched", self.dispatched);
+            let _ = writeln!(
+                w,
+                "[bfr] executed  : {} word ops dispatched, {} estimated BF steps",
+                self.dispatched, self.estimated_bf_steps
+            );
         } else {
             let _ = writeln!(
                 w,
@@ -195,7 +213,13 @@ impl RunStats {
             "[bfr] backend   : {}, {} optimized ops, max_depth={}",
             self.backend, self.optimized_ops, self.max_depth
         );
-        if self.jit_chunks > 0 || self.jit_code_bytes > 0 {
+        if self.backend == "word" && self.jit_code_bytes > 0 {
+            let _ = writeln!(
+                w,
+                "[bfr] word code : {} bytes (x86-64)",
+                self.jit_code_bytes
+            );
+        } else if self.jit_chunks > 0 || self.jit_code_bytes > 0 {
             let _ = writeln!(
                 w,
                 "[bfr] jit       : {} chunks, {} bytes, {} entries",
@@ -216,24 +240,64 @@ impl RunStats {
             let _ = writeln!(
                 w,
                 "[bfr] time      : load={:.3} s parse={:.3} s run={:.3} s total={:.3} s",
-                self.load_seconds,
-                self.parse_seconds,
-                self.run_seconds,
-                self.total_seconds
+                self.load_seconds, self.parse_seconds, self.run_seconds, self.total_seconds
             );
         }
-        if self.backend != "word" {
-            let _ = writeln!(w, "[bfr] speed     : {}", Self::fmt_rate(self.speed_ratio()));
+        if self.backend == "word" {
+            let ops = Self::fmt_rate(self.rate(self.dispatched.into()), "word ops");
+            let estimate = Self::fmt_rate(self.rate(self.estimated_bf_steps), "steps");
+            let _ = writeln!(w, "[bfr] word speed: {ops}");
+            let _ = writeln!(w, "[bfr] speed     : {estimate} (estimated BF)");
+        } else {
+            let speed = Self::fmt_rate(self.rate(self.steps.into()), "steps");
+            let _ = writeln!(w, "[bfr] speed     : {speed}");
         }
         if self.stop != StopReason::Normal {
             let _ = writeln!(w, "[bfr] stop      : {}", self.stop.as_str());
         }
         if self.guest_exited {
-            let _ = writeln!(
-                w,
-                "[bfr] guest     : exited, status={}",
-                self.guest_status
-            );
+            let _ = writeln!(w, "[bfr] guest     : exited, status={}", self.guest_status);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_rates_use_run_time_and_the_existing_units() {
+        let mut stats = RunStats {
+            backend: "word",
+            dispatched: 1_250_000,
+            estimated_bf_steps: 1_500_000_000,
+            run_seconds: 0.5,
+            total_seconds: 5.0,
+            ..RunStats::default()
+        };
+        let mut text = Vec::new();
+        stats.print_human(&mut text);
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("[bfr] word speed: 2.50 M word ops/s\n"));
+        assert!(text.contains("[bfr] speed     : 3.00 G steps/s (estimated BF)\n"));
+        let mut json = Vec::new();
+        stats.print_json(&mut json);
+        let json = String::from_utf8(json).unwrap();
+        assert!(json.contains("\"word_ops_per_second\":2500000,"));
+        assert!(json.contains("\"estimated_bf_steps_per_second\":3000000000,"));
+
+        stats.run_seconds = 0.000099;
+        let mut text = Vec::new();
+        stats.print_human(&mut text);
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(
+            text.matches("n/a (run too short to time reliably)").count(),
+            2
+        );
+        let mut json = Vec::new();
+        stats.print_json(&mut json);
+        let json = String::from_utf8(json).unwrap();
+        assert!(json.contains("\"word_ops_per_second\":-1,"));
+        assert!(json.contains("\"estimated_bf_steps_per_second\":-1,"));
     }
 }
