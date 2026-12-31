@@ -196,6 +196,18 @@ instruction through a shared read or write service. This shares the bank
 selection and indexed access code across call sites. The dispatcher then
 resumes at the continuation block.
 
+The compiler records the widths used by dynamic loads and stores separately.
+When a service handles halfwords outside kernel mode, offsets 0, 1 and 2
+fit in a single mapped word. For example, `sh` at offset 1 replaces the
+middle two bytes in one read and one write. The store still applies the
+word's write mask. Offset 3 spans two words and uses byte accesses. Kernel
+mode keeps halfword accesses bytewise to preserve device side effects.
+
+The Linux startup bank starts zeroed. The compiler writes `argc` and each
+aligned `argv` pointer with one indexed word store. Argument strings use
+byte addresses, so two strings can share a word. The two null pointers
+after the argument vector occupy untouched words.
+
 ## 5. Risks and countermeasures
 
 | Risk | Countermeasure |

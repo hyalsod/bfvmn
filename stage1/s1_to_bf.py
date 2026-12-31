@@ -52,6 +52,11 @@ T_OUT = 28                       # output cell for general bit operations (must 
 T_FLAG = 29                      # loop flag (fixed address so nested loops do not interfere)
 T_SPARE = [30, 31]               # spare cells
 
+# 65535 = 255 * 257. One byte counts every near-bank adjustment and the
+# remainder is at most 256 slots. The odd stride also spreads the trail
+# across cache sets instead of revisiting the same offset every 16 KiB.
+BANK_STRIDE = 257
+
 
 class Translator:
     def __init__(self, sink=None, line_owners=None, explain=False):
@@ -278,10 +283,13 @@ class Translator:
         for cell in reversed(outer):
             b.loop(cell).dec(cell)
         b.loop(count).dec(count)
-        for cell in (*counters, *payload):
-            b.move_val(cell, cell + stride)
+        # These lanes are disjoint. Keep the control transfer last and
+        # the four payload bytes together just before it. This lets bfr
+        # carry the counter and payload in registers across the back edge.
         if mark is not None:
             b.inc(mark + stride)
+        for cell in (*counters[1:], *payload, count):
+            b.move_val(cell, cell + stride)
         b.endloop(count + stride)
         b.pos = count
         for child, parent in zip(counters, outer):
@@ -313,14 +321,12 @@ class Translator:
         origin = max(min(self.P[it.tape], it.arg), last - MASK32)
         distance = it.arg - origin
         narrow = not wide and distance < 65536
-        batches = 0
+        bank_steps = 0
         if narrow:
-            # A separate constant leg avoids adding to the index at run
-            # time. Divide it into equal jumps, folding the small remainder
-            # into the starting slot. A nearby bank needs no extra loop.
-            batches = (distance + 511) // 512 if distance > 256 else 0
-            jump = distance // batches if batches else 0
-            origin = it.arg - batches * jump
+            # Start near the index and keep the constant part separate
+            # from the high byte, which can already hold 255.
+            bank_steps, remainder = divmod(distance, BANK_STRIDE)
+            origin += remainder
         start = origin * SLOT + WALK
         self._walk_max = max(self._walk_max, (last + 1) * SLOT - 1)
         n = 3 if narrow else ((last - origin).bit_length() + 3) // 4
@@ -367,9 +373,8 @@ class Translator:
                     split_byte(digits[i], digits[i + 1])
 
         if store:
-            b.clear(S[0])
-            for src, dst in zip(operand, carry):
-                b.ncopy(src, dst, S[0])
+            # Explicit zero destinations let bfr copy all four lanes together.
+            b.clear(tmp).w_copy(carry, operand, tmp)
 
         # Consume low digits first so they no longer travel on large steps.
         staged = carry if store else ()
@@ -377,16 +382,20 @@ class Translator:
         for level, (mark, stride) in enumerate(legs):
             self._walk(digits[level:], stride, mark=mark, payload=staged,
                        batched=level == 2)
-        if batches:
-            b.add(digits[0], batches)
-            self._walk(digits[:1], jump * SLOT, mark=start + 7, payload=staged)
-            legs.append((start + 7, jump * SLOT))
+        if bank_steps:
+            mark, stride = start + 7, BANK_STRIDE * SLOT
+            b.add(digits[0], bank_steps)
+            self._walk(digits[:1], stride, mark=mark, payload=staged)
+            legs.append((mark, stride))
 
-        for payload, target in zip(carry, bytes_of(origin, it.tape)):
-            if store:
-                b.clear(target).move_val(payload, target)
-            else:
-                b.ncopy(target, payload, temp)
+        target = bytes_of(origin, it.tape)
+        if store:
+            b.w_set_const(target, 0)
+            for src, dst in zip(carry, target):
+                b.move_val(src, dst)
+        else:
+            # Make the zero lanes visible to bfr's packed word copy.
+            b.clear(temp).w_copy(carry, target, temp)
 
         for mark, stride in reversed(legs):
             b.loop(mark).dec(mark)
@@ -398,8 +407,11 @@ class Translator:
                     b.move_val(cell + stride, cell)
             b.endloop(mark)
         if not store:
+            # Clear the whole word in one visit before crossing back to
+            # the payload, which may be hundreds of slots away.
+            b.w_set_const(operand, 0)
             for src, dst in zip(carry, operand):
-                b.clear(dst).move_val(src, dst)
+                b.move_val(src, dst)
         self._tick("store-indexed" if store else "load-indexed")
 
     def _seek_data(self, slot: int) -> None:

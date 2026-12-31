@@ -395,7 +395,7 @@ class LinuxSyscallsMixin:
         if check:
             e.zero(self.SC_VALID)
         self._select_mapped_word(False, check=check, syscall_data=True)
-        self._shift_mem_lanes((e.MEM_WORD,), False)
+        self._shift_mem_lanes(e.MEM_WORD)
         e.copy(self.SC_BYTE, e.MEM_WORD)
         e.at(0, self.SC_BYTE)
         e.raw("A1#255")
@@ -405,7 +405,7 @@ class LinuxSyscallsMixin:
         e = self.e
         e.copy(e.MEM_ADDR, self.SC_CURSOR)
         e.copy(e.MEM_VALUE, self.SC_BYTE)
-        self._gen_mem_write_byte()
+        self._gen_mem_write_part(byte_only=True)
 
     def _sc_cap_cell(self, cell, limit):
         e = self.e
@@ -912,8 +912,10 @@ class LinuxSyscallsMixin:
 
     def gen_linux_service_guard(self, syscall_numbers):
         e = self.e
+        # Every dispatch visits this guard. Equality produces a single bit,
+        # so testing the low byte avoids a four-lane nonzero reduction.
         e.eq_const(e.NEXT, e.SERVICE_LINUX, e.GUARD, e.T5)
-        e.loop_open(e.GUARD)
+        e.flag_open(e.GUARD)
         e.zero(e.GUARD)
         e.zero(self.SC_OK)
         e.setc(self.SC_RESULT, -38)  # ENOSYS
@@ -958,9 +960,9 @@ class LinuxSyscallsMixin:
         e.copy(e.reg(10), self.SC_RESULT)
         e.copy(e.NEXT, e.MEM_RETURN)
         e.eq_const(e.MEM_RETURN, e.SERVICE_END, e.T4, e.T5)
-        e.loop_open(e.T4)
+        e.flag_open(e.T4)
         e.zero(e.T4)
         self.halt()
-        e.loop_close(e.T4)
-        e.loop_close(e.GUARD)
+        e.flag_close(e.T4)
+        e.flag_close(e.GUARD)
         e.at(0, e.RUN)

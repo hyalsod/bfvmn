@@ -39,11 +39,12 @@ of two ways to cover that gap.
   digits of the index count strides of 1 and 16 slots. The entire high
   byte counts strides of 256 slots. This takes at most `15 + 15 + 255`
   steps each way for the index. For gaps up to 256 slots the walk starts
-  at the base. For larger gaps it starts near the index slot and covers
-  the gap after the index steps, with `ceil(gap / 512)` equal jumps of at
-  most 512 slots each. The starting slot absorbs the remainder. For
-  example, from cell 0, `f1@1025` starts at slot 2 and adds three jumps of
-  341 slots. Keeping the gap separate saves a runtime addition.
+  at the base. For larger gaps the starting slot absorbs `gap % 257`.
+  After the index steps a separate counter takes `gap // 257` strides of
+  257 slots. For example, from cell 0, `f1@1025` starts at slot 254 and
+  adds three such strides. The maximum gap is `255 × 257`, so this count
+  fits in one byte even when the high index byte is also 255. The odd
+  stride distributes the markers across cache sets on x86-64.
 * **Other 16-bit accesses and all 24-bit accesses.** The translator adds
   the gap to the masked index and splits the displacement into hexadecimal
   digits. For `0x123` the head takes three single steps, two strides of 16
@@ -59,6 +60,13 @@ Each slot reserves 16 `WALK` cells for up to eight counters, three markers,
 one copy temporary and four data bytes. The extra jumps for a nearby
 16-bit bank use an otherwise free counter cell as a fourth marker. The
 walk clears these cells and preserves all three words in intermediate slots.
+
+The forward loop decrements the control byte, marks the arrival, moves
+the remaining counters and any four consecutive payload bytes, then moves
+the control byte last. These operations use disjoint lanes. This order lets
+[bfr](stage0/bfr/README.md) carry the next control byte and the data word
+in registers. Clearing all four destination bytes before a word copy also
+exposes the zero destinations to the JIT.
 
 ### 2.1 Sparse data initialization
 

@@ -642,6 +642,10 @@ class RV32Compiler(LinuxSyscallsMixin):
         self.csr_cells = {num: Emit.CSR_BASE + i
                           for i, num in enumerate(sorted(csr_numbers))}
         self.has_atomic = any(word & 0x7F == OP_AMO for word in self.words.values())
+        # gen_mem_call records the widths actually emitted in the blocks.
+        # Generate each shared service once, after all its callers are known.
+        self._load_widths: set[int] = set()
+        self._store_widths: set[int] = set()
         self.e = Emit()
         self.block_ids: dict[int, int] = {}
         self.blocks: list[tuple[int, list[int]]] = []   # (start address, list of instruction addresses)
@@ -864,7 +868,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         e = self.e
         # These cells overlap syscall scratch state intentionally. Startup is
         # emitted and completed before the dispatch loop or any ecall service.
-        INIT_ARGC, INIT_IDX = 121, 122
+        INIT_ARGC = 121
         INIT_CURSOR, INIT_AV = 123, 124
         INIT_LEN, INIT_TMP = 125, 126
         INIT_ORIG = 127
@@ -887,41 +891,24 @@ class RV32Compiler(LinuxSyscallsMixin):
         init_bank_form = "%" if init_bank >= 65536 else "@"
         init_word_base = self.init_base >> 2
 
-        def write_byte(addr_cell: int, value_cell: int) -> None:
-            # The startup region is one contiguous mapped bank. Use its direct
-            # indirect cell access instead of the general address-selection
-            # tree, keeping generated startup code small.
-            e.copy(e.MEM_ADDR, addr_cell)
-            e.copy(e.MEM_BYTE, value_cell)
-            e.at(0, e.MEM_BYTE)
-            e.raw("A1#0x000000ff")
-            e.copy(e.MEM_WINDEX, e.MEM_ADDR)
-            e.shr(e.MEM_WINDEX, 2)
-            e.copy(e.MEM_INDEX, e.MEM_WINDEX)
-            e.addi(e.MEM_INDEX, -init_word_base)
-            e.at(0, e.MEM_INDEX)
-            e.raw(f"f1{init_bank_form}{init_bank}")
-            e.copy(e.MEM_WORD, e.MEM_INDEX_OP)
-            e.setc(e.MEM_MASK, 0xff)
-            self._shift_mem_lanes((e.MEM_BYTE, e.MEM_MASK), True)
-            e.not_(e.MEM_MASK)
-            e.and_to(e.MEM_WORD, e.MEM_MASK)
-            e.add_to(e.MEM_WORD, e.MEM_BYTE)
-            # F1 stores the value in the cell immediately to the right of
-            # the index.  Keep the computed word there before issuing the
-            # indexed store.
-            e.copy(e.MEM_INDEX_OP, e.MEM_WORD)
+        def store_word(value_cell: int) -> None:
+            # MEM_INDEX is a word offset in the contiguous startup bank.
+            e.copy(e.MEM_INDEX_OP, value_cell)
             e.at(0, e.MEM_INDEX)
             e.raw(f"F1{init_bank_form}{init_bank}")
 
-        def write_word(addr_cell: int, value_cell: int) -> None:
-            e.copy(self.SC_CURSOR, addr_cell)
-            e.copy(INIT_TMP, value_cell)
-            for _ in range(4):
-                e.copy(self.SC_BYTE, INIT_TMP)
-                write_byte(self.SC_CURSOR, self.SC_BYTE)
-                e.addi(self.SC_CURSOR, 1)
-                e.shr(INIT_TMP, 8)
+        def write_arg_byte() -> None:
+            # Strings are byte-addressed and may share a word. Preserve the
+            # index across the merge so the store reuses the load address.
+            e.copy(e.MEM_ADDR, INIT_CURSOR)
+            e.copy(e.MEM_INDEX, INIT_CURSOR)
+            e.shr(e.MEM_INDEX, 2)
+            e.addi(e.MEM_INDEX, -init_word_base)
+            e.raw(f"f1{init_bank_form}{init_bank}")
+            e.copy(e.MEM_WORD, e.MEM_INDEX_OP)
+            self._merge_mem_lanes(1)
+            store_word(e.MEM_WORD)
+            e.addi(INIT_CURSOR, 1)
 
         e.set_owner("linux:init")
         for byte in b"\x1eBFSC_INIT\n":
@@ -941,34 +928,29 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.setc(INIT_ARGC, max_argc)
         e.flag_close(INIT_TMP)
         e.copy(INIT_ORIG, INIT_ARGC)
-        e.setc(INIT_IDX, 0)
+        # argc and argv are word-aligned. Keep INIT_AV in bank words,
+        # while INIT_CURSOR holds the guest byte address stored in argv.
+        sp_word = self.INIT_STACK_LOWER // 4
+        e.setc(e.MEM_INDEX, sp_word)
+        store_word(INIT_ARGC)
         e.setc(INIT_CURSOR, self.init_arg_base)
-        e.setc(INIT_AV, self.sp_init + 4)
+        e.setc(INIT_AV, sp_word + 1)
         e.loop_open(INIT_ARGC)
         read_u32(INIT_LEN)
-        e.copy(INIT_TMP, INIT_CURSOR)
-        write_word(INIT_AV, INIT_TMP)
+        e.copy(e.MEM_INDEX, INIT_AV)
+        store_word(INIT_CURSOR)
         e.loop_open(INIT_LEN)
-        e.inp(self.SC_BYTE)
-        write_byte(INIT_CURSOR, self.SC_BYTE)
-        e.addi(INIT_CURSOR, 1)
+        e.inp(e.MEM_VALUE)
+        write_arg_byte()
         e.addi(INIT_LEN, -1)
         e.loop_close(INIT_LEN)
-        e.zero(self.SC_BYTE)
-        write_byte(INIT_CURSOR, self.SC_BYTE)
-        e.addi(INIT_CURSOR, 1)
-        e.addi(INIT_AV, 4)
+        e.zero(e.MEM_VALUE)
+        write_arg_byte()
+        e.addi(INIT_AV, 1)
         e.addi(INIT_ARGC, -1)
         e.loop_close(INIT_ARGC)
-        # argv[argc] and envp[0] are both NULL.
-        e.zero(INIT_TMP)
-        write_word(INIT_AV, INIT_TMP)
-        e.addi(INIT_AV, 4)
-        write_word(INIT_AV, INIT_TMP)
-        # argc is at sp for a normal _start entry. main receives the same
-        # values directly in a0/a1/a2 for the compiler's direct-main entry.
-        e.setc(INIT_TMP, self.sp_init)
-        write_word(INIT_TMP, INIT_ORIG)
+        # The startup bank starts zeroed, including argv[argc] and envp[0].
+        # Direct main entry also receives argc, argv and envp in registers.
         e.copy(e.reg(10), INIT_ORIG)
         e.setc(e.reg(11), self.sp_init + 4)
         e.copy(INIT_TMP, INIT_ORIG)
@@ -991,7 +973,6 @@ class RV32Compiler(LinuxSyscallsMixin):
                 # its loads now could separate another JALR from its base.
                 extra_leaders.update(splits)
                 continue
-            mem_services = set()
             for _, addrs in self.blocks:
                 for addr in addrs:
                     word = self.words[addr]
@@ -999,7 +980,6 @@ class RV32Compiler(LinuxSyscallsMixin):
                     if op in (OP_LOAD, OP_STORE):
                         if self._mem_consts.get(addr) is not None:
                             continue
-                        mem_services.add('load' if op == OP_LOAD else 'store')
                     elif op == OP_SYSTEM:
                         # EBREAK and MRET change control flow. Linux ECALL
                         # also hands control to a shared service.
@@ -1082,10 +1062,10 @@ class RV32Compiler(LinuxSyscallsMixin):
                 self.gen_block_guard(i)
         else:
             self._gen_block_tree(0, len(self.blocks))
-        if 'load' in mem_services:
+        if self._load_widths:
             e.set_owner("mem:load")
             self.gen_mem_service_guard(False)
-        if 'store' in mem_services:
+        if self._store_widths:
             e.set_owner("mem:store")
             self.gen_mem_service_guard(True)
         if self.linux_syscalls:
@@ -2017,8 +1997,10 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.copy(e.MEM_ADDR, e.reg(d["rs1"]))
         e.addi(e.MEM_ADDR, d["imm"])
         if store:
+            self._store_widths.add(widths[f3])
             e.copy(e.MEM_VALUE, e.reg(d["rs2"]))
         else:
+            self._load_widths.add(widths[f3])
             e.setc(e.MEM_RD, d["rd"])
             e.setc(e.MEM_KIND, f3)
         e.setc(e.MEM_COUNT, widths[f3])
@@ -2242,8 +2224,8 @@ class RV32Compiler(LinuxSyscallsMixin):
             on(0x02004000, lambda: e.copy(e.MEM_WORD, e.MTIMECMP_LO))
             on(0x02004004, lambda: e.copy(e.MEM_WORD, e.MTIMECMP_HI))
 
-    def _shift_mem_lanes(self, cells: tuple[int, ...], left: bool) -> None:
-        """Select a fixed byte shift according to the low two address bits."""
+    def _shift_mem_lanes(self, cell: int) -> None:
+        """Shift the addressed byte to the low lane of a loaded word."""
         e = self.e
         e.copy(e.T8, e.MEM_ADDR)
         e.at(0, e.T8)
@@ -2252,8 +2234,7 @@ class RV32Compiler(LinuxSyscallsMixin):
             e.eq_const(e.T8, lane, e.T4, e.T5)
             e.flag_open(e.T4)
             e.zero(e.T4)
-            for cell in cells:
-                (e.shl if left else e.shr)(cell, lane * 8)
+            e.shr(cell, lane * 8)
             e.flag_close(e.T4)
 
     def gen_mem_service_guard(self, store: bool) -> None:
@@ -2275,19 +2256,32 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.flag_close(e.GUARD)
         e.at(0, e.RUN)
 
-    def _gen_mem_read_service(self) -> None:
-        """Read bytes from high address to low address; aligned 4-byte loads use one word access."""
+    def _mark_single_word(self, width: int) -> None:
+        """If MEM_COUNT matches width, set MEM_MASK iff the lanes fit in one word.
+
+        The caller starts with a zero flag and can test several widths.
+        Other widths leave the flag unchanged. T7 is consumed here.
+        """
         e = self.e
-        e.zero(e.MEM_VALUE)
-        # The call site knows the width. Only word loads need an alignment
-        # test, and all counts fit in a single byte throughout the loop.
-        e.zero(e.MEM_MASK)
-        e.eq_const(e.MEM_COUNT, 4, e.T7, e.T5)
+        e.eq_const(e.MEM_COUNT, width, e.T7, e.T5)
         e.flag_open(e.T7)
         e.zero(e.T7)
         e.copy(e.MEM_MASK, e.MEM_ADDR)
-        e.raw("A1#3 L1#1")
+        e.raw(f"A1#3 L1#{5 - width}")
         e.flag_close(e.T7)
+
+    def _gen_mem_read_service(self) -> None:
+        """Read an aligned word or contained halfword once, else assemble bytes."""
+        e = self.e
+        e.zero(e.MEM_VALUE)
+        # A single selection starts at the original address. The byte loop
+        # starts at the most significant byte and works back to the first.
+        e.zero(e.MEM_MASK)
+        halfwords = 2 in self._load_widths and not self.kernel_mode
+        if halfwords:  # Preserve individual device byte reads in kernel mode.
+            self._mark_single_word(2)
+        if 4 in self._load_widths:
+            self._mark_single_word(4)
         e.eq_const(e.MEM_MASK, 0, e.T7, e.T5)
         e.flag_open(e.T7)
         e.zero(e.T7)
@@ -2297,16 +2291,24 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.flag_close(e.T7)
         e.flag_open(e.MEM_COUNT)
         self._select_mapped_word(False)
+        e.setc(e.T7, 1)
         e.flag_open(e.MEM_MASK)
         e.zero(e.MEM_MASK)
         e.copy(e.MEM_VALUE, e.MEM_WORD)
+        if halfwords:
+            e.eq_const(e.MEM_COUNT, 2, e.T7, e.T5)
+            e.flag_open(e.T7)
+            e.zero(e.T7)
+            self._shift_mem_lanes(e.MEM_VALUE)
+            e.at(0, e.MEM_VALUE)
+            e.raw("A1#0xffff")
+            e.flag_close(e.T7)
         e.setc(e.MEM_COUNT, 1)
-        e.setc(e.T7, 1)
+        e.zero(e.T7)
         e.flag_close(e.MEM_MASK)
-        self.invert_flag(e.T7)
         e.flag_open(e.T7)
         e.zero(e.T7)
-        self._shift_mem_lanes((e.MEM_WORD,), False)
+        self._shift_mem_lanes(e.MEM_WORD)
         e.at(0, e.MEM_WORD)
         e.raw("A1#0x000000ff")
         e.shl(e.MEM_VALUE, 8)
@@ -2316,6 +2318,8 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.addi(e.MEM_COUNT, -1)
         e.flag_close(e.MEM_COUNT)
         for kind, bit, mask in ((0, 0x80, 0xffffff00), (1, 0x8000, 0xffff0000)):
+            if self._LOAD_WIDTH[kind] not in self._load_widths:
+                continue
             e.eq_const(e.MEM_KIND, kind, e.T4, e.T5)
             e.flag_open(e.T4)
             e.zero(e.T4)
@@ -2323,23 +2327,62 @@ class RV32Compiler(LinuxSyscallsMixin):
             e.flag_close(e.T4)
         self._write_rd_tree(e.MEM_VALUE)
 
-    def _gen_mem_write_byte(self) -> None:
-        """Write the low byte of MEM_VALUE at MEM_ADDR, preserving other bytes."""
+    def _merge_mem_lanes(self, width: int) -> None:
+        """Replace one or two bytes of MEM_WORD with low bytes of MEM_VALUE.
+
+        The caller guarantees that the slice fits. Clear the affected lanes
+        with constant masks so the shifted part can be added without carry.
+        """
+        e = self.e
+        e.copy(e.MEM_BYTE, e.MEM_VALUE)
+        mask = (1 << (8 * width)) - 1
+        e.raw(f"A1#0x{mask:08x}")
+        e.copy(e.T8, e.MEM_ADDR)
+        e.raw("A1#3")
+        for lane in range(5 - width):
+            e.eq_const(e.T8, lane, e.T4, e.T5)
+            e.flag_open(e.T4)
+            e.zero(e.T4)
+            if lane:
+                e.shl(e.MEM_BYTE, 8 * lane)
+            e.at(0, e.MEM_WORD)
+            e.raw(f"A1#0x{MASK32 ^ (mask << (8 * lane)):08x}")
+            e.flag_close(e.T4)
+        e.add_to(e.MEM_WORD, e.MEM_BYTE)
+
+    def _gen_mem_write_part(self, *, byte_only: bool) -> None:
+        """Write one byte, or finish the last two bytes with one read/modify/write.
+
+        Only the store service owns MEM_COUNT. System calls write individual
+        bytes, as do device accesses whose order and side effects matter.
+        """
         e = self.e
         self._select_mapped_word(False, writable_only=True)
-        e.copy(e.MEM_BYTE, e.MEM_VALUE)
-        e.at(0, e.MEM_BYTE)
-        e.raw("A1#0x000000ff")
-        e.setc(e.MEM_MASK, 0xff)
-        self._shift_mem_lanes((e.MEM_BYTE, e.MEM_MASK), True)
-        e.not_(e.MEM_MASK)
-        e.and_to(e.MEM_WORD, e.MEM_MASK)
-        e.add_to(e.MEM_WORD, e.MEM_BYTE)
+        if byte_only:
+            self._merge_mem_lanes(1)
+        else:
+            e.zero(e.MEM_MASK)
+            self._mark_single_word(2)
+            e.setc(e.T7, 1)
+            e.flag_open(e.MEM_MASK)
+            e.zero(e.MEM_MASK)
+            e.zero(e.T7)
+            self._merge_mem_lanes(2)
+            # The caller decrements the count once after the write.
+            e.setc(e.MEM_COUNT, 1)
+            e.flag_close(e.MEM_MASK)
+            e.flag_open(e.T7)
+            e.zero(e.T7)
+            self._merge_mem_lanes(1)
+            e.flag_close(e.T7)
         self._select_mapped_word(True)
 
     def _gen_mem_write_service(self) -> None:
         """Write low bytes from low address to high address, preserving other bits of each word."""
         e = self.e
+        if self._store_widths == {1}:
+            self._gen_mem_write_part(byte_only=True)
+            return
         # Fast path: aligned 4-byte store writes the whole word in one access.
         e.zero(e.T4)
         e.eq_const(e.MEM_COUNT, 4, e.T7, e.T5)
@@ -2359,7 +2402,7 @@ class RV32Compiler(LinuxSyscallsMixin):
         e.flag_open(e.T6)
         e.zero(e.T6)
         e.flag_open(e.MEM_COUNT)
-        self._gen_mem_write_byte()
+        self._gen_mem_write_part(byte_only=self.kernel_mode or 2 not in self._store_widths)
         e.shr(e.MEM_VALUE, 8)
         e.addi(e.MEM_ADDR, 1)
         e.addi(e.MEM_COUNT, -1)

@@ -109,7 +109,7 @@ shortest BFR execution took 11.423 s, exceeding the 10 s end-to-end target.
 The four byte lanes let `w_add_const` use BF byte arithmetic directly. At
 slot 0, `a1#1` emits 442 BF commands, `a1#4` emits 515 and `a1#0x12345678`
 emits 1,563. Expansion also depends on the distance between
-cells. In the HTTPS build with the EC certificate, each stage1 source character corresponds to
+cells. In the 98,904-byte HTTPS image in section 2, each stage1 source character corresponds to
 about 299 BF commands on average. Folding reduces long runs of pointer moves
 to single operations. See [REPRESENTATION.md](REPRESENTATION.md) and
 [LOWERING.md](LOWERING.md) for the layout and cost model.
@@ -125,11 +125,11 @@ The [benchmark](tests/bench_codegen.py) assembles four small programs and
 two that write and read the last word of a 4 MiB range. With `--runner`,
 it checks the output and all 32 registers against the RV32 simulator in
 both the stage1 interpreter and uncached BF execution. This comparison
-used the Windows x86-64 release runner from `dd721b6` for both compilers.
+used the Windows x86-64 release runner from `c5e362c` for the current compiler.
 Point `--runner` at a copy of that executable.
 
 ```powershell
-python tests/bench_codegen.py --large-mib 4 --repeat 3 --runner build/codegen-dd721b6/bfr.exe
+python tests/bench_codegen.py --large-mib 4 --repeat 3 --runner build/bfr-v10.exe
 ```
 
 All six programs agreed across the three execution paths. The table
@@ -138,34 +138,65 @@ large range. The baseline compiler is from `dd721b6`.
 
 | Range | Baseline BF commands | BF commands | Baseline BFC bytes | BFC bytes |
 | --- | ---: | ---: | ---: | ---: |
-| 4 MiB BSS | 782,963,040 | 7,011,240 | 123,883 | 12,341 |
-| 4 MiB RAM | 8,336,484,344 | 5,361,685 | 1,189,579 | 10,385 |
+| 4 MiB BSS | 782,963,040 | 7,496,748 | 123,883 | 11,982 |
+| 4 MiB RAM | 8,336,484,344 | 5,458,225 | 1,189,579 | 9,773 |
 
 After one warm-up, median stage2 generation and stage1 translation times
-over three runs were 0.980 and 12.943 ms for BSS, and 0.740 and 11.158 ms
-for RAM. Translating stage1 directly to BFC took 36.565 and 28.660 ms
+over three runs were 1.691 and 26.799 ms for BSS, and 1.314 and 22.667 ms
+for RAM. Translating stage1 directly to BFC took 65.991 and 50.176 ms
 respectively. This separate measurement includes translation, compression
 and file output. Sparse allocation reduces generated code, but execution
 still needs enough tape to reach the last word.
 
-### HTTPS on the same RV32 image
+### HTTPS with a fixed JIT
 
-Both compilers used the same 99,168-byte [HTTPS client](examples/linux_https.c)
-image, 8 KiB of RAM and a loopback server with an EC certificate. The
-baseline produced 1,341,965,791 BF commands and 2,075,942 BFC bytes. The
-current compiler produced 441,543,136 commands and 1,928,991 bytes.
+Each compiler translated the same linked [HTTPS client](examples/linux_https.c)
+within each certificate series. The RV32 image was 99,568 bytes for RSA and
+99,168 bytes for EC. Both used 8 KiB of RAM. The table gives medians of six
+interleaved RSA builds on logical CPUs 0, 2 and 8, from stage2 generation
+through writing the compressed BFC. C compilation and linking are excluded.
 
-Each series alternated the two builds in both orders on logical CPU 6
-with `--linux-syscalls --stats-json --jit`. Each entry is the median of
-eight cache hits. All runs verified the GET request, the complete 47-byte
-response and guest exit status zero.
+| Compiler | RSA build | RSA BF commands | RSA BFC bytes | EC BF commands | EC BFC bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `dd721b6` | 6.926 s | 1,342,161,949 | 2,077,025 | 1,341,965,791 | 2,075,942 |
+| `38c5d6c` | 3.739 s | 441,540,428 | 1,929,886 | 441,543,136 | 1,928,991 |
+| Current | 3.560 s | 421,410,158 | 1,894,469 | 421,258,499 | 1,893,562 |
 
-| Series | Baseline `run_seconds` | Current `run_seconds` | Baseline process CPU (s) | Current process CPU (s) |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 16.061 | 16.020 | 15.000 | 15.125 |
-| 2 | 14.887 | 15.066 | 14.438 | 14.672 |
+With the process restricted to CPUs 12 and 13, the corresponding
+medians were 10.998, 6.069 and 6.268 s. Both series show a large reduction
+against `dd721b6`. The smaller difference against `38c5d6c` changed direction.
 
-The median changed direction between series. In the second series,
-execution ranged from 14.557 to 15.899 s for the baseline and 14.349 to
-16.416 s for the current compiler. These samples establish the size
-reduction but cannot rule out a small runtime regression.
+The Windows x86-64 release runner from `c5e362c` used
+`--linux-syscalls --stats-json --jit` throughout. Each BFC had a separate
+native cache. After one cold run per file, the test alternated the four
+builds in both orders. RSA ran on logical CPU 4 and EC on CPU 6. The two
+series overlapped, with other tests on separate CPUs. Every run verified
+the TLS 1.2 certificate chain, the GET request, all 47 response bytes and
+guest exit status zero.
+
+The table shows median `run_seconds` across six RSA and twelve EC cache
+hits per build. These times cover guest execution. Some hits compiled
+additional regions. The control build differs from the current compiler only in
+how the [Linux dispatcher](stage2/linux_syscalls.py) checks two equality
+results. It tests all four byte lanes for a nonzero value. The current
+compiler tests the low byte because each result is either zero or one.
+
+| Compiler | RSA execution | EC execution | EC dispatched operations (billions) |
+| --- | ---: | ---: | ---: |
+| `dd721b6` | 12.992 s | 12.849 s | 21.885 |
+| `38c5d6c` | 13.686 s | 13.664 s | 21.789 |
+| Current with four-byte tests | 10.249 s | 12.428 s | 21.993 |
+| Current | 9.597 s | 12.266 s | 21.556 |
+
+Relative to `dd721b6`, median execution fell by 26.1% for RSA and 4.5%
+for EC in this series. The single-byte tests reduced the EC dispatch count
+by 1.98% and median execution by 1.3% compared with the four-byte
+tests. The single-byte build was faster in 10 of 12 paired EC rounds.
+Individual times overlapped, so the size of the effect can vary.
+
+Inspection of the RSA native caches found register reuse for the control
+byte in 75 of 75 forward WALK loops for `dd721b6`, 0 of 92 for `38c5d6c`
+and 83 of 83 for the current compiler. The [indexed access sequence](LOWERING.md)
+places the control transfer last, which lets the fixed JIT recognize it.
+The [current runner](stage0/bfr/README.md) recognizes more loop layouts.
+These timings use only the fixed runner.

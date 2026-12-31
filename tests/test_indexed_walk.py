@@ -9,6 +9,7 @@ memory, so it also covers bases beyond the runner's default tape limit.
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'stage1'))
 
+from bfcore import BF
 from bytebf import SLOT, WALK, bytes_of
 from ref_s1 import S1Error, run
 from s1_to_bf import LowerError, Translator
@@ -95,17 +97,37 @@ class IndexedWalkTest(unittest.TestCase):
             k1#0 >1 k1#0x1234abcd <1 F1@256 >1 z1 <1 f1@256 >1 .1
         ''', range(256, 260))
 
+    def test_forward_walk_transfer_order(self):
+        # The JIT can carry the control byte when its transfer comes last.
+        # Use a four-byte stride to isolate one counter and one payload.
+        translator = Translator()
+        translator._walk([0, 1], 4, mark=2, payload=(3,))
+        expected = BF()
+        expected.loop(0).dec(0).inc(6)
+        expected.move_val(1, 5).move_val(3, 7).move_val(0, 4).endloop(4)
+        self.assertEqual(translator.b.code(), expected.code())
+
+    def test_bank_rewind(self):
+        # Stores have plain backward loops. The bank adjustment must
+        # rewind before the high byte, and only for nonzero step counts.
+        for gap in (256, 257, 65535):
+            code = Translator().run(f'>1#58 F1@{58 + gap}')
+            rewinds = re.findall(r'\[-(<+)\]', code)
+            strides = [256, 16, 1] if gap == 256 else [257, 256, 16, 1]
+            self.assertEqual([len(move) for move in rewinds], [s * SLOT for s in strides])
+
     def test_constant_leg_and_full_high_byte(self):
-        # At pointer 13 the first two banks are exactly 256 and 257
-        # slots away. The last two straddle the batched-walk cutoff.
-        for base in (269, 270, 9587, 65548, 65549):
+        # From MEM_INDEX (58), cover distances 256/257 and 65535/65536,
+        # plus two intermediate banks. At gap and index 0xffff the bank
+        # and high byte counters both reach 255. Repeat with a zero index.
+        for base in (314, 315, 2304, 9587, 65593, 65594):
             with self.subTest(base=base):
                 self.compare(f'''
-                    >2#13 k2#0x7fffffff >2 k2#0x12345678 <2 F2@{base}
+                    >2#58 k2#0x7fffffff >2 k2#0x12345678 <2 F2@{base}
                     k2#0 >2 k2#0x87654321 <2 F2@{base}
                     k2#0xffff f2@{base} >2 .2 <2
                     k2#0 f2@{base} >2 .2
-                ''', (13, 14, base, base + 65535))
+                ''', (58, 59, base, base + 65535))
 
     def test_sparse_data_runs_and_rewind(self):
         # Cross a 4 MiB guest gap, overwrite one word and visit another

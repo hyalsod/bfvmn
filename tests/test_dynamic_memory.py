@@ -1,9 +1,13 @@
-"""Compare mapped memory accesses across RV32, stage1 and Brainfuck."""
+"""Compare mapped memory accesses across RV32, stage1 and Brainfuck.
+
+Set BFR to select a specific runner. Each BF program runs without a cache.
+"""
+import os
+import random
 import subprocess
 import sys
 import tempfile
 import unittest
-import random
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,8 +20,27 @@ from rv32i_sim import RV32Sim
 from rv32i_to_s1 import RV32Compiler, LowerError
 from s1_to_bf import translate
 
+BFR = Path(os.environ.get('BFR', ROOT / 'build' / 'bfr.exe'))
+
 
 class DynamicMemoryTest(unittest.TestCase):
+    def check_bf(self, comp, source_s1, tape):
+        with tempfile.NamedTemporaryFile(suffix='.bf', delete=False) as stream:
+            program = Path(stream.name)
+            self.addCleanup(program.unlink, missing_ok=True)
+            stream.write(translate(source_s1).encode('ascii'))
+        dump = program.with_suffix('.bin')
+        self.addCleanup(dump.unlink, missing_ok=True)
+        subprocess.run([BFR, '--quiet', '--no-cache', '--dump-tape', dump,
+                        '--max-steps', '1000000000000', program],
+                       check=True, timeout=180)
+        data = dump.read_bytes()
+        for cell in [*range(32), *comp.memory_cells.values()]:
+            pos = bytes_of(cell, 0)[0]
+            actual = int.from_bytes(data[pos:pos + 4], 'little')
+            self.assertEqual(actual, tape[cell] if cell < len(tape) else 0,
+                             f'stage1 cell {cell}')
+
     def compare(self, source, *, base=0, ram_bytes=256, brainfuck=False):
         asm = assemble(source, base=base)
         comp = RV32Compiler(asm.image, asm.symbols, asm.entry_addr,
@@ -34,19 +57,7 @@ class DynamicMemoryTest(unittest.TestCase):
             self.assertEqual(actual & comp.write_masks[addr],
                              sim.ld32(addr) & comp.write_masks[addr], hex(addr))
         if brainfuck:
-            with tempfile.TemporaryDirectory() as td:
-                path = Path(td)
-                program, dump = path / 'program.bf', path / 'tape.bin'
-                program.write_text(translate(source_s1), encoding='ascii')
-                subprocess.run([str(ROOT / 'build/bfr.exe'), '--quiet',
-                                '--dump-tape', str(dump), '--max-steps',
-                                '1000000000000', str(program)], check=True, timeout=180)
-                data = dump.read_bytes()
-                for cell in [*range(32), *comp.memory_cells.values()]:
-                    pos = bytes_of(cell, 0)[0]
-                    actual = int.from_bytes(data[pos:pos + 4], 'little')
-                    self.assertEqual(actual, tape[cell] if cell < len(tape) else 0,
-                                     f'stage1 cell {cell}')
+            self.check_bf(comp, source_s1, tape)
         return comp
 
     def test_globals_and_cross_word_accesses(self):
@@ -104,6 +115,123 @@ main:
 ptr: .word data
 data: .word 0x12345678, 0x9abcdef0
 ''', ram_bytes=128, brainfuck=True)
+
+    def test_dynamic_byte_only_service(self):
+        # Only byte accesses reach the services. The pointer load is static.
+        self.compare('''
+.text
+main:
+    la t0, ptr
+    lw t0, 0(t0)
+    li t1, 0x1234ff80
+    sb t1, 3(t0)
+    lb a0, 3(t0)
+    lbu a1, 3(t0)
+    sb a0, 4(t0)
+    lbu a2, 4(t0)
+    ret
+.data
+.balign 4
+ptr: .word data
+data: .word 0x11223344, 0x55667788
+''', ram_bytes=128, brainfuck=True)
+
+    def test_dynamic_halfword_lanes(self):
+        # Loading the pointer keeps every subsequent address dynamic.
+        # Use disjoint words so the memory comparison catches clobbered
+        # neighbors even if a load and a store make the same lane error.
+        comp = self.compare('''
+.text
+main:
+    la t0, ptr
+    lw t0, 0(t0)
+    li t1, 0xdead8000
+    sh t1, 0(t0)
+    lh a0, 0(t0)
+    lhu a1, 0(t0)
+    li t1, 0xbeeffe03
+    sh t1, 5(t0)
+    lhu a2, 5(t0)
+    lh a3, 5(t0)
+    lw s0, 4(t0)
+    li t1, 0x12347fff
+    sh t1, 10(t0)
+    lh a4, 10(t0)
+    lhu a5, 10(t0)
+    lb s1, 10(t0)
+    li t1, 0x12348001
+    sh t1, 15(t0)
+    lh a6, 15(t0)
+    lhu a7, 15(t0)
+    lbu s2, 16(t0)
+    sb t1, 11(t0)
+    lhu s3, 10(t0)
+    sw t1, 4(t0)
+    lh s4, 5(t0)
+    ret
+.data
+.balign 4
+ptr: .word data
+data: .word 0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00, 0x87654321
+''', ram_bytes=128, brainfuck=True)
+        self.assertIn('mem:load', comp.line_owners)
+        self.assertIn('mem:store', comp.line_owners)
+
+    def test_dynamic_unaligned_word_tails(self):
+        # After the first two byte stores, the remaining halfword starts
+        # at lane 3, 0 or 1. Only the last two tails fit in one word.
+        self.compare('''
+.text
+main:
+    la t0, ptr
+    lw t0, 0(t0)
+    li t1, 0x89abcdef
+    sh t1, 6(t0)
+    sw t1, 1(t0)
+    lw a0, 1(t0)
+    sw t1, 10(t0)
+    lw a1, 10(t0)
+    sw t1, 19(t0)
+    lw a2, 19(t0)
+    ret
+.data
+.balign 4
+ptr: .word data
+data: .word 0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00, 0x87654321, 0x76543210
+''', ram_bytes=128, brainfuck=True)
+
+    def test_dynamic_halfword_partial_word(self):
+        # The simulator has flat writable memory. Check guest mapping
+        # permissions explicitly for a word containing ROM, RAM and a hole.
+        asm = assemble('''
+.text
+main:
+    la t0, ptr
+    lw t0, 0(t0)
+    li t1, 0xabcdef80
+    sh t1, 0(t0)
+    lh a0, 0(t0)
+    lhu a1, 0(t0)
+    sh t1, 2(t0)
+    lh a2, 2(t0)
+    lw a3, 0(t0)
+    ret
+.section .rodata
+.balign 4
+ptr: .word literal
+literal: .byte 0x41
+.data
+data: .byte 0x22, 0x33
+''')
+        comp = RV32Compiler(asm.image, asm.symbols, asm.entry_addr,
+                            sections=asm.symbol_json['sections'])
+        addr = asm.symbols['literal']['addr']
+        self.assertEqual(comp.write_masks[addr], 0x00ffff00)
+        self.assertEqual(comp.read_masks[addr], 0x00ffffff)
+        source = comp.gen()
+        tape = run(source, limit=20_000_000).tapes[0]
+        self.assertEqual(tape[10:14], [0xffffef41, 0xef41, 0x80, 0x0080ef41])
+        self.check_bf(comp, source, tape)
 
     def test_ram_relocation_and_size(self):
         comp = self.compare('''

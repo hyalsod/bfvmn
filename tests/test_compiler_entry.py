@@ -200,6 +200,24 @@ _start:
         self.assertGreaterEqual(init_cell, 65536)
         self.assertLessEqual(init_cell + init_words, 1 << 24)
 
+        # Fill every argv slot in the high bank. Empty arguments put their
+        # terminators in the same word as bytes from other arguments.
+        args = [b"a", b"", b"\x80bc"] + [b"x"] * (compiler.INIT_MAX_ARGC - 3)
+        reply = b"BFI1" + len(args).to_bytes(4, "little")
+        reply += b"".join(len(arg).to_bytes(4, "little") + arg for arg in args)
+        tape = run(compiler.gen(), reply, limit=5_000_000).tapes[0]
+        stack = compiler.memory_cells[compiler.sp_init]
+        strings = compiler.memory_cells[compiler.init_arg_base]
+        expected = [len(args)]
+        data = bytearray()
+        for arg in args:
+            expected.append(compiler.init_arg_base + len(data))
+            data.extend(arg + b"\0")
+        expected.extend([0, 0])  # argv[argc] and envp[0]
+        self.assertEqual(tape[stack:strings], expected)
+        for i in range(0, len(data), 4):
+            self.assertEqual(tape[strings + i // 4], int.from_bytes(data[i:i + 4], "little"))
+
     def test_cli_forwards_guest_arguments_to_bfr(self):
         src = ROOT / "demo.c"
         out = ROOT / "build" / "test_compiler_guest_args.bfc"
