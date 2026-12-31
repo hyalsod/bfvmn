@@ -118,7 +118,7 @@ To boot through shutdown, reuse `dir` and the compiled program above.
 The script runs `exec poweroff -f` at the first ash prompt.
 
 ```bash
-"${BFR:-build/bfr}" --linux-syscalls --jit --stats-json --max-tape 536870912 \
+"${BFR:-build/bfr}" --linux-syscalls --word --stats-json --max-tape 536870912 \
   "$dir/spike-linux.bfc" -- "$dir/vmlinux.sim.bin" "$dir/virt16m.dtb" \
   --disk "$dir/rootfs.ext2" --input examples/linux_kernel/scripts/test/poweroff.input \
   --progress-steps 1000000 --max-steps 0
@@ -127,7 +127,29 @@ The script runs `exec poweroff -f` at the first ash prompt.
 Check for `reason=power down code=00005555 mmio=00100000`. Divide the
 stopped instruction count by the seconds from `spike: starting guest` to
 `spike: stopped` for guest throughput. Record startup separately. The
-runner's `steps_per_second` counts Brainfuck operations.
+runner reports `steps_per_second: null` on the word backend. Check for
+`"backend":"word"` and a positive `jit_code_bytes` for native word execution.
+Use `--jit` for a comparison that counts BF steps.
+
+### Verify guest throughput
+
+On x86-64, build `bfr` with `python stage0/build.py` and reuse the native
+executable, BFC and ext2 images above. Run from the repository root.
+
+```bash
+python tests/bench_spike.py /tmp/spike_rv32sim_host "$dir/spike-linux.bfc" "$dir" \
+  --steps 3000000 --progress 100000
+python tests/bench_spike.py /tmp/spike_rv32sim_host "$dir/spike-linux.bfc" "$dir" \
+  --repeat 3
+```
+
+The first command checks demand paging. The second runs through poweroff
+three times. Each command runs the native reference once outside the timed
+interval. The [script](../../../tests/bench_spike.py) checks progress lines,
+UART bytes after removing carriage returns, the stop report and guest exit.
+It prints one JSON record per successful run. `--backend jit` selects JIT
+instead of the default `word`. Both require native code in this benchmark.
+See the [measurements](../../../FINDINGS.md) for timing details.
 
 ## Exit protocol
 

@@ -1,10 +1,11 @@
 //! Entry point for the `bfr` Brainfuck runner.
 //!
-//! Flow: parse CLI (`cli.rs`) -> load `.bf`/`.bfc` (`loader.rs`, `parse.rs`) ->
-//! fold and optimize into `Program` (`optimizer.rs`) -> consult/update
-//! `.bfr_cache` (`cache.rs`) -> execute with the interpreter (`interp.rs`),
-//! JIT/AOT (`jit.rs`) or the heatmap trace backend (`heat.rs`) -> print
-//! statistics (`stats.rs`). Linux syscall transport lives in `syscall*.rs`.
+//! The interpreter and JIT/AOT use an optimized Program, loaded from
+//! cache or built from the folded BF stream. Heatmaps and the optional
+//! word backend need that stream before optimization and bypass the cache.
+//! All paths share the same I/O setup, Linux syscall transport and exit
+//! handling. A word plan must match in full before opening any user files
+//! for output, so fallback can never repeat an I/O operation.
 //! See `README.md` for options, cache format, heatmaps and exit codes.
 
 mod cache;
@@ -21,6 +22,7 @@ mod stats;
 mod syscall;
 mod syscall_impl;
 mod tape;
+mod word;
 
 use cli::Backend;
 use heat::{run_trace, Heat};
@@ -90,6 +92,36 @@ fn write_cache_paths(
     }
 }
 
+/// Open program I/O once the backend is selected. The small initial byte
+/// tape is unused by word plans, which never allow a raw tape dump.
+fn open_runtime(cfg: &cli::Config) -> (Tape, OutBuf, InBuf, Option<LinuxIo>) {
+    let tape = Tape::new(cfg.max_tape, cfg.allow_negative);
+    let out = match OutBuf::new(cfg.output_path.as_deref()) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("[bfr] error: cannot open output: {e}");
+            exit(1);
+        }
+    };
+    let input = match InBuf::new(cfg.input_path.as_deref(), !cfg.linux_syscalls) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("[bfr] error: cannot open input: {e}");
+            exit(1);
+        }
+    };
+    let sys = if cfg.linux_syscalls {
+        Some(LinuxIo::with_args(
+            cfg.trace_syscalls,
+            &cfg.prog_path,
+            &cfg.guest_args,
+        ))
+    } else {
+        None
+    };
+    (tape, out, input, sys)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = cli::parse_args(&args);
@@ -114,30 +146,7 @@ fn main() {
             );
             return;
         }
-        let mut tape = Tape::new(cfg.max_tape, cfg.allow_negative);
-        let mut out = match OutBuf::new(cfg.output_path.as_deref()) {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("[bfr] error: cannot open output: {e}");
-                exit(1);
-            }
-        };
-        let mut input = match InBuf::new(cfg.input_path.as_deref(), !cfg.linux_syscalls) {
-            Ok(i) => i,
-            Err(e) => {
-                eprintln!("[bfr] error: cannot open input: {e}");
-                exit(1);
-            }
-        };
-        let mut sys = if cfg.linux_syscalls {
-            Some(LinuxIo::with_args(
-                cfg.trace_syscalls,
-                &cfg.prog_path,
-                &cfg.guest_args,
-            ))
-        } else {
-            None
-        };
+        let (mut tape, mut out, mut input, mut sys) = open_runtime(&cfg);
         let mut heat = Heat::new(
             cfg.heat_code.is_some() || cfg.heat_region_map.is_some(),
             cfg.heat_mem.is_some(),
@@ -168,7 +177,9 @@ fn main() {
     }
 
     let mut cache_hash: Option<[u64; 3]> = None;
-    let cache_ok = cfg.optimize && cfg.fold && !cfg.no_cache;
+    // Word matching requires the original folded operations, before
+    // ordinary optimization or a cache hit has erased their structure.
+    let cache_ok = cfg.optimize && cfg.fold && !cfg.no_cache && cfg.backend != Backend::Word;
     let use_native = jit::enabled(&cfg);
     let mut cache_paths: Vec<PathBuf> = Vec::new();
     let mut native_from_cache: Vec<u8> = Vec::new();
@@ -250,37 +261,26 @@ fn main() {
         load_seconds = loaded.load_seconds;
         parse_seconds = loaded.parse_seconds;
         let t_opt = Instant::now();
+        if cfg.backend == Backend::Word {
+            if let Some(plan) = word::Plan::compile(&loaded.ops, &cfg) {
+                drop(loaded.ops);
+                let opt = t_opt.elapsed().as_secs_f64();
+                let (mut tape, mut out, mut input, mut sys) = open_runtime(&cfg);
+                let mut stats = plan.run(&loaded.info, &mut out, &mut input, &mut sys);
+                finish(&cfg, &mut stats, load_seconds, parse_seconds, opt, t_all,
+                       &mut tape, &mut out, &mut input, &mut sys);
+            }
+            if !cfg.quiet {
+                eprintln!("[bfr] word: falling back to interpreter");
+            }
+        }
         prog = build_program(loaded.ops, loaded.info, cfg.optimize, !cfg.quiet);
         opt_seconds = t_opt.elapsed().as_secs_f64();
     }
 
-    let mut tape = Tape::new(cfg.max_tape, cfg.allow_negative);
-    let mut out = match OutBuf::new(cfg.output_path.as_deref()) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("[bfr] error: cannot open output: {e}");
-            exit(1);
-        }
-    };
-    let mut input = match InBuf::new(cfg.input_path.as_deref(), !cfg.linux_syscalls) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("[bfr] error: cannot open input: {e}");
-            exit(1);
-        }
-    };
-    let mut sys = if cfg.linux_syscalls {
-        Some(LinuxIo::with_args(
-            cfg.trace_syscalls,
-            &cfg.prog_path,
-            &cfg.guest_args,
-        ))
-    } else {
-        None
-    };
-
+    let (mut tape, mut out, mut input, mut sys) = open_runtime(&cfg);
     let mut stats: RunStats = match cfg.backend {
-        Backend::Interp | Backend::Auto => {
+        Backend::Interp | Backend::Auto | Backend::Word => {
             run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys, None)
         }
         Backend::Jit => {

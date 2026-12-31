@@ -1,7 +1,7 @@
 //! Command-line options and validation.
 //!
 //! `parse` turns argv into `Config`; backend aliases (`--interp`, `--jit`,
-//! `--fast`, `--aot`, `--backend ...`) are normalised to `Backend`.
+//! `--word`, `--fast`, `--aot`, `--backend ...`) are normalised to `Backend`.
 //! `--no-fold` also disables optimizer passes, matching the README.
 
 use std::path::PathBuf;
@@ -13,6 +13,7 @@ pub const MAX_GUEST_ARG_BYTES: usize = 4096;
 pub enum Backend {
     Auto,
     Interp,
+    Word,
     Jit,
     Aot,
 }
@@ -98,7 +99,8 @@ Options:\n\
       --no-fold           disable run-length folding\n\
       --no-opt            skip optimizer passes (default: optimize)\n\
       --no-cache          do not read or write .bfr_cache\n\
-      --backend NAME      interp | jit | aot | auto (default auto)\n\
+      --backend NAME      interp | word | jit | aot | auto (default auto)\n\
+      --word              fuse recognized BF word operations without BF step counts\n\
       --interp            use the optimizing interpreter\n\
       --jit, --fast       use the runtime hot-region x86-64 JIT backend\n\
       --aot               use the AOT backend (build/load native .bfr_cache)\n\
@@ -216,6 +218,11 @@ pub fn parse_args(args: &[String]) -> Config {
             i += 1;
             continue;
         }
+        if arg == "--word" {
+            cfg.backend = Backend::Word;
+            i += 1;
+            continue;
+        }
         if arg == "--interp" {
             cfg.backend = Backend::Interp;
             i += 1;
@@ -259,6 +266,7 @@ pub fn parse_args(args: &[String]) -> Config {
         if let Some(v) = opt_value(arg, "--backend", args, &mut i) {
             cfg.backend = match v.as_str() {
                 "auto" => Backend::Auto,
+                "word" => Backend::Word,
                 "interp" | "interpreter" => Backend::Interp,
                 "jit" => Backend::Jit,
                 "aot" => Backend::Aot,

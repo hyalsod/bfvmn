@@ -1,6 +1,6 @@
-# Performance measurements
-
 [简体中文](FINDINGS.zh.md)
+
+# Performance measurements
 
 This document records measured numbers for the current build and explains what
 they mean. All numbers come from `build/bfr.exe` in this repository with the
@@ -200,3 +200,50 @@ and 83 of 83 for the current compiler. The [indexed access sequence](LOWERING.md
 places the control transfer last, which lets the fixed JIT recognize it.
 The [current runner](stage0/bfr/README.md) recognizes more loop layouts.
 These timings use only the fixed runner.
+
+## 5. Spike running Linux on bfr
+
+The [benchmark](tests/bench_spike.py) times the same RV32IM simulator BFC
+on Windows x86-64 with an Intel Core i5-12500H, a release build of `bfr`,
+xPack RISC-V GCC 15.2.0 and the ext2 images from the
+[Linux example](examples/linux_kernel/README.md). The BFC was 1,220,656
+bytes. The SHA-256 prefixes of the kernel, DTB and root disk were
+`93c93dfee0bc`, `2e4ca519a732` and `1981015e22f0` respectively.
+
+After preparing the images, run these commands from the repository root
+with host GCC available. The first JIT run populates the cache. Word
+execution parses and matches the program on every run.
+
+```powershell
+$dir = "examples/linux_kernel/build"
+$out = "build/spike-word-check"
+New-Item -ItemType Directory -Force $out | Out-Null
+python stage0/build.py
+gcc -O2 -Wall -Wextra -DSPIKE_HOST examples/linux_kernel/sim/spike_rv32sim.c -o "$out/host.exe"
+python compiler.py examples/linux_kernel/sim/spike_rv32sim.c --arch rv32im --linux-syscalls --ram-bytes 4096 -o "$out/spike-linux.bfc"
+python tests/bench_spike.py "$out/host.exe" "$out/spike-linux.bfc" $dir --backend jit --steps 3000000 --progress 100000
+python tests/bench_spike.py "$out/host.exe" "$out/spike-linux.bfc" $dir --backend jit --steps 3000000 --progress 100000
+python tests/bench_spike.py "$out/host.exe" "$out/spike-linux.bfc" $dir --steps 3000000 --progress 100000 --repeat 3
+python tests/bench_spike.py "$out/host.exe" "$out/spike-linux.bfc" $dir --repeat 3
+```
+
+`guest_ips` divides the simulated instruction count by the time between
+the start and stop reports. Startup includes process creation, loading and
+translation. Wall time runs through process exit. The native reference is
+outside all three intervals. Each word column shows the median of three
+runs. The warm JIT row is one run. Other tests ran concurrently, so these
+figures depend on host load.
+
+| Backend and stop | Guest instructions | Startup (s) | Guest (s) | Wall (s) | Guest instructions/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warm JIT, limit | 3,000,000 | 0.175 | 38.646 | 38.842 | 77,628 |
+| Word, limit | 3,000,000 | 5.634 | 1.898 | 7.537 | 1,580,331 |
+| Word, poweroff | 52,126,798 | 6.353 | 26.120 | 32.479 | 1,995,656 |
+
+The limited runs fetched pages on demand. Both backends matched 30 native
+checkpoints and 2,146 UART bytes. The full runs preloaded the images,
+matched all 52 checkpoints and 3,541 UART bytes, and stopped with
+`reason=power down code=00005555 mmio=00100000`. Each checkpoint includes
+the step count, PC, privilege level and timer. UART comparisons remove
+carriage returns. Full-run guest rates ranged from 1,598,559 to 2,073,423
+instructions/s. Image contents affect the instruction count and output.

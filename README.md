@@ -1,6 +1,6 @@
-# bfvmn — C to Brainfuck compiler chain
-
 [简体中文](README.zh.md)
+
+# bfvmn — C to Brainfuck compiler chain
 
 `bfvmn` compiles C into standard Brainfuck through four stages. The C front end
 is a real RISC-V GCC; everything after the assembly file is implemented in this
@@ -77,7 +77,7 @@ The native Spike simulator in `examples/linux_kernel/` boots a single-hart RV32I
     │  stage1/s1_to_bf.py               stage1 → stage0 polyfill
     ▼
   standard Brainfuck
-    │  stage0/bfr                       optimizing interpreter / JIT / AOT
+    │  stage0/bfr                       optimizing interpreter / word / JIT / AOT
     ▼
   execution
 ```
@@ -91,7 +91,7 @@ The native Spike simulator in `examples/linux_kernel/` boots a single-hart RV32I
   16-bit or 24-bit offset computed at runtime.
 - **stage0** is standard 8-bit Brainfuck. `s1_to_bf.py` translates stage1
   operations into BF and can combine adjacent operations. `bfr` runs it with
-  run-length folding, optimization, JIT/AOT compilation and heatmap support.
+  run-length folding, word operations, JIT/AOT compilation and heatmap support.
 
 The detailed design is in [DESIGN.md](DESIGN.md), the 32-bit representation in
 [REPRESENTATION.md](REPRESENTATION.md), and the polyfill layout in
@@ -109,7 +109,7 @@ examples/                    md5.c, vm_stdio.h, linux_syscall.h, Linux syscall a
 examples/linux_kernel/       Sv32 Linux 6.12, ext2/ext4 root disk, BusyBox, and RV32 Spike simulator
 
 stage0/                      standard Brainfuck (8-bit cells, the only real execution layer)
-  bfr/                       Rust implementation: optimizing interpreter, x86-64 JIT, AOT cache,
+  bfr/                       Rust implementation: optimizing interpreter, word backend, x86-64 JIT, AOT cache,
                              heatmaps, Linux syscall transport
   bfc.py                     .bfc encoder and Python decoder
   build.py                   builds build/bfr.exe (and bfr on Unix)
@@ -219,12 +219,15 @@ optimizer passes; `--no-cache` disables `.bfr_cache` reads and writes.
 Backends:
 
 - `--interp` / `--backend interp`: optimizing interpreter (default).
+- `--word` / `--backend word` recognizes 32-bit operations in folded BF and
+  skips the cache. It can accelerate [Spike](examples/linux_kernel/docs/SPIKE.md)
+  when raw BF step counts are unnecessary. See the [measurements](FINDINGS.md).
 - `--jit` / `--fast` / `--backend jit` counts dispatches in 256-operation
   windows and compiles hot windows to x86-64 code during execution.
 - `--aot` / `--backend aot` compiles the program before execution. For large
   programs it selects regions and runs the remaining code in the interpreter.
 
-Both native backends use the interpreter when `--max-steps` is nonzero.
+Word, JIT and AOT use the interpreter when `--max-steps` is nonzero.
 
 The `.bfr_cache` file stores the optimized IR and optional native code with LZ4
 block compression, keyed by the source content hash and fold/optimize flags.

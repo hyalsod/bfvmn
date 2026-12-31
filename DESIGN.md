@@ -227,7 +227,7 @@ after the argument vector occupy untouched words.
 ## 6. Files
 
 ```
-stage0/bfr/                  stage0 native executor (optimizing interpreter, JIT/AOT, heatmaps, syscalls)
+stage0/bfr/                  stage0 executor (optimizing interpreter, word backend, JIT/AOT, heatmaps, syscalls)
 stage1/SPEC.md               stage1 language specification (authoritative)
 stage1/ref_s1.py             Python reference interpreter for stage1
 stage1/s1_to_bf.py           stage1 → stage0 polyfill

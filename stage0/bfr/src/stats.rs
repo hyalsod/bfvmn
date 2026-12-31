@@ -128,18 +128,20 @@ impl RunStats {
     }
 
     pub fn print_json<W: Write>(&self, w: &mut W) {
+        // The compact word array has no raw BF pointer trace or step count.
+        let metric = |value: String| if self.backend == "word" { "null".into() } else { value };
         let _ = writeln!(
             w,
-            "{{\"steps\":{},\"dispatched_ops\":{},\"program_ops\":{},\"program_commands\":{},\"program_bytes\":{},\"min_addr\":{},\"max_addr\":{},\"tape_span\":{},\"tape_capacity\":{},\"output_bytes\":{},\"snapshots\":{},\"pixel_frames\":{},\"jit_chunks\":{},\"jit_code_bytes\":{},\"jit_entries\":{},\"load_seconds\":{:.6},\"parse_seconds\":{:.6},\"run_seconds\":{:.6},\"wall_seconds\":{:.6},\"steps_per_second\":{:.0},\"stop\":\"{}\",\"optimized_ops\":{},\"max_depth\":{},\"opt_seconds\":{:.6},\"backend\":\"{}\",\"guest_exited\":{},\"guest_status\":{}}}",
-            self.steps,
+            "{{\"steps\":{},\"dispatched_ops\":{},\"program_ops\":{},\"program_commands\":{},\"program_bytes\":{},\"min_addr\":{},\"max_addr\":{},\"tape_span\":{},\"tape_capacity\":{},\"output_bytes\":{},\"snapshots\":{},\"pixel_frames\":{},\"jit_chunks\":{},\"jit_code_bytes\":{},\"jit_entries\":{},\"load_seconds\":{:.6},\"parse_seconds\":{:.6},\"run_seconds\":{:.6},\"wall_seconds\":{:.6},\"steps_per_second\":{},\"stop\":\"{}\",\"optimized_ops\":{},\"max_depth\":{},\"opt_seconds\":{:.6},\"backend\":\"{}\",\"guest_exited\":{},\"guest_status\":{}}}",
+            metric(self.steps.to_string()),
             self.dispatched,
             self.program_ops,
             self.program_cmds,
             self.program_bytes,
-            self.min_addr,
-            self.max_addr,
-            self.tape_span(),
-            self.tape_cap,
+            metric(self.min_addr.to_string()),
+            metric(self.max_addr.to_string()),
+            metric(self.tape_span().to_string()),
+            metric(self.tape_cap.to_string()),
             self.output_bytes,
             self.snapshots,
             self.pixel_frames,
@@ -150,7 +152,7 @@ impl RunStats {
             self.parse_seconds,
             self.run_seconds,
             self.total_seconds,
-            self.speed_ratio(),
+            metric(format!("{:.0}", self.speed_ratio())),
             self.stop.as_str(),
             self.optimized_ops,
             self.max_depth,
@@ -170,19 +172,23 @@ impl RunStats {
             self.program_ops,
             if self.folded { "folded" } else { "no-fold" }
         );
-        let _ = writeln!(
-            w,
-            "[bfr] executed  : {} ops dispatched, {} steps",
-            self.dispatched, self.steps
-        );
-        let _ = writeln!(
-            w,
-            "[bfr] tape      : min={} max={} span={} cap={}",
-            self.min_addr,
-            self.max_addr,
-            self.tape_span(),
-            self.tape_cap
-        );
+        if self.backend == "word" {
+            let _ = writeln!(w, "[bfr] executed  : {} word ops dispatched", self.dispatched);
+        } else {
+            let _ = writeln!(
+                w,
+                "[bfr] executed  : {} ops dispatched, {} steps",
+                self.dispatched, self.steps
+            );
+            let _ = writeln!(
+                w,
+                "[bfr] tape      : min={} max={} span={} cap={}",
+                self.min_addr,
+                self.max_addr,
+                self.tape_span(),
+                self.tape_cap
+            );
+        }
         let _ = writeln!(w, "[bfr] output    : {} bytes", self.output_bytes);
         let _ = writeln!(
             w,
@@ -216,7 +222,9 @@ impl RunStats {
                 self.total_seconds
             );
         }
-        let _ = writeln!(w, "[bfr] speed     : {}", Self::fmt_rate(self.speed_ratio()));
+        if self.backend != "word" {
+            let _ = writeln!(w, "[bfr] speed     : {}", Self::fmt_rate(self.speed_ratio()));
+        }
         if self.stop != StopReason::Normal {
             let _ = writeln!(w, "[bfr] stop      : {}", self.stop.as_str());
         }

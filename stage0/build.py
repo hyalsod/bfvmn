@@ -2,15 +2,15 @@
 # -*- coding: utf-8 -*-
 """Sole entry point for building bfr.
 
-bfr is the Rust project under stage0/bfr (optimizing interpreter, x86-64 JIT
-and AOT cache backends). Its build.rs compiles the bundled 7-Zip LZMA decoder
+bfr is the Rust project under stage0/bfr. Cargo uses this Python interpreter
+to derive word patterns from the stage1 macros and builds the 7-Zip LZMA decoder
 (stage0/lzma/LzmaDec.c) and links it into the binary, so this script is the
 only place that needs to know how to build the runner; tests, compiler.py and
 manual runs all use the resulting `build/bfr.exe` (or `build/bfr` on Unix).
 
 The script runs `cargo build --release` (or debug for `-O0`), copies the
 artifact to build/ by default, and supports an explicit output path. It also
-rebuilds when the source tree or LZMA sources changed.
+rebuilds when the runner, stage1 macros or LZMA sources change.
 
 Usage:
     python stage0/build.py                 # build to build/bfr.exe
@@ -49,6 +49,8 @@ def _source_files() -> list[Path]:
     deps = [BFR_DIR / "Cargo.toml", BFR_DIR / "Cargo.lock", BFR_DIR / "build.rs"]
     deps += list((BFR_DIR / "src").rglob("*"))
     deps += list((HERE / "lzma").glob("*"))
+    deps += [BFR_DIR / "word_patterns.py"]
+    deps += list((ROOT / "stage1").glob("*.py"))
     return [p for p in deps if p.is_file()]
 
 
@@ -62,7 +64,8 @@ def needs_rebuild(out: Path = DEFAULT_OUT, opt: str = DEFAULT_OPT) -> bool:
 
 def build(out: Path = DEFAULT_OUT, opt: str = DEFAULT_OPT, *, stdout=None) -> Path:
     """Run cargo build and return the artifact path; raises CalledProcessError on failure."""
-    subprocess.run(_cargo_argv(opt), cwd=BFR_DIR, check=True, stdout=stdout)
+    subprocess.run(_cargo_argv(opt), cwd=BFR_DIR, check=True, stdout=stdout,
+                   env={**os.environ, "BFR_PYTHON": sys.executable})
     exe = "bfr.exe" if os.name == "nt" else "bfr"
     built = BFR_DIR / "target" / _profile(opt) / exe
     out = Path(out)

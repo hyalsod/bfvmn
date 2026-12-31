@@ -192,7 +192,7 @@ Linux 启动参数区初始为零。`argc` 和每个对齐的 `argv` 指针各�
 ## 6. 文件清单
 
 ```
-stage0/bfr/                  stage0 原生执行器（优化解释器、JIT/AOT、热力图、系统调用）
+stage0/bfr/                  stage0 执行器（优化解释器、字操作后端、JIT/AOT、热力图、系统调用）
 stage1/SPEC.md               stage1 语言规范（权威）
 stage1/ref_s1.py             stage1 Python 参考解释器
 stage1/s1_to_bf.py           stage1 → stage0 polyfill

@@ -1,6 +1,6 @@
-# bfvmn —— C 到 Brainfuck 编译链
-
 [English](README.md)
+
+# bfvmn —— C 到 Brainfuck 编译链
 
 `bfvmn` 通过四个 stage 把 C 编译成标准 Brainfuck。C 前端使用真实的 RISC-V GCC，
 汇编文件之后的部分都由本仓库实现。每一级都能单独运行和测试，因此同一个程序可以
@@ -70,7 +70,7 @@ BF 指令。在 Windows x86-64 上，从 C 重建并使用冷缓存时，完整�
     │  stage1/s1_to_bf.py               stage1 → stage0 polyfill
     ▼
   标准 Brainfuck
-    │  stage0/bfr                       优化解释器 / JIT / AOT
+    │  stage0/bfr                       优化解释器 / 字操作 / JIT / AOT
     ▼
   执行
 ```
@@ -81,7 +81,7 @@ BF 指令。在 Windows x86-64 上，从 C 重建并使用冷缓存时，完整�
 - **stage1** 把 Brainfuck 扩展为三条磁带，每个字为 32 位。寄存器和临时值使用
   固定地址，间接读写使用运行时计算的 16 位或 24 位偏移。
 - **stage0** 是标准 8 位 Brainfuck。`s1_to_bf.py` 把 stage1 操作翻译成 BF，
-  并可合并相邻操作。`bfr` 执行生成的程序，支持游程折叠、优化、JIT/AOT 编译和热力图。
+  并可合并相邻操作。`bfr` 执行生成的程序，支持游程折叠、字操作、JIT/AOT 编译和热力图。
 
 完整设计见 [DESIGN.zh.md](DESIGN.zh.md)，32 位表示见
 [REPRESENTATION.zh.md](REPRESENTATION.zh.md)，polyfill 布局见
@@ -99,7 +99,7 @@ examples/                    md5.c、vm_stdio.h、linux_syscall.h、Linux 系统
 examples/linux_kernel/       Sv32 Linux 6.12、ext2/ext4 根文件系统、BusyBox 与 RV32 Spike 模拟器
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
-  bfr/                       Rust 实现：优化解释器、x86-64 JIT、AOT 缓存、热力图、Linux 系统调用传输
+  bfr/                       Rust 实现：优化解释器、字操作后端、x86-64 JIT、AOT 缓存、热力图、Linux 系统调用传输
   bfc.py                     .bfc 编码器与 Python 解码器
   build.py                   构建 build/bfr.exe（Unix 上为 bfr）
   lzma/                      7-Zip LZMA SDK 解码器（LzmaDec.c，public domain）
@@ -200,12 +200,15 @@ python compiler.py examples/md5.c -o build/md5.bfc
 执行后端：
 
 - `--interp` / `--backend interp`：优化解释器（默认）。
+- `--word` / `--backend word` 从折叠的 BF 中识别 32 位字操作并跳过缓存。
+  无需统计原始 BF 步数时，可用它加速 [Spike](examples/linux_kernel/docs/SPIKE.zh.md)，
+  详见[性能实测](FINDINGS.zh.md)。
 - `--jit` / `--fast` / `--backend jit` 按每 256 条操作划分窗口，累计派发次数，
   在运行时把热点窗口编译为 x86-64 机器码。
 - `--aot` / `--backend aot` 在执行前编译程序。大型程序会选择部分区域编译，
   其余代码由解释器执行。
 
-`--max-steps` 非零时，两个原生后端都使用解释器。
+`--max-steps` 非零时，字操作、JIT 和 AOT 后端都使用解释器。
 
 `.bfr_cache` 用 LZ4 块压缩保存优化 IR 和可选原生代码，并以源文件内容哈希与折叠 /
 优化选项校验；不匹配或损坏的缓存会被忽略并重建。全部选项、缓存格式、热力图和

@@ -35,12 +35,15 @@ C 的测试依赖 [README.zh.md](README.zh.md) 中所述的 RISC-V GCC 工具链
 | stage1 → BF 代码生成 | [test_codegen_s1.py](tests/test_codegen_s1.py)、[test_indexed_walk.py](tests/test_indexed_walk.py) | 复制与比较融合、流式输出、16 位和 24 位索引、稀疏初始化和临时单元清零 |
 | stage1 参考解释器与 polyfill | `test_translation.py`、`test_polyfill.py`、`test_polyfill_binop.py`、`test_polyfill_bitwise.py`、`test_shifts.py`、`test_word_add.py`、`test_word_bitop.py`、`test_bytebf_core.py`、`test_bytebf_incdec.py` | 每条 stage1 操作与参考解释器对拍 |
 | BF 执行器与格式 | `test_bf_loops.py`、`test_bf_io_flush.py`、`test_bfc.py` | 循环语义、I/O 刷写、`.bfc` 往返、`.bf` 与 `.bfc` 步数一致 |
+| 字操作后端 | [test_word_backend.py](tests/test_word_backend.py) | 用 BF 和 BFC 对照解释器，覆盖算术、字节输入输出、循环、稀疏和索引访存、磁带上限、缓存隔离、追踪和回退 |
 | 热力图与报告 | `test_heatmap.py`、`test_asm_heatmap.py`、`test_explain.py` | 折叠无关的热力图、区域映射、HTML 报告 |
 | Linux 系统调用与 HTTPS | `test_linux_syscalls.py`、`test_linux_sockets.py`、`test_linux_https.py` | 系统调用降级与宿主传输、socket 行为、HTTPS 实时日志与二进制响应、可选的 BearSSL 集成测试 |
 
 将宿主 GCC 加入 PATH 后运行 `python tests/test_spike_cpu.py`。每个用例都在
 独立的模拟器进程中运行，无需内核镜像。要对照 BF 上的 Linux 执行结果，
 请参阅 [Spike 手册](examples/linux_kernel/docs/SPIKE.zh.md)。
+[Spike 基准](tests/bench_spike.py)需要配套镜像、原生版和 BFC，须在
+`run_all.py` 之外单独执行。脚本先核对客体进度、串口输出和停止报告，再输出速度。
 
 环境变量：
 
@@ -86,7 +89,7 @@ python compiler.py examples\md5.c --keep -o build\md5.bfc
   显式报错，不生成错码。
 - stage1 polyfill 实现 [LIMITATIONS.zh.md](LIMITATIONS.zh.md) 中列出的子集；
   参考解释器实现完整规范，用于对拍。
-- `bfr` 提供优化解释器、x86-64 JIT、AOT 缓存、热力图和 Linux 系统调用传输，见
+- `bfr` 提供优化解释器、字操作后端、x86-64 JIT、AOT 缓存、热力图和 Linux 系统调用传输，见
   [stage0/bfr/README.zh.md](stage0/bfr/README.zh.md)。
 - `compiler.py` 支持压缩 `.bfc` 输出、汇编热力图和 BF 编译解释报告。
 

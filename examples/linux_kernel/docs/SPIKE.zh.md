@@ -107,7 +107,7 @@ BF 模拟器使用上面的三个默认路径，允许默认根盘缺失。`--in
 提示符后执行 `exec poweroff -f`。
 
 ```bash
-"${BFR:-build/bfr}" --linux-syscalls --jit --stats-json --max-tape 536870912 \
+"${BFR:-build/bfr}" --linux-syscalls --word --stats-json --max-tape 536870912 \
   "$dir/spike-linux.bfc" -- "$dir/vmlinux.sim.bin" "$dir/virt16m.dtb" \
   --disk "$dir/rootfs.ext2" --input examples/linux_kernel/scripts/test/poweroff.input \
   --progress-steps 1000000 --max-steps 0
@@ -115,8 +115,27 @@ BF 模拟器使用上面的三个默认路径，允许默认根盘缺失。`--in
 
 关机时检查 `reason=power down code=00005555 mmio=00100000`。用停止时的
 客体指令数除以从 `spike: starting guest` 到 `spike: stopped` 的秒数，
-即可得到客体执行速度。启动耗时单独记录。运行器的 `steps_per_second`
-统计 Brainfuck 步数。
+即可得到客体执行速度。启动耗时单独记录。字操作后端的 `steps_per_second`
+为 `null`。检查 `"backend":"word"` 和大于零的 `jit_code_bytes`，确认使用了
+原生字操作代码。需要对照 BF 步数时可用 `--jit`。
+
+### 验证客体执行速度
+
+在 x86-64 宿主上用 `python stage0/build.py` 构建执行器。沿用前面的原生
+程序、BFC 和 ext2 镜像，在仓库根目录运行以下命令。
+
+```bash
+python tests/bench_spike.py /tmp/spike_rv32sim_host "$dir/spike-linux.bfc" "$dir" \
+  --steps 3000000 --progress 100000
+python tests/bench_spike.py /tmp/spike_rv32sim_host "$dir/spike-linux.bfc" "$dir" \
+  --repeat 3
+```
+
+第一条命令验证按需分页。第二条命令执行三次完整启动和关机。每条命令都先
+运行一次原生版作为参照，耗时不计入测量。[脚本](../../../tests/bench_spike.py)
+核对进度行、去除回车后的串口字节、停止报告和客体退出状态，每次验证成功后
+输出一条 JSON 记录。`--backend jit` 可将默认的 `word` 切换为 JIT。此基准
+要求两种后端都能生成原生代码。计时方法见[性能实测](../../../FINDINGS.zh.md)。
 
 ## 退出协议
 

@@ -38,12 +38,16 @@ optional features are skipped when their prerequisites are missing.
 | stage1 → BF code generation | [test_codegen_s1.py](tests/test_codegen_s1.py), [test_indexed_walk.py](tests/test_indexed_walk.py) | fused copies and comparisons, streaming output, 16-bit and 24-bit indexing, sparse initialization and scratch cleanup |
 | stage1 reference interpreter and polyfill | `test_translation.py`, `test_polyfill.py`, `test_polyfill_binop.py`, `test_polyfill_bitwise.py`, `test_shifts.py`, `test_word_add.py`, `test_word_bitop.py`, `test_bytebf_core.py`, `test_bytebf_incdec.py` | each stage1 operation against the reference interpreter |
 | BF runner and format | `test_bf_loops.py`, `test_bf_io_flush.py`, `test_bfc.py` | loop semantics, I/O flushing, `.bfc` round-trip, step-count equality between `.bf` and `.bfc` |
+| Word backend | [test_word_backend.py](tests/test_word_backend.py) | compare BF and BFC with the interpreter across arithmetic, byte I/O, loops, sparse and indexed memory, tape limits, cache isolation, tracing and fallback |
 | Heatmaps and reports | `test_heatmap.py`, `test_asm_heatmap.py`, `test_explain.py` | folding-independent heatmaps, region maps, HTML reports |
 | Linux syscalls and HTTPS | `test_linux_syscalls.py`, `test_linux_sockets.py`, `test_linux_https.py` | syscall lowering and host transport, socket behavior, live HTTPS logs and binary responses, optional BearSSL integration |
 
 Run `python tests/test_spike_cpu.py` with host GCC on PATH. Each case
 starts a fresh simulator process and needs no kernel image. For a comparison
 with Linux running under BF, follow the [Spike guide](examples/linux_kernel/docs/SPIKE.md).
+The [Spike benchmark](tests/bench_spike.py) needs matching images and the
+native and BFC builds. It runs separately from `run_all.py` and verifies
+guest progress, serial output and the stop report before printing a rate.
 
 Environment switches:
 
@@ -94,7 +98,7 @@ outputs are generated on demand by `compiler.py`.
 - The stage1 polyfill implements the subset listed in
   [LIMITATIONS.md](LIMITATIONS.md); the reference interpreter implements the full
   specification and is used for differential tests.
-- `bfr` provides the optimizing interpreter, x86-64 JIT, AOT cache, heatmaps
+- `bfr` provides the optimizing interpreter, word backend, x86-64 JIT, AOT cache, heatmaps
   and Linux syscall transport. See [stage0/bfr/README.md](stage0/bfr/README.md).
 - `compiler.py` supports compressed `.bfc` output, assembly heatmaps and BF
   explain reports.

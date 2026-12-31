@@ -1,6 +1,6 @@
-# 性能实测
-
 [English](FINDINGS.md)
+
+# 性能实测
 
 本文记录当前构建的实测数据，并说明这些数字的含义。除特别说明外，数据均由本仓库
 构建的 `build/bfr.exe` 在默认优化解释器和折叠模式下测得。
@@ -178,3 +178,44 @@ EC 十二次缓存命中，部分命中仍需补编少量区域。四字节对�
 [间接访存序列](LOWERING.zh.md)将控制字节搬运放在最后，固定版本的 JIT
 可以直接识别。[当前执行器](stage0/bfr/README.zh.md)能识别更多循环布局。
 上述计时均使用固定版本的执行器。
+
+## 5. 在 bfr 上用 Spike 运行 Linux
+
+[基准脚本](tests/bench_spike.py)在 Windows x86-64 上测量同一份 RV32IM 模拟器
+BFC。宿主为 Intel Core i5-12500H，使用 release 构建的 `bfr`、xPack RISC-V
+GCC 15.2.0 和 [Linux 示例](examples/linux_kernel/README.zh.md)的 ext2 配套镜像。
+BFC 大小为 1,220,656 字节。内核、DTB 和根盘的 SHA-256 前缀依次为
+`93c93dfee0bc`、`2e4ca519a732` 和 `1981015e22f0`。
+
+准备好镜像和宿主 GCC 后，在仓库根目录执行以下命令。第一次 JIT 运行建立
+缓存，字操作后端每次都重新解析和匹配程序。
+
+```powershell
+$dir = "examples/linux_kernel/build"
+$out = "build/spike-word-check"
+New-Item -ItemType Directory -Force $out | Out-Null
+python stage0/build.py
+gcc -O2 -Wall -Wextra -DSPIKE_HOST examples/linux_kernel/sim/spike_rv32sim.c -o "$out/host.exe"
+python compiler.py examples/linux_kernel/sim/spike_rv32sim.c --arch rv32im --linux-syscalls --ram-bytes 4096 -o "$out/spike-linux.bfc"
+python tests/bench_spike.py "$out/host.exe" "$out/spike-linux.bfc" $dir --backend jit --steps 3000000 --progress 100000
+python tests/bench_spike.py "$out/host.exe" "$out/spike-linux.bfc" $dir --backend jit --steps 3000000 --progress 100000
+python tests/bench_spike.py "$out/host.exe" "$out/spike-linux.bfc" $dir --steps 3000000 --progress 100000 --repeat 3
+python tests/bench_spike.py "$out/host.exe" "$out/spike-linux.bfc" $dir --repeat 3
+```
+
+`guest_ips` 用客体指令数除以开始和停止报告之间的秒数。启动耗时包含创建进程、
+加载和翻译，总耗时计至进程退出。原生参照运行不计入这三段时间。字操作后端
+各列取三次运行的中位数，热缓存 JIT 记录一次。同期还有其他测试运行，数值
+会随宿主负载变化。
+
+| 后端与停止条件 | 客体指令数 | 启动（秒） | 客体（秒） | 总耗时（秒） | 客体指令/秒 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 热缓存 JIT，限步 | 3,000,000 | 0.175 | 38.646 | 38.842 | 77,628 |
+| 字操作，限步 | 3,000,000 | 5.634 | 1.898 | 7.537 | 1,580,331 |
+| 字操作，关机 | 52,126,798 | 6.353 | 26.120 | 32.479 | 1,995,656 |
+
+限步时按需读取页面，两个后端的 30 个进度点和 2,146 字节串口输出都与原生版
+一致。完整运行预先加载镜像，52 个进度点和 3,541 字节串口输出全部一致，停止
+报告为 `reason=power down code=00005555 mmio=00100000`。每个进度点核对指令数、
+PC、特权级和定时器。串口输出在去除回车后逐字节比较。三次完整运行的速度范围为
+每秒 1,598,559 至 2,073,423 条客体指令。镜像内容会影响指令数和输出。

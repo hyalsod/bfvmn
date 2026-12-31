@@ -1,13 +1,20 @@
-# bfr
-
 [简体中文](README.zh.md)
+
+# bfr
 
 `bfr` is the stage0 Brainfuck executor, implemented in Rust (2024 edition). It
 reads plain `.bf` text or compressed `.bfc` files, folds and optimizes the
-program, and executes it with an optimizing interpreter, an x86-64 JIT or an AOT
-cache backend. It also provides heatmaps and the Linux RV32 syscall transport.
+program, and executes it with the optimizing interpreter, the word backend,
+the x86-64 JIT or AOT. It also provides heatmaps and the Linux RV32 syscall transport.
 
 ## Build and run
+
+From the repository root, `python stage0/build.py` builds the release runner
+and passes its Python executable to Cargo as `BFR_PYTHON`. A direct Cargo
+build defaults to `python` on Windows and `python3` elsewhere. The build
+generates the word patterns from the stage1 sources. If the executable is
+missing, Cargo warns and `--word` falls back to the interpreter. A failed
+generator stops the build. Running the binary requires no Python installation.
 
 ```sh
 cd stage0/bfr
@@ -27,9 +34,10 @@ native code in the cache when enabled.
 | Option | Meaning |
 | --- | --- |
 | `--interp` | optimizing interpreter |
+| `--word` | recognize complete stage1 word operations in folded BF |
 | `--jit`, `--fast` | x86-64 JIT backend |
 | `--aot` | AOT backend (build or load native code from cache) |
-| `--backend auto\|interp\|jit\|aot` | select backend; default `auto` (optimizing interpreter) |
+| `--backend auto\|interp\|word\|jit\|aot` | select a backend (default `auto`, optimizing interpreter) |
 | `--no-fold` | disable run-length folding (also disables optimizer passes) |
 | `--no-opt`, `--no-optimize` | skip optimizer passes |
 | `--no-cache` | do not read or write `.bfr_cache` |
@@ -110,6 +118,35 @@ weights and input cells. Each site pays its own entry cost, including any
 pointer moves folded into the opening bracket. The cached cost covers the
 body and closing bracket across all iterations.
 
+## Word execution
+
+Use `--word` or `--backend word` for programs such as the
+[Spike simulator](../../examples/linux_kernel/docs/SPIKE.md). The runner
+matches the folded BF commands before ordinary optimization. It checks moves,
+byte operations and loop boundaries against the generated patterns. No
+compiler metadata is needed. This path skips all `.bfr_cache` reads and writes,
+including on fallback, so each process pays the cost of matching.
+
+Each 64-byte slot holds one observable little-endian word at offsets 0–3.
+The plan can replace a recognized index walk with an array access, checking
+the target against the BF tape limit. It can also execute individual byte
+operations on those four lanes. The x86-64 emitter handles static operations
+and loops. Rust handles I/O, dynamic indexing and remaining operations, or
+the entire plan when native code is unavailable.
+
+If any command cannot be accounted for, the entire program runs in the
+interpreter from the start. Examples include observing private scratch and
+closing a loop on a different address. The interpreter also handles 32-bit
+hosts, `--no-opt`, `--no-fold`, `--allow-negative`, `--dump-tape`, a nonzero
+`--max-steps` or a `--max-tape` value not divisible by 64. Heatmaps select
+the trace backend first. `auto` keeps the optimizing interpreter.
+
+In `--stats-json`, check `backend` for `word`, `interp` or `trace`. With
+`word`, `dispatched_ops` counts executed plan operations and `jit_code_bytes`
+reports the native image size, or zero for a Rust-only plan. Raw BF metrics
+`steps`, `steps_per_second`, `min_addr`, `max_addr`, `tape_span` and
+`tape_capacity` are `null`. Use `--interp` for BF step counts.
+
 ## Backends and cache
 
 - **Interpreter** (default): dispatches optimized IR directly. Hot paths use raw
@@ -162,7 +199,7 @@ body and closing bracket across all iterations.
 
   The JIT loads cached regions at startup and saves newly compiled regions on
   exit. It ignores whole-program AOT images. With a nonzero `--max-steps`,
-  both native backends use the interpreter to enforce the limit, including on
+  JIT and AOT use the interpreter to enforce the limit, including on
   cache hits. Use `--stats-json` to inspect `jit_chunks` and `jit_code_bytes`.
 - **AOT** (`--aot`): ahead-of-time compilation reusing JIT code generation.
   Before execution it compiles either the whole program as one function when
@@ -267,6 +304,8 @@ code while the tracing backend remains the exact path for heatmaps.
 | `src/op.rs` | raw/optimized IR and loop side-table definitions |
 | `src/optimizer.rs` | optimization passes, loop classification, IR emission |
 | `src/interp.rs` | optimizing interpreter and loop result cache |
+| [`word_patterns.py`](word_patterns.py) | build-time patterns from the stage1 lowering macros |
+| [`src/word.rs`](src/word.rs), [`src/word/native.rs`](src/word/native.rs) | plan recognition, execution and x86-64 emission |
 | [`src/jit.rs`](src/jit.rs) | x86-64 JIT/AOT code generation and execution |
 | [`src/jit/`](src/jit/) | counter loop folding, SSE2 operations and register allocation for walks |
 | `src/cache.rs` | `.bfr_cache` serialization and validation |

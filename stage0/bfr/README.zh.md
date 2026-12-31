@@ -1,12 +1,18 @@
-# bfr
-
 [English](README.md)
 
+# bfr
+
 `bfr` 是 stage0 的 Brainfuck 执行器，使用 Rust 2024 edition 实现。它读取未压缩的
-`.bf` 文本或压缩的 `.bfc` 文件，进行折叠和优化，再用优化解释器、x86-64 JIT 或
-AOT 缓存后端执行，同时提供热力图和 Linux RV32 系统调用传输。
+`.bf` 文本或压缩的 `.bfc` 文件，进行折叠和优化，再用优化解释器、字操作后端、
+x86-64 JIT 或 AOT 执行，同时提供热力图和 Linux RV32 系统调用传输。
 
 ## 构建与运行
+
+在仓库根目录运行 `python stage0/build.py` 可构建 release 执行器。脚本通过
+`BFR_PYTHON` 把所用的 Python 路径传给 Cargo。直接用 Cargo 构建时，Windows
+默认使用 `python`，其他系统使用 `python3`。构建时根据 stage1 源码生成字操作
+模板。找不到解释器时 Cargo 给出警告，`--word` 回退到 BF 解释器。生成脚本执行
+失败时构建终止。运行构建好的执行器无需安装 Python。
 
 ```sh
 cd stage0/bfr
@@ -25,9 +31,10 @@ printf 'abc' | ./target/release/bfr ../../build/md5.bf
 | 选项 | 含义 |
 | --- | --- |
 | `--interp` | 优化解释器 |
+| `--word` | 从折叠的 BF 命令中识别完整的 stage1 字操作 |
 | `--jit`、`--fast` | x86-64 JIT 后端 |
 | `--aot` | AOT 后端（生成或从缓存加载原生代码） |
-| `--backend auto\|interp\|jit\|aot` | 选择后端；默认 `auto`（优化解释器） |
+| `--backend auto\|interp\|word\|jit\|aot` | 选择后端，默认 `auto`（优化解释器） |
 | `--no-fold` | 关闭游程折叠（同时关闭优化 pass） |
 | `--no-opt`、`--no-optimize` | 跳过优化 pass |
 | `--no-cache` | 不读写 `.bfr_cache` |
@@ -94,6 +101,30 @@ printf 'abc' | ./target/release/bfr ../../build/md5.bf
 单独计算入口开销，包括折叠到左括号上的指针移动。缓存的步数包含所有迭代中
 循环体和右括号的开销。
 
+## 按字执行
+
+运行 [Spike 模拟器](../../examples/linux_kernel/docs/SPIKE.zh.md) 等程序时，
+可选择 `--word` 或 `--backend word`。执行器在常规优化之前，按照构建时生成
+的模板检查折叠 BF 中的指针位移、字节操作和循环边界，无需编译器附加信息。
+这条路径即使回退也不读写 `.bfr_cache`，每次启动都要重新匹配。
+
+每个 64 字节槽中可直接观察的是偏移 0–3 的小端字。执行器将识别出的索引
+遍历替换为数组访问，按 BF 磁带上限检查目标，也能单独操作这四个字节。
+x86-64 代码处理静态地址上的运算和循环。Rust 处理输入输出、动态索引及其余
+操作，无法生成原生代码时可以执行整个计划。
+
+任何一条命令无法识别时，整个程序从头交给解释器执行，例如访问私有暂存区，
+或在不同地址上检测同一对循环括号。32 位宿主、`--no-opt`、`--no-fold`、
+`--allow-negative`、`--dump-tape`、非零的 `--max-steps`，以及无法被 64
+整除的 `--max-tape` 也会选择解释器。热力图优先使用追踪后端。默认的
+`auto` 仍选择优化解释器。
+
+用 `--stats-json` 的 `backend` 字段区分 `word`、`interp` 和 `trace`。
+在 `word` 下，`dispatched_ops` 统计实际执行的计划操作数，`jit_code_bytes`
+表示原生代码字节数，纯 Rust 执行时为零。原始 BF 指标 `steps`、
+`steps_per_second`、`min_addr`、`max_addr`、`tape_span` 和 `tape_capacity`
+均为 `null`。需要统计 BF 步数时请用 `--interp`。
+
 ## 后端与缓存
 
 - **解释器**（默认）：直接派发优化 IR。热路径使用原始指针和循环闭式快路径；
@@ -132,7 +163,7 @@ printf 'abc' | ./target/release/bfr ../../build/md5.bf
   指令占 8 字节，另有一个退出槽位。
 
   JIT 启动时加载缓存中的原生区域，退出时保存新编译的区域，忽略整程序 AOT 镜像。
-  `--max-steps` 非零时，两个原生后端都使用解释器执行步数限制，缓存命中时也适用。
+  `--max-steps` 非零时，JIT 和 AOT 都使用解释器执行步数限制，缓存命中时也适用。
   可用 `--stats-json` 查看区域数 `jit_chunks` 和代码字节数 `jit_code_bytes`。
 - **AOT**（`--aot`）：复用 JIT 代码生成的提前编译。执行前在整程序估计镜像不超过
   32 MiB 时编译为单个函数，否则静态选择热点区域（显式回跳循环、缓存循环及附近
@@ -214,6 +245,8 @@ dup / fcntl、stat/getdents64、退出以及 socket（socketpair、TCP/UDP、sen
 | `src/op.rs` | 原始 / 优化 IR 与循环侧表定义 |
 | `src/optimizer.rs` | 优化 pass、循环分类、IR 发射 |
 | `src/interp.rs` | 优化解释器与循环结果缓存 |
+| [`word_patterns.py`](word_patterns.py) | 构建时根据 stage1 降级宏生成模板 |
+| [`src/word.rs`](src/word.rs)、[`src/word/native.rs`](src/word/native.rs) | 识别并执行字操作计划，生成 x86-64 代码 |
 | [`src/jit.rs`](src/jit.rs) | x86-64 JIT/AOT 代码生成与执行 |
 | [`src/jit/`](src/jit/) | 计数循环折叠、SSE2 操作和遍历循环的寄存器分配 |
 | `src/cache.rs` | `.bfr_cache` 序列化与校验 |
