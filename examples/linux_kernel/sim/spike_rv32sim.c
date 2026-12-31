@@ -46,6 +46,10 @@
 /* Keep long dispatch chains as branches: jump tables would add .rodata and
  * force every dispatch through the dynamic load/jump services. */
 #pragma GCC optimize("no-jump-tables")
+#ifndef SPIKE_HOST
+/* Keep the TLB clear loop freestanding. The BF assembler cannot link memset. */
+#pragma GCC optimize("no-tree-loop-distribute-patterns")
+#endif
 
 #ifdef SPIKE_HOST
 #include <stdio.h>
