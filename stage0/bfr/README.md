@@ -123,20 +123,31 @@ body and closing bracket across all iterations.
   by four, reserving room for frequently executed code reached later in large
   programs. The JIT caps the combined machine code at 96 MiB.
 
-  Adjacent additions, clears, conditional clears, odd-step linear transfers,
-  byte loops, a final pointer move and a branch on its destination can share a tape bounds check and
-  a single update for fixed step weights. Within a straight-line sequence the
-  emitter tracks known zero cells. It can omit a temporary write and source
-  restore in a copy while charging both loops. Byte loops require two zero
-  scratch cells. An entry guard checks them when earlier writes cannot prove
-  that condition.
-  If the check fails or execution enters a fused sequence midway, the
-  interpreter handles one instruction and checks for native code again.
+  Within a native region, adjacent additions, clears, conditional clears,
+  odd-step linear transfers and byte loops can share a bounds check and a
+  single update for fixed step weights. The sequence can end with a pointer
+  move and a branch. The emitter tracks known byte values until the sequence
+  ends. For example, if a comparison starts with a known source and result,
+  only the operand needs to be read. Byte loops require two zero scratch
+  cells. An entry guard checks them when earlier writes cannot prove this.
+
+  SSE2 handles groups of four or eight adjacent clears, four conditional
+  clears with a common target, and four copies with disjoint source and
+  destination words and zeroed destinations and temporaries. The original
+  byte values determine the dynamic step count. Short counter loops can
+  compute their effect directly. For example, `[->[-]+<]` consumes the
+  counter and sets its neighbor to one only if the counter was nonzero.
+  If a guard fails or execution enters a fused sequence midway, the
+  interpreter executes one instruction and checks for native code again.
+
   The optimizer recognizes marker rewinds such as `[-<<]` and walks with
-  nested transfers. Native regions check the footprint of each iteration
-  before applying its effects. A failed guard resumes at the current cell
-  with completed iterations already charged. The opening bracket and the
-  dispatch are counted once when the walk finishes. Scans, even-step linear
+  nested transfers. A nonzero stride moves the footprint in one direction,
+  so only the advancing boundary needs checking after the first iteration.
+  Independent transfers can carry the control byte, up to two other bytes
+  and a four-byte word in registers when the next iteration reads the same
+  cells. On exit or retry the emitter writes pending values to the tape and
+  charges completed iterations. A retry resumes at the current cell. The
+  opening bracket and dispatch count once per walk. Scans, even-step linear
   loops and walks with transfer weights above `i32::MAX` use Rust helpers.
 
   A jump or fall-through to another native entry keeps the tape pointer,
@@ -168,7 +179,7 @@ body and closing bracket across all iterations.
   or corrupt cache is ignored and rebuilt.
 
 The cache key includes the program content hash and folding and optimization
-flags. The embedded native image uses `BFRN` version 3 and identifies the
+flags. The embedded native image uses `BFRN` version 10 and identifies the
 calling convention. If only the native version or calling convention differs,
 the runner can reuse the IR and regenerate machine code.
 
@@ -251,7 +262,8 @@ code while the tracing backend remains the exact path for heatmaps.
 | `src/op.rs` | raw/optimized IR and loop side-table definitions |
 | `src/optimizer.rs` | optimization passes, loop classification, IR emission |
 | `src/interp.rs` | optimizing interpreter and loop result cache |
-| `src/jit.rs` | x86-64 JIT/AOT code generation and execution |
+| [`src/jit.rs`](src/jit.rs) | x86-64 JIT/AOT code generation and execution |
+| [`src/jit/`](src/jit/) | counter loop folding, SSE2 operations and register allocation for walks |
 | `src/cache.rs` | `.bfr_cache` serialization and validation |
 | `src/heat.rs` | heatmap statistics, tracing execution, BMP/TSV output |
 | `src/syscall.rs` | Linux syscall interface |

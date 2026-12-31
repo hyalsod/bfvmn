@@ -19,6 +19,14 @@ use crate::syscall::LinuxIo;
 use crate::tape::Tape;
 use std::time::Instant;
 
+mod conditional;
+mod packed_clear;
+mod packed_copy;
+mod packed_if_clear;
+mod packed_walk;
+mod walk_control;
+mod walk_payload;
+
 /// Step limits require the interpreter's partial-operation fallbacks.
 pub fn enabled(cfg: &Config) -> bool {
     cfg!(target_arch = "x86_64")
@@ -923,14 +931,16 @@ impl Emitter {
         self.mov_arg1_imm(pc as i32);
         self.mov_arg0_ctx();
         self.call_ctx(off);
-        self.test_eax();
-        self.jcc(Cc::Jne, self.bail);
+        // A helper may have completed part of a loop before hitting a tape
+        // limit. Reload its progress before the epilogue writes registers back.
         self.mov_r12_ctx(OFF_ORIGIN);
         self.mov_r13_ctx(OFF_A);
         self.mov_r14_ctx(OFF_STEPS);
         self.mov_r15_ctx(OFF_DISP);
         self.mov_rbx_ctx(OFF_MIN);
         self.mov_rsi_ctx(OFF_MAX);
+        self.test_eax();
+        self.jcc(Cc::Jne, self.bail);
     }
     fn mov_ctx_r14(&mut self, off: i32) {
         self.emit(&[0x4c, 0x89, 0xb5]);
@@ -1519,6 +1529,40 @@ fn emit_byte_body(e: &mut Emitter, info: &ByteLoopInfo, off: i32) {
     e.add_r14_r10();
 }
 
+/// With fixed source and result, only the operand determines the pair count
+/// and whether the tail runs. Reuse the comparison for both decisions.
+fn emit_byte_const_compare(e: &mut Emitter, info: &ByteLoopInfo, off: i32, source: u8, result: u8) {
+    let operand = off + info.operand as i32;
+    let result_off = off + info.result as i32;
+    e.movzx_r8d_r12_rdx_off(operand);
+    e.emit(&[0x44, 0x89, 0xc0]); // mov eax, r8d
+    e.emit(&[0x41, 0x81, 0xf8]); // cmp r8d, source
+    e.i32(i32::from(source));
+    e.emit(&[0xb9]); // mov ecx, source
+    e.i32(i32::from(source));
+    e.emit(&[0x0f, 0x43, 0xc1]); // cmovae eax, ecx (pair count)
+    e.emit(&[0x19, 0xff]); // sbb edi, edi (tail mask)
+    e.sub_r8d_eax();
+    e.store_r8b_r12_rdx_off(operand);
+    e.store_imm8_r12_rdx_off(off, 0);
+    let tail_result = u8::from(info.kind == 2);
+    if result != tail_result {
+        e.emit(&[0x89, 0xf9]); // mov ecx, edi
+        e.emit(&[0x83, 0xe1, result ^ tail_result]); // and ecx, changed bits (low byte)
+        e.emit(&[0x83, 0xf1, result]); // xor ecx, original result (low byte)
+        e.idx_off(&[0x41, 0x88, 0x0c], result_off, None); // mov [r12+rdx+result], cl
+    }
+    // pairs*pair_cost + tail*(tail_cost+2*(source-pairs-1+result)).
+    // When there is no tail, pairs == source, so the excess term is zero.
+    e.imul_eax_imm32(i32::from(info.pair_cost) - 2);
+    e.emit(&[0x81, 0xe7]); // and edi, tail_cost - 2 + 2*result
+    e.i32(i32::from(info.tail_cost) - 2 + 2 * i32::from(result));
+    e.add_eax_edi();
+    e.emit(&[0x05]); // add eax, 2*source
+    e.i32(2 * i32::from(source));
+    e.emit(&[0x49, 0x01, 0xc6]); // add r14, rax
+}
+
 /// Charge both inner [-] loops and the round trip to the second cell.
 /// The caller tests EAX (the source) and guards both addresses first.
 fn emit_clear_pair(e: &mut Emitter, off: i32, delta: i32) {
@@ -1530,18 +1574,28 @@ fn emit_clear_pair(e: &mut Emitter, off: i32, delta: i32) {
     e.store_imm8_r12_rdx_off(off + delta, 0);
 }
 
-/// Cached zero facts are local to a straight-line run. A collision simply
+/// Cached byte values are local to a straight-line run. A collision simply
 /// drops an optimization. Keep the full offset to distinguish distant cells.
 #[derive(Default)]
-struct ZeroCells([Option<i32>; 32]);
+struct ZeroCells([Option<(i32, u8)>; 32]);
 
 impl ZeroCells {
+    fn value(&self, off: i32) -> Option<u8> {
+        self.0[off as usize % self.0.len()]
+            .filter(|&(address, _)| address == off)
+            .map(|(_, value)| value)
+    }
+
     fn contains(&self, off: i32) -> bool {
-        self.0[off as usize % self.0.len()] == Some(off)
+        self.value(off) == Some(0)
     }
 
     fn set(&mut self, off: i32, zero: bool) {
-        self.0[off as usize % self.0.len()] = zero.then_some(off);
+        self.set_value(off, zero.then_some(0));
+    }
+
+    fn set_value(&mut self, off: i32, value: Option<u8>) {
+        self.0[off as usize % self.0.len()] = value.map(|value| (off, value));
     }
 }
 
@@ -1561,26 +1615,74 @@ fn restores_source(prog: &Program, source: &Op, next: &Op, zeros: &ZeroCells) ->
         && copy.iter_weight + restore.iter_weight <= i32::MAX as u64
 }
 
-/// Inline a strided walk one iteration at a time. The previous range
-/// guard covers the next loop test, including the final zero. Charge the
-/// opening bracket and dispatch only at completion: a failed guard resumes
-/// the same op in the interpreter with the completed iterations paid for.
+/// The walk's footprint advances monotonically. Check both ends once and
+/// check only the advancing end on subsequent iterations. The last valid
+/// footprint includes the next control cell, even on a partial retry.
 fn emit_walk(e: &mut Emitter, info: &WalkInfo, pc: usize, weight: u32) {
+    let (mut control, body) = match walk_control::Control::detect(info) {
+        Some((control, body)) => (Some(control), body),
+        None => (None, &info.effects[..info.count as usize]),
+    };
+    // Peel off independent carries before emitting the remaining effects.
+    // The packed word may travel alongside the control and scalar bytes.
+    let (payload, body) = match walk_payload::Payload::detect(info.stride, body) {
+        Some((payload, body)) => (Some(payload), body),
+        None => (None, body),
+    };
+    let mut effects = match &mut control {
+        Some(control) => control.split_scalars(info.stride, body),
+        None => body,
+    };
+    let forward = info.stride > 0;
+    let far = if forward { info.high } else { info.low };
+    let bound = if forward { OFF_HI } else { OFF_LO };
+    let in_range = if forward { Cc::Jl } else { Cc::Jge };
     let head = e.new_label();
+    let finish = e.new_label();
     let done = e.new_label();
+    let retry = e.new_label();
+    e.cold.push(ColdStub::Retry { label: retry, pc });
     e.ensure_addr(0, pc);
     e.update_min_rax();
     e.update_max_rax();
-    e.bind(head);
-    e.lea_rdx_r13(0);
-    e.idx_off(&[0x41, 0x80, 0x3c], 0, Some(0)); // cmp byte [r12+rdx], 0
+    if let Some(control) = &control {
+        control.emit_entry(e);
+    } else {
+        e.emit(&[0x43, 0x80, 0x3c, 0x2c, 0]); // cmp byte [r12+r13], 0
+    }
     e.jcc(Cc::Je, done);
     e.ensure_range(info.low as i64, info.high as i64, pc);
-    e.update_min_rax();
-    e.emit(&[0x48, 0x89, 0xc8]); // mov rax, rcx (upper bound)
-    e.update_max_rax();
+    if forward {
+        e.update_min_rax();
+    } else {
+        e.emit(&[0x48, 0x89, 0xc8]); // mov rax, rcx (upper bound)
+        e.update_max_rax();
+    }
+    e.mov_r10_ctx_field(bound);
+    e.emit(&[0x49, 0x81, 0xea]); // sub r10, far
+    e.i32(far);
+    e.lea_rdx_r13(0);
+    if let Some(control) = &control {
+        control.emit_start(e);
+    }
+    if let Some(payload) = &payload {
+        payload.emit_entry(e);
+    }
+
+    e.bind(head);
     e.add_r14_imm(info.base_steps);
-    for effect in &info.effects[..info.count as usize] {
+    if let Some(control) = &control {
+        control.emit_iteration(e);
+    }
+    if let Some(payload) = &payload {
+        payload.emit_iteration(e);
+    }
+    while let Some((effect, rest)) = effects.split_first() {
+        let packed = packed_walk::emit(e, effects);
+        if packed != 0 {
+            effects = &effects[packed..];
+            continue;
+        }
         if effect.transfer_steps == 0 {
             e.idx_off(&[0x41, 0x80, 0x04], effect.source, Some(effect.amount as u8));
         } else {
@@ -1591,10 +1693,36 @@ fn emit_walk(e: &mut Emitter, info: &WalkInfo, pc: usize, weight: u32) {
             e.i32(effect.transfer_steps as i32);
             e.emit(&[0x49, 0x01, 0xc6]); // add r14, rax
         }
+        effects = rest;
     }
     e.emit(&[0x49, 0x81, 0xc5]); // add r13, stride
     e.i32(info.stride);
-    e.jmp(head);
+    e.emit(&[0x4c, 0x89, 0xea]); // mov rdx, r13 (next sources, including on exit)
+    if let Some(control) = &control {
+        control.emit_next(e);
+    } else {
+        e.emit(&[0x43, 0x80, 0x3c, 0x2c, 0]); // cmp byte [r12+r13], 0
+    }
+    e.jcc(Cc::Je, finish);
+    e.emit(&[0x4d, 0x39, 0xd5]); // cmp r13, r10
+    e.jcc(in_range, head);
+
+    e.bind(finish);
+    if let Some(payload) = &payload {
+        payload.emit_finish(e);
+    }
+    e.lea_rax_r13(i64::from(far) - i64::from(info.stride));
+    if forward {
+        e.update_max_rax();
+    } else {
+        e.update_min_rax();
+    }
+    if let Some(control) = &control {
+        control.emit_finish(e);
+    } else {
+        e.emit(&[0x43, 0x80, 0x3c, 0x2c, 0]); // cmp byte [r12+r13], 0
+    }
+    e.jcc(Cc::Jne, retry);
     e.bind(done);
     e.add_r14_imm(weight as u64);
     e.inc_r15();
@@ -1620,6 +1748,10 @@ fn emit_cell_run(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -
             OP_CLEAR | OP_ADD => cleared.set(op.a, op.tag == OP_CLEAR),
             OP_IF_CLEAR => {
                 cleared.set(op.a, true);
+                let dest = op.a + op.b;
+                if !cleared.contains(dest) {
+                    cleared.set(dest, false);
+                }
                 guard_low = guard_low.min(op.a + op.b);
                 guard_high = guard_high.max(op.a + op.b);
             }
@@ -1713,13 +1845,26 @@ fn emit_cell_run(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -
     }
 
     let mut zeros = ZeroCells::default();
-    let mut run = prog.ops[pc..end].iter().peekable();
-    while let Some(op) = run.next() {
+    let mut current = pc;
+    while current < end {
+        let op = &prog.ops[current];
+        let packed = match op.tag {
+            OP_CLEAR => packed_clear::emit(e, prog, current, end, base, &mut zeros),
+            OP_IF_CLEAR => packed_if_clear::emit(e, prog, current, end, base, low, high, &mut zeros),
+            OP_LINEAR => packed_copy::emit(e, prog, current, end, base, low, high, &mut zeros),
+            _ => None,
+        };
+        if let Some(next) = packed {
+            current = next;
+            continue;
+        }
+        current += 1;
         let off = op.a - base;
         if op.tag == OP_MOVE {
             e.emit(&[0x49, 0x81, 0xc5]); // add r13, delta
             e.i32(op.a);
-            if let Some(branch) = run.next() {
+            if current < end {
+                let branch = &prog.ops[current];
                 e.idx_off(&[0x41, 0x80, 0x3c], off, Some(0));
                 let cc = if branch.tag == OP_JZ { Cc::Je } else { Cc::Jne };
                 e.jcc_pc(cc, branch.b as usize);
@@ -1727,12 +1872,13 @@ fn emit_cell_run(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -
             break;
         }
         if op.tag == OP_ADD {
-            if zeros.contains(op.a) {
-                e.store_imm8_r12_rdx_off(off, op.b as u8);
+            if let Some(before) = zeros.value(op.a) {
+                let after = before.wrapping_add(op.b as u8);
+                e.store_imm8_r12_rdx_off(off, after);
+                zeros.set_value(op.a, Some(after));
             } else {
                 e.idx_off(&[0x41, 0x80, 0x04], off, Some(op.b as u8));
             }
-            zeros.set(op.a, false);
             continue;
         }
         if matches!(op.tag, OP_JZ | OP_JNZ) {
@@ -1748,11 +1894,16 @@ fn emit_cell_run(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -
         }
         if op.tag == OP_BYTE {
             let info = &prog.byte[op.b as usize];
-            e.movzx_ecx_r12_rdx_off(off);
+            let source = zeros.value(op.a);
+            if source.is_none() {
+                e.movzx_ecx_r12_rdx_off(off);
+            }
             if op.a + info.low < low || op.a + info.high > high {
-                let skip = e.new_label();
-                e.test_ecx();
-                e.jcc(Cc::Je, skip);
+                let skip = source.is_none().then(|| e.new_label());
+                if let Some(skip) = skip {
+                    e.test_ecx();
+                    e.jcc(Cc::Je, skip);
+                }
                 if op.a + info.low < low {
                     e.lea_rax_rdx(off + info.low);
                     e.update_min_rax();
@@ -1761,9 +1912,22 @@ fn emit_cell_run(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -
                     e.lea_rax_rdx(off + info.high);
                     e.update_max_rax();
                 }
-                e.bind(skip);
+                if let Some(skip) = skip {
+                    e.bind(skip);
+                }
             }
-            emit_byte_body(e, info, off);
+            let result = zeros.value(op.a + info.result as i32);
+            if let (Some(source), Some(result)) = (source, result)
+                && matches!(info.kind, 2 | 3)
+            {
+                emit_byte_const_compare(e, info, off, source, result);
+            } else {
+                if let Some(value) = source {
+                    e.emit(&[0xb9]); // mov ecx, value
+                    e.i32(i32::from(value));
+                }
+                emit_byte_body(e, info, off);
+            }
             zeros.set(op.a, true);
             zeros.set(op.a + info.operand as i32, false);
             zeros.set(op.a + info.result as i32, false);
@@ -1784,11 +1948,16 @@ fn emit_cell_run(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -
             }
             e.bind(skip);
             zeros.set(op.a, true);
+            let dest = op.a + op.b;
+            if !zeros.contains(dest) {
+                zeros.set(dest, false);
+            }
             continue;
         }
         let mut restored_by = None;
-        if op.tag == OP_LINEAR && run.peek().is_some_and(|next| restores_source(prog, op, next, &zeros)) {
-            restored_by = run.next();
+        if op.tag == OP_LINEAR && current < end && restores_source(prog, op, &prog.ops[current], &zeros) {
+            restored_by = Some(&prog.ops[current]);
+            current += 1;
         } else {
             e.store_imm8_r12_rdx_off(off, 0);
             zeros.set(op.a, true);
@@ -2016,6 +2185,12 @@ fn compile_range(
         }
         e.bind(rel_pc);
         let op = prog.ops[pc];
+        if e.region_mode && op.tag == OP_CACHE_JZ {
+            fused_end = conditional::emit(&mut e, prog, pc, &targets);
+            if fused_end > pc {
+                continue;
+            }
+        }
         if e.region_mode && matches!(op.tag, OP_MOVE | OP_ADD | OP_CLEAR | OP_LINEAR | OP_IF_CLEAR | OP_BYTE) {
             fused_end = emit_cell_run(&mut e, prog, pc, &targets);
             if pc < fused_end {
@@ -2111,7 +2286,7 @@ fn compile_range(
             }
             OP_WALK => {
                 let info = &prog.walk[op.b as usize];
-                if region_mode && info.effects[..info.count as usize].iter()
+                if region_mode && info.stride != 0 && info.effects[..info.count as usize].iter()
                     .all(|effect| effect.transfer_steps <= i32::MAX as u64)
                 {
                     emit_walk(&mut e, info, pc, op.w);
@@ -2424,7 +2599,7 @@ pub struct NativeImage<'a> {
 
 const IMAGE_MAGIC: &[u8; 4] = b"BFRN";
 // The calling convention and entry table format must match the emitter.
-const IMAGE_VERSION: u32 = 3;
+const IMAGE_VERSION: u32 = 10;
 const IMAGE_ABI: u8 = if cfg!(windows) { 2 } else { 0 };
 
 fn image_header(code_len: usize, regions: &[NativeRegion], whole: bool) -> Vec<u8> {

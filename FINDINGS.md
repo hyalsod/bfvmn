@@ -76,12 +76,40 @@ runs verified the localhost chain and returned the same 47 bytes, including
 `HTTP/1.0 200 OK` and the body `BF TLS ok`. Warm execution ranged from
 13.210 to 14.823 s. The handshake uses fresh random values.
 
+### Warm JIT with an RSA certificate
+
+This measurement uses a separate 2,077,025-byte `build/https_client.bfc`
+and the matching local RSA 2048 certificate chain. Build the Windows x86-64
+runner and use the [local server](examples/run_guest_https.py) with the
+prebuilt guest and its test certificates.
+
+```powershell
+cargo build --release --locked --manifest-path stage0/bfr/Cargo.toml
+python examples/run_guest_https.py --program build/https_client.bfc --runner stage0/bfr/target/release/bfr.exe --jit --no-trace-syscalls
+```
+
+The server and runner shared logical CPU 4. Each series used a separate
+copy of the same BFC and an isolated cache. Run once to populate the cache,
+then time three consecutive invocations from process launch to script exit.
+Check for nonzero `native_bytes` and a positive count of `cached regions`.
+The table shows the three wall times in order and the median BFR `run` time.
+
+| Series | First | Second | Third | Median BFR execution |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 11.659 s | 12.409 s | 12.397 s | 12.078 s |
+| 2 | 12.704 s | 13.391 s | 13.378 s | 13.005 s |
+
+All six runs negotiated TLS 1.2, verified the localhost chain, returned the
+expected 47 bytes and exited with status zero. The first run in series 2
+compiled one additional region. Cache loading took 0.025–0.039 s. Even the
+shortest BFR execution took 11.423 s, exceeding the 10 s end-to-end target.
+
 ## 3. Representation and code size
 
 The four byte lanes let `w_add_const` use BF byte arithmetic directly. At
 slot 0, `a1#1` emits 442 BF commands, `a1#4` emits 515 and `a1#0x12345678`
 emits 1,563. Expansion also depends on the distance between
-cells. In the HTTPS build above, each stage1 source character corresponds to
+cells. In the HTTPS build with the EC certificate, each stage1 source character corresponds to
 about 299 BF commands on average. Folding reduces long runs of pointer moves
 to single operations. See [REPRESENTATION.md](REPRESENTATION.md) and
 [LOWERING.md](LOWERING.md) for the layout and cost model.

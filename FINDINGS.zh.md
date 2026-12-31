@@ -69,12 +69,37 @@ build/bfr.exe --linux-syscalls --no-cache --max-steps 1 --quiet --stats-json bui
 四次均验证了 localhost 证书链，返回相同的 47 字节，包含 `HTTP/1.0 200 OK` 和正文
 `BF TLS ok`。热缓存执行耗时为 13.210 至 14.823 秒。每次握手使用新的随机值。
 
+### 使用 RSA 证书的 JIT 热缓存测量
+
+这组测量使用另一份大小为 2,077,025 字节的 `build/https_client.bfc` 和配套的本地
+RSA 2048 证书链。构建 Windows x86-64 执行器后，用预编译的客体程序和配套的测试
+证书运行[本地服务器](examples/run_guest_https.py)。
+
+```powershell
+cargo build --release --locked --manifest-path stage0/bfr/Cargo.toml
+python examples/run_guest_https.py --program build/https_client.bfc --runner stage0/bfr/target/release/bfr.exe --jit --no-trace-syscalls
+```
+
+服务器和执行器均绑定到逻辑 CPU 4。每组使用同一份 BFC 的独立副本并隔离缓存。
+先运行一次生成缓存，再连续运行三次，从启动 Python 进程到脚本退出计时。
+检查日志中的 `native_bytes` 和已加载的原生区域数 `cached regions` 均大于零。
+下表按运行顺序列出三次壁钟时间，最后一列为 BFR 日志中 `run` 字段的中位数。
+
+| 组别 | 第一次 | 第二次 | 第三次 | BFR 执行时间中位数 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 11.659 秒 | 12.409 秒 | 12.397 秒 | 12.078 秒 |
+| 2 | 12.704 秒 | 13.391 秒 | 13.378 秒 | 13.005 秒 |
+
+六次运行均完成 TLS 1.2 握手和 localhost 证书链校验，返回与预期逐字节一致的
+47 字节响应，退出码均为零。第二组第一次热运行补编了一个区域。加载缓存耗时
+0.025 至 0.039 秒。最短的 BFR 执行时间为 11.423 秒，已超过端到端 10 秒的目标。
+
 ## 3. 表示与代码体积
 
 四条字节通道让 `w_add_const` 可以直接使用 BF 字节运算。从槽 0 开始，`a1#1`
 生成 442 条 BF 指令，`a1#4` 生成 515 条，`a1#0x12345678` 生成 1,563 条。
 
-单条指令的展开规模取决于操作和单元间距离。上述 HTTPS 构建平均每个 stage1
+单条指令的展开规模取决于操作和单元间距离。使用 EC 证书的 HTTPS 构建平均每个 stage1
 源码字符对应约 299 条 BF 指令。折叠可以把连续的指针移动合并成一次操作。
 布局与成本模型见 [REPRESENTATION.zh.md](REPRESENTATION.zh.md) 和
 [LOWERING.zh.md](LOWERING.zh.md)。
