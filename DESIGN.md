@@ -1,6 +1,6 @@
-# Architecture
-
 [简体中文](DESIGN.zh.md)
+
+# Architecture
 
 This document explains how the four stages fit together, why the boundaries are
 drawn where they are, and how memory and control flow are represented at each
@@ -105,7 +105,13 @@ for its aligned interior. The compiler derives a cell from the range's
 base and the word offset. It records partial boundary words explicitly
 so adjacent sections can share a word with different byte permissions.
 
-Outside kernel mode the compiler places these ranges after the ordinary
+Outside kernel mode, workspaces up to 3072 bytes get the first cells
+starting at 256. A larger dense workspace shares the address-ordered
+allocation pass with other writable words. For example, with
+`--ram-bytes 4096`, lower-address globals can still use direct accesses
+through cell 1024. Stack alignment and guest addresses stay the same.
+
+Outside kernel mode the compiler places the large zero-filled ranges after the ordinary
 writable words and ROM. Small globals and literals can then stay close to
 the registers regardless of the size of a zero-filled array. In kernel
 mode with such ranges, ROM comes first and writable memory follows in

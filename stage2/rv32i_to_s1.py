@@ -773,7 +773,10 @@ class RV32Compiler(LinuxSyscallsMixin):
         rom_first = self.kernel_mode and bool(zero_ends)
         if rom_first:
             alloc_rom()
-        if not self.kernel_mode:
+        # Give a small stack the first cells. If it would consume the
+        # entire static-access window, let the writable pass place RAM in
+        # address order so lower-address globals still get direct accesses.
+        if not self.kernel_mode and ram_words <= self.STATIC_CELL_MAX - self.MEM_CELL_BASE:
             alloc_run(ram_addrs, memory_cells)
         writable_addrs = (a for a in write_masks if a not in memory_cells)
         sparse_addrs = zero_ends if self.kernel_mode else ()

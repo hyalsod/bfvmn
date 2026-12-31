@@ -18,6 +18,37 @@ from rvasm import assemble
 
 
 class SparseMemoryTest(unittest.TestCase):
+    def test_dense_workspace_and_static_globals(self):
+        """Keep the workspace address and stack alignment across the layout cutover."""
+        asm = assemble("""
+main:
+    la t0, seed
+    lw a0, 0(t0)
+    sw a0, 60(sp)
+    lw a1, 60(sp)
+    ret
+.data
+seed: .word 0x01234567
+""")
+        limit = (RV32Compiler.STATIC_CELL_MAX - RV32Compiler.MEM_CELL_BASE) * 4
+        for size in (256, limit, limit + 4, 4096):
+            with self.subTest(size=size):
+                comp = RV32Compiler(asm.image, asm.symbols, asm.entry_addr,
+                                    sections=asm.symbol_json["sections"], ram_bytes=size)
+                addr = asm.symbols["seed"]["addr"]
+                cell = comp.memory_cells[addr]
+                self.assertEqual(comp.ram_base, comp.RAM_BASE)
+                self.assertEqual(comp.ram.base_cell < cell, size <= limit)
+                self.assertLessEqual(cell, comp.STATIC_CELL_MAX)
+                last = comp.ram_base + size - 4
+                self.assertEqual(comp.memory_cells[last], comp.ram.cell(size // 4 - 1))
+                source = comp.gen()
+                self.assertIn(addr, comp._mem_consts.values())
+                tape = run(source, limit=100_000).tapes[0]
+                self.assertEqual(tape[10:12], [0x01234567] * 2)
+                self.assertEqual(comp.sp_init, (comp.ram_base + size - 64) & ~15)
+                self.assertEqual(tape[comp.memory_cells[comp.sp_init + 60]], tape[cell])
+
     def test_initialization_order_and_chunking(self):
         # The writable data is allocated before ROM, while the executable
         # word is allocated last. Metadata order differs from both.
