@@ -1,7 +1,7 @@
 //! Keep a WALK's control byte and up to two other bytes in registers.
 //!
 //! The loop subtracts one from its nonzero control byte and transfers the
-//! remainder to the next control cell. The intervening effects are disjoint
+//! remainder to the next control cell. All other effects are disjoint
 //! from those two cells. Read the new control byte with a register addition
 //! so the backedge does not wait for a store and reload at the same address.
 //! R8D holds the control byte and R9D and EDI hold independent transfers
@@ -10,7 +10,7 @@
 //! for a single multiply on exit. Each iteration clears its sources. Finish
 //! commits pending additions and charges completed work even on a retry.
 
-use super::{Emitter, WalkEffect, WalkInfo};
+use super::{Emitter, WalkEffect};
 
 pub(super) struct Control<'a> {
     transfer_steps: i32,
@@ -18,28 +18,58 @@ pub(super) struct Control<'a> {
 }
 
 impl<'a> Control<'a> {
-    /// Return the control transfer and the remaining effects in their original order.
-    pub(super) fn detect(info: &'a WalkInfo) -> Option<(Self, &'a [WalkEffect])> {
-        let [decrement, middle @ .., transfer] = info.effects.get(..info.count as usize)? else {
+    /// Isolate the countdown in a private copy of one iteration. A transfer
+    /// anywhere after the decrement is safe if nothing else touches either
+    /// endpoint. In particular, an update to the next control byte must
+    /// still participate in the loop test and prevents this optimization.
+    pub(super) fn detect(
+        stride: i32,
+        effects: &'a mut [WalkEffect],
+    ) -> Option<(Self, &'a [WalkEffect])> {
+        let [decrement, rest @ ..] = effects else {
             return None;
         };
-        let next = info.stride;
-        if next == 0
+        if stride == 0
             || decrement.source != 0
             || decrement.transfer_steps != 0
             || decrement.amount as u8 != u8::MAX
-            || transfer.source != 0
-            || transfer.dest != next
-            || transfer.transfer_steps == 0
-            || middle.iter().any(|effect| {
-                matches!(effect.source, 0)
-                    || effect.source == next
-                    || (effect.transfer_steps != 0 && (effect.dest == 0 || effect.dest == next))
-            })
         {
             return None;
         }
+        let index = rest.iter().position(|effect| effect.source == 0)?;
+        let transfer = rest[index];
+        if transfer.dest != stride || transfer.transfer_steps == 0 {
+            return None;
+        }
         let transfer_steps = i32::try_from(transfer.transfer_steps).ok()?;
+        let control = |cell| cell == 0 || cell == stride;
+        for other in rest[..index].iter().chain(&rest[index + 1..]) {
+            if control(other.source) || (other.transfer_steps != 0 && control(other.dest)) {
+                return None;
+            }
+        }
+        rest[..=index].rotate_right(1);
+        let middle = &mut rest[1..];
+        // A marker written after the payload would hide the word and
+        // scalar suffixes. Move an add only across independent transfers.
+        // Keeping the order of dependent effects preserves the source
+        // values used both for the tape and for dynamic step accounting.
+        for i in 1..middle.len() {
+            let add = middle[i];
+            if add.transfer_steps != 0 {
+                continue;
+            }
+            let mut start = i;
+            while start > 0 {
+                let prev = middle[start - 1];
+                if prev.transfer_steps == 0 || prev.source == add.source || prev.dest == add.source
+                {
+                    break;
+                }
+                start -= 1;
+            }
+            middle[start..=i].rotate_right(1);
+        }
         Some((
             Self {
                 transfer_steps,
@@ -136,5 +166,42 @@ impl<'a> Control<'a> {
         e.emit(&[0x49, 0x01, 0xc6]); // add r14, rax
         e.emit(&[0x47, 0x88, 0x04, 0x2c]); // mov [r12+r13], r8b
         e.emit(&[0x45, 0x85, 0xc0]); // test r8d, r8d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Control, WalkEffect};
+    use crate::jit::walk_payload::Payload;
+
+    #[test]
+    fn trailing_marker_exposes_all_carries() {
+        // Interpreter equivalence alone would also pass without fusion.
+        // Check both directions and every possible control-transfer slot.
+        for stride in [-8, 8] {
+            let transfer = |source| WalkEffect {
+                source,
+                dest: source + stride,
+                transfer_steps: 19,
+                amount: 0,
+            };
+            let marker = WalkEffect {
+                source: stride + 7,
+                amount: 1,
+                ..WalkEffect::default()
+            };
+            for index in 1..=8 {
+                let mut effects = vec![WalkEffect {
+                    amount: -1,
+                    ..WalkEffect::default()
+                }];
+                effects.extend((1..=6).map(transfer));
+                effects.push(marker);
+                effects.insert(index, transfer(0));
+                let (mut control, body) = Control::detect(stride, &mut effects).unwrap();
+                let (_, body) = Payload::detect(stride, body).unwrap();
+                assert_eq!(control.split_scalars(stride, body), &[marker]);
+            }
+        }
     }
 }

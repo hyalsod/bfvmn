@@ -145,7 +145,12 @@ body and closing bracket across all iterations.
   so only the advancing boundary needs checking after the first iteration.
   Independent transfers can carry the control byte, up to two other bytes
   and a four-byte word in registers when the next iteration reads the same
-  cells. On exit or retry the emitter writes pending values to the tape and
+  cells. After the initial decrement, the control transfer can appear
+  anywhere if no other effect touches either endpoint. The native emitter
+  moves an arrival marker ahead of independent transfers in a private copy
+  of the loop body. This exposes consecutive payload bytes while preserving
+  the original instruction order for interpreter retries.
+  On exit or retry the emitter writes pending values to the tape and
   charges completed iterations. A retry resumes at the current cell. The
   opening bracket and dispatch count once per walk. Scans, even-step linear
   loops and walks with transfer weights above `i32::MAX` use Rust helpers.
@@ -179,7 +184,7 @@ body and closing bracket across all iterations.
   or corrupt cache is ignored and rebuilt.
 
 The cache key includes the program content hash and folding and optimization
-flags. The embedded native image uses `BFRN` version 10 and identifies the
+flags. The embedded native image uses `BFRN` version 11 and identifies the
 calling convention. If only the native version or calling convention differs,
 the runner can reuse the IR and regenerate machine code.
 

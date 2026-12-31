@@ -1619,10 +1619,15 @@ fn restores_source(prog: &Program, source: &Op, next: &Op, zeros: &ZeroCells) ->
 /// check only the advancing end on subsequent iterations. The last valid
 /// footprint includes the next control cell, even on a partial retry.
 fn emit_walk(e: &mut Emitter, info: &WalkInfo, pc: usize, weight: u32) {
-    let (mut control, body) = match walk_control::Control::detect(info) {
-        Some((control, body)) => (Some(control), body),
-        None => (None, &info.effects[..info.count as usize]),
-    };
+    // Only the native emitter may reorder independent effects. Keep the
+    // original IR and raw loop intact for interpreter fallback and retries.
+    let mut reordered = info.effects;
+    let count = info.count as usize;
+    let (mut control, body) =
+        match walk_control::Control::detect(info.stride, &mut reordered[..count]) {
+            Some((control, body)) => (Some(control), body),
+            None => (None, &info.effects[..count]),
+        };
     // Peel off independent carries before emitting the remaining effects.
     // The packed word may travel alongside the control and scalar bytes.
     let (payload, body) = match walk_payload::Payload::detect(info.stride, body) {
@@ -2599,7 +2604,7 @@ pub struct NativeImage<'a> {
 
 const IMAGE_MAGIC: &[u8; 4] = b"BFRN";
 // The calling convention and entry table format must match the emitter.
-const IMAGE_VERSION: u32 = 10;
+const IMAGE_VERSION: u32 = 11;
 const IMAGE_ABI: u8 = if cfg!(windows) { 2 } else { 0 };
 
 fn image_header(code_len: usize, regions: &[NativeRegion], whole: bool) -> Vec<u8> {

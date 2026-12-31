@@ -11,10 +11,10 @@ use std::path::Path;
 use std::process::Command;
 
 fn compare(name: &str, body: &str, classification: &str) {
-    compare_with_input(name, body, classification, &[]);
+    compare_with_input(name, body, classification, &[], "normal");
 }
 
-fn compare_with_input(name: &str, body: &str, classification: &str, bytes: &[u8]) {
+fn compare_with_input(name: &str, body: &str, classification: &str, bytes: &[u8], stop: &str) {
     let source = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("fusion-{}-{name}.bf", std::process::id()));
     let input = source.with_extension("bin");
@@ -37,9 +37,13 @@ fn compare_with_input(name: &str, body: &str, classification: &str, bytes: &[u8]
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{log}");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(stop == "tape")),
+            "{log}"
+        );
         assert!(log.contains(classification), "{log}");
-        assert!(log.contains(r#""stop":"normal""#), "{log}");
+        assert!(log.contains(&format!(r#""stop":"{stop}""#)), "{log}");
         let number = |key: &str| {
             log.split_once(&format!(r#""{key}":"#))
                 .unwrap()
@@ -78,7 +82,13 @@ fn repeated_empty_transfer_preserves_cache_footprint() {
     // hits and records the full shape, extending the dump by two cells.
     let mut input = vec![0; 255 * 255 - 2];
     input.extend([1, 1]);
-    compare_with_input("empty-transfer", ",[->[->>+<<]<]>[-]<", "cache=1 ", &input);
+    compare_with_input(
+        "empty-transfer",
+        ",[->[->>+<<]<]>[-]<",
+        "cache=1 ",
+        &input,
+        "normal",
+    );
 }
 
 #[test]
@@ -130,4 +140,42 @@ fn walk_carries_control_scalars_and_word() {
     let init = format!("+++{row}>>{row}{}", "<".repeat(14));
     let inspect = format!("{}{}", ">.".repeat(6), "<".repeat(30));
     compare("walk", &format!("{init}{walk}{inspect}"), "walk=1 ");
+}
+
+#[test]
+fn walk_transfers_control_before_arrival_marker() {
+    // Each row holds the counter, four payload bytes and a marker at +5.
+    // The first two walks mark three arrivals. The next two increment a
+    // destination or source after its transfer. The last consumes the next
+    // counter into the marker, so the walk must stop after just one row.
+    let forward = "[->>>>>>>>+<<<<<<<<]";
+    let backward = "[-<<<<<<<<+>>>>>>>>]";
+    for (name, start, transfer, tail, end) in [
+        ("walk-marker", 0, forward, ">>>>>>>>>+<<<<<", 24),
+        ("walk-marker-back", 24, backward, "<<<<<<<+<<<<<", 0),
+        ("walk-word-alias", 0, forward, ">>>>>>+<<", 24),
+        ("walk-source-alias", 0, forward, "<<+>>>>>>", 24),
+        ("walk-control-alias", 0, forward, ">>>>[->>>>>+<<<<<]", 8),
+    ] {
+        let init = format!("{}+++>+>->++>--<<<<", ">".repeat(start));
+        let lanes = format!(">{transfer}").repeat(4);
+        let walk = format!("[-{transfer}{lanes}{tail}]");
+        let inspect = format!(">.>.>.>.>.{}", "<".repeat(end + 5));
+        compare(name, &format!("{init}{walk}{inspect}"), "walk=1 ");
+    }
+}
+
+#[test]
+fn walk_retries_before_out_of_range_marker() {
+    // Six eight-cell rows fit after cell 2. On the last invocation, a
+    // seventh row fits through the last payload byte (cell 63), but the
+    // arrival marker at 64 fails. The interpreter must see all six
+    // completed rows and replay the seventh in the original order.
+    let mut input = vec![6; 255 * 255];
+    *input.last_mut().unwrap() = 8;
+    let transfer = "[->>>>>>>>+<<<<<<<<]";
+    let lanes = format!(">{transfer}").repeat(5);
+    let walk = format!("[-{transfer}{lanes}>>>>>>>>>+<<<<<<]");
+    let body = format!(",>+>->++>--->++++<<<<<{walk}{}", "<".repeat(48));
+    compare_with_input("walk-retry", &body, "walk=1 ", &input, "tape");
 }
