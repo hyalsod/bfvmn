@@ -8,8 +8,8 @@
 ## 目标与约束
 
 目标是真实的 Linux 内核，而不是一个 Linux-ABI 替代品。当前机器模型是
-单核 RV32IMA，支持 M/S/U 特权级、Zicsr、CLINT、PLIC 和 8250 UART，
-运行带内置 initramfs 的 nommu RV32 Linux 6.12 内核。机器模型由
+单核 RV32IMA，支持 M/S/U 特权级、Zicsr、CLINT、PLIC、8250 UART 和
+virtio-mmio 块设备，运行带 ext2 或 ext4 根盘的 Sv32 RV32 Linux 6.12 内核。机器模型由
 [`sim/spike_rv32sim.c`](../sim/spike_rv32sim.c) 实现，它的原生宿主构建可以把
 镜像启动到交互式 BusyBox ash shell。
 
@@ -43,25 +43,26 @@ Brainfuck 目标有以下约束：
 
 `../sim/spike_rv32sim.c` 用受限 C 子集实现该机器模型：
 
-- guest RAM：`0x80000000` 起 4 MiB，DTB 放在 `0x80200000`（顶部减 2 MiB）；
+- 客体 RAM 从 `0x80000000` 开始，共 16 MiB。DTB 位于 `0x80e00000`，距离
+  RAM 末尾 2 MiB。Linux 启动头将 S 态内核放在 `0x80400000`；
 - 未使用 `--linux-syscalls` 时，内核和 DTB 从 BF 输入流以 ASCII 十六进制
   读取：前 8 个十六进制字符是小端内核长度，随后是内核字节，最后是 DTB
   字节直到 EOF；
-- 使用 `--linux-syscalls` 时，BF 构建通过 `openat`/`read` 直接打开
-  `SPIKE_KERNEL_PATH` 和 `SPIKE_DTB_PATH`（默认是仓库根目录相对的
-  `examples/linux_kernel/build/phase0/vmlinux.sim.bin` 和
-  `examples/linux_kernel/build/phase0/virt4m.dtb`），每次读取上限为
-  4096 字节；
+- 使用 `--linux-syscalls` 时，BF 构建通过 `openat`/`read` 直接读取
+  `SPIKE_KERNEL_PATH`、`SPIKE_DTB_PATH` 和 `SPIKE_DISK_PATH`。内核、DTB 与根盘
+  的默认路径分别为 `examples/linux_kernel/build/phase0/vmlinux.sim.bin`、
+  `examples/linux_kernel/build/phase0/virt16m.dtb` 和
+  `examples/linux_kernel/build/phase0/rootfs.ext2`，均相对仓库根目录。每次读取
+  上限为 4096 字节，磁盘缓冲区最多容纳 4 MiB；
 - 加载进度和周期性 guest 进度日志以 `spike:` 前缀写到 BF 输出流；
   `--progress-steps N` 和 `--no-progress` 在宿主运行以及 BF 运行（`--` 之后）
   中控制周期 guest 报告；
 - UART THR 写入调用 `vm_putbyte`，因此 guest 控制台输出就是 BF stdout；
 - 原生和 BF 构建会等 ash 写出第一个 `# ` 提示符后再启用 UART 输入，避免
-   `/init` 初始化阶段消费命令字节；原生版本轮询宿主终端，BF 版本通过 syscall
+   `/sbin/init` 初始化阶段消费命令字节；原生版本轮询宿主终端，BF 版本通过 syscall
    transport 接收字节；
-- initramfs 以 `/bin/sh -i` 启动；BusyBox 启用 `CONFIG_FEATURE_SH_NOFORK`
-  并把启用的 applet 标记为 NOFORK，因此 `ls`、`uname`、`whoami` 等命令在
-  shell 进程内执行；原生冒烟测试通过模拟 console 发送 `pwd` 和 `true`；
+- 根盘包含普通的 static-PIE BusyBox ELF，`/sbin/init` 先挂载
+  procfs、sysfs、devpts 和 tmpfs，再启动 `/bin/sh -i`；
 - 64 位 CLINT/mcycle 状态用两个 32 位字表示；
 - 默认不设置 guest 指令超时，在 guest 写入结构化退出 mailbox 时从 `main_`
    返回；仍可用显式 `--max-steps` 做诊断限制；
@@ -74,7 +75,7 @@ Brainfuck 目标有以下约束：
 
 ### 2. 编译器大内存支持
 
-4 MiB guest RAM 有 1,048,576 个字。模拟器可以通过 24 位的 `fN%k` 和 `FN%k`
+16 MiB 客体 RAM 有 4,194,304 个字。模拟器可以通过 24 位的 `fN%k` 和 `FN%k`
 把整段 RAM 作为一个 bank 寻址。bank 大于 65,536 字时，stage2 选择这种形式，
 把基址放在第 65,536 槽或更高的位置，保证回退地址非负。每个 bank 最多容纳
 `1 << 24` 个字。
@@ -85,27 +86,20 @@ Brainfuck 目标有以下约束：
 
 ### 3. 验证
 
-原生运行会在 ash 第一个提示符后输入 `pwd` 和 `true`，然后发送 `exit`。
-启用 `CONFIG_BFVMN_SPIKE_EXIT` 后，panic 通知器会写入 panic mailbox 并结束
-运行。`test_spike_poweroff.sh` 和 `test_spike_reboot.sh` 分别覆盖两个 syscon
-值。BF 侧里程碑把同一模拟器使用 Linux syscall transport 编译为 `.bfc`。BF
-运行会留到单独的性能和 console 输入测量中。
+[原生测试](../README.zh.md#运行与验证)在 ash 第一个提示符后输入命令，检查运行时挂载、
+Sv32 访问保护与写时复制、磁盘持久化，以及关机和重启的 syscon 值。`exit` 结束 PID 1
+后，`CONFIG_BFVMN_SPIKE_EXIT` 的 panic 通知器写入 mailbox 并结束运行。
+[fastfetch 测试](../README.zh.md#运行-fastfetch)验证独立的上游 RV32 ELF。Sv32
+测试套件在原生 Spike 上运行。
 
 ### 4. 实验性直接内核降低
 
 直接降低不是当前路线。stage2 已支持内核镜像需要的特权子集：CSR 读写、
 RV32A 原子指令、`mret`、`wfi`、`ebreak`、`fence`、内核模式入口状态以及
 CLINT/UART 的 MMIO 钩子，但生成程序体积过大、不实用，并且模型缺少完整的
-trap、中断、特权级和用户态执行语义。实验入口是
-`../scripts/experimental/build_kernel_bf.py`：
-
-```text
-python examples/linux_kernel/scripts/experimental/build_kernel_bf.py \
-  examples/linux_kernel/build/phase0/vmlinux.sim.elf \
-  examples/linux_kernel/build/phase0/virt4m.dtb \
-  examples/linux_kernel/build/phase0/kernel.s1 \
-  examples/linux_kernel/build/phase0/kernel.bfc
-```
+trap、中断、特权级和用户态执行语义。[实验脚本](../scripts/experimental/build_kernel_bf.py)
+接收基址为 `0x80000000` 的无 MMU 内核 ELF 和适配 4 MiB RAM 布局的 DTB。脚本把
+DTB 放在 `0x80200000`。
 
 4 MiB 镜像中有 229,311 条 RISC-V 指令。在 Windows x86-64 的一次构建中，stage2
 生成 26,829,738 个 stage1 字符，用时 11.9 秒（`stage2 gen`）。流式翻译与压缩
@@ -123,11 +117,8 @@ python examples/linux_kernel/scripts/experimental/build_kernel_bf.py \
 
 ### 5. 执行后端状态
 
-非零的 `--max-steps` 会选择解释器。测量 JIT 启动和执行耗时时，可使用
-[SPIKE.zh.md](SPIKE.zh.md) 中的模拟器命令，读到指定的 guest 进度日志后停止。
-JIT 按每 256 条操作划分窗口，初始编译阈值为 65,536 次派发。整程序估计体积
-超出限制时，AOT 会在执行前选取部分区域编译。机器码预算和缓存规则见
-[运行器手册](../../../stage0/bfr/README.zh.md)。
+BF 执行后端、机器码预算和缓存选项见[运行器手册](../../../stage0/bfr/README.zh.md)。
+宿主运行方式和客体指令上限见[原生模拟器手册](SPIKE.zh.md)。
 
 直接降低内核时，优化器仍需在运行前处理整个内核的 IR。模拟器的 RV32 程序较小，
 并实现了客体启动所需的陷阱和中断。
@@ -135,7 +126,7 @@ JIT 按每 256 条操作划分窗口，初始编译阈值为 65,536 次派发。
 ## 文件
 
 - [`../sim/spike_rv32sim.c`](../sim/spike_rv32sim.c)：原生与 BF 兼容模拟器；
-- [`SPIKE.zh.md`](SPIKE.zh.md) 记录原生运行里程碑与 BF 实测耗时。
+- [`SPIKE.zh.md`](SPIKE.zh.md)：原生模拟器用法、磁盘模式和退出协议；
 - [`reports/sim_bf_spike.txt`](reports/sim_bf_spike.txt)：spike 测量结果；
 - [`../scripts/tools/make_spike_input.py`](../scripts/tools/make_spike_input.py)：
   把内核和 DTB 打包成模拟器使用的十六进制输入流；
@@ -143,4 +134,4 @@ JIT 按每 256 条操作划分窗口，初始编译阈值为 65,536 次派发。
   实验性的内核 ELF 与 DTB 直接降低为 stage1 与 `.bfc`；
 - [`../scripts/build/build_sim_kernel.sh`](../scripts/build/build_sim_kernel.sh)：
   内核构建入口；
-- [`../configs/sim-nommu-rv32.config`](../configs/sim-nommu-rv32.config)：内核配置。
+- [`../configs/sim-mmu-rv32.config`](../configs/sim-mmu-rv32.config)：内核配置。

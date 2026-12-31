@@ -1,12 +1,13 @@
 /*
- * spike_rv32sim.c - freestanding RV32IMA machine for booting the minimal
- * nommu Linux kernel, written in the C subset accepted by bfvmn.
+ * spike_rv32sim.c - freestanding RV32IMA machine for booting Linux.
  *
  * Machine model:
- *   - RV32IMA + Zicsr, M/S/U privilege, traps and interrupts
- *   - 4 MiB RAM at 0x80000000, kernel at RAM_BASE, DTB at 0x80200000
+ *   - RV32IMA + Zicsr, M/S/U privilege, traps and Sv32 address translation
+ *   - 16 MiB RAM at 0x80000000, DTB at 0x80e00000
  *   - CLINT (0x02000000), PLIC (0x0c000000), 8250 UART (0x10000000, IRQ 10)
- *   - a0 = 0, a1 = DTB_ADDR, a2 = 0, entry 0x80000000 in M-mode
+ *   - virtio-mmio block device (0x10001000, IRQ 1) when a disk is attached
+ *   - a0 = 0, a1 = DTB_ADDR, a2 = 0 at entry; the S-mode Image starts at
+ *     the offset in its RISC-V boot header, and M-mode starts at RAM_BASE
  *
  * BF build (without SPIKE_HOST):
  *   Without --linux-syscalls, the guest image is read from the BF input
@@ -29,7 +30,8 @@
  *
  * Host build (-DSPIKE_HOST):
  *   gcc -O2 -DSPIKE_HOST spike_rv32sim.c -o spike_rv32sim_host
- *   spike_rv32sim_host kernel.bin dtb [--interactive] [--input FILE]
+ *   spike_rv32sim_host kernel.bin dtb [--disk FILE | --disk-writeback FILE]
+ *       [--interactive] [--input FILE]
  *       [--max-steps N] [--progress-steps N | --no-progress]
  *   spike_rv32sim_host --hex spike_input.hex [--interactive] [--input FILE]
  *       [--max-steps N] [--progress-steps N | --no-progress]
@@ -52,6 +54,7 @@
 #ifdef _WIN32
 #include <conio.h>
 #include <io.h>
+#include <windows.h>
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -66,7 +69,12 @@ static unsigned char *host_input_data;
 static unsigned int host_input_len;
 static unsigned int host_input_pos;
 static unsigned int host_input_eof;
-#ifndef _WIN32
+#ifdef _WIN32
+static int host_stdin_fd;
+static HANDLE host_stdin_handle;
+static DWORD host_stdin_type;
+static int host_stdin_console;
+#else
 static int host_stdin_flags = -1;
 static struct termios host_stdin_termios;
 static int host_stdin_termios_saved;
@@ -92,7 +100,15 @@ static void vm_putbyte(int byte) {
  * command is displayed exactly once and Ctrl-C reaches the guest shell. */
 static void host_prepare_stdin(void) {
 #ifdef _WIN32
-    /* _getch() already bypasses console echo and waits for individual keys. */
+    DWORD mode;
+    host_stdin_fd = _fileno(stdin);
+    if (host_stdin_fd < 0) {
+        host_input_eof = 1u;
+        return;
+    }
+    host_stdin_handle = (HANDLE)_get_osfhandle(host_stdin_fd);
+    host_stdin_type = GetFileType(host_stdin_handle);
+    host_stdin_console = GetConsoleMode(host_stdin_handle, &mode) != 0;
 #else
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (flags >= 0) {
@@ -103,7 +119,7 @@ static void host_prepare_stdin(void) {
         struct termios raw = host_stdin_termios;
         raw.c_lflag &= (tcflag_t)~(ICANON | ECHO | ISIG);
         raw.c_iflag &= (tcflag_t)~(IXON | ICRNL);
-        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VMIN] = 1;
         raw.c_cc[VTIME] = 0;
         if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0)
             host_stdin_termios_saved = 1;
@@ -122,8 +138,7 @@ static void host_restore_stdin(void) {
 
 static int host_read_stdin(unsigned char *byte) {
 #ifdef _WIN32
-    int fd = _fileno(stdin);
-    if (_isatty(fd)) {
+    if (host_stdin_console) {
         int c;
         if (!_kbhit())
             return 0;
@@ -140,7 +155,21 @@ static int host_read_stdin(unsigned char *byte) {
         *byte = (unsigned char)c;
         return 1;
     }
-    return _read(fd, byte, 1) == 1;
+    if (host_stdin_type == FILE_TYPE_PIPE) {
+        DWORD available;
+        DWORD bytes_read;
+        /* The guest must keep running while the writer waits for its output. */
+        if (PeekNamedPipe(host_stdin_handle, NULL, 0, NULL, &available, NULL)) {
+            if (available == 0)
+                return 0;
+            if (ReadFile(host_stdin_handle, byte, 1, &bytes_read, NULL) && bytes_read == 1)
+                return 1;
+        }
+    } else if (_read(host_stdin_fd, byte, 1) == 1) {
+        return 1;
+    }
+    host_input_eof = 1u;
+    return 0;
 #else
     fd_set readfds;
     struct timeval timeout;
@@ -154,7 +183,7 @@ static int host_read_stdin(unsigned char *byte) {
     n = read(STDIN_FILENO, byte, 1);
     if (n == 1)
         return 1;
-    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
         host_input_eof = 1u;
     return 0;
 #endif
@@ -169,7 +198,10 @@ static int host_read_stdin(unsigned char *byte) {
 #define SPIKE_KERNEL_PATH "examples/linux_kernel/build/phase0/vmlinux.sim.bin"
 #endif
 #ifndef SPIKE_DTB_PATH
-#define SPIKE_DTB_PATH "examples/linux_kernel/build/phase0/virt4m.dtb"
+#define SPIKE_DTB_PATH "examples/linux_kernel/build/phase0/virt16m.dtb"
+#endif
+#ifndef SPIKE_DISK_PATH
+#define SPIKE_DISK_PATH "examples/linux_kernel/build/phase0/rootfs.ext2"
 #endif
 
 #ifndef SPIKE_PROGRESS_STEPS
@@ -184,8 +216,15 @@ static unsigned int spike_progress_steps = SPIKE_PROGRESS_STEPS;
 #define SPIKE_INPUT_POLL_STEPS 100000u
 
 #define RAM_BASE 0x80000000u
-#define RAM_SIZE (4u * 1024u * 1024u)
+#define RAM_SIZE (16u * 1024u * 1024u)
 #define DTB_ADDR (RAM_BASE + RAM_SIZE - 0x200000u)
+#define DISK_SIZE (4u * 1024u * 1024u)
+#define VIRTIO_BASE 0x10001000u
+#define VIRTIO_SIZE 0x00001000u
+#define VIRTIO_IRQ 1u
+#define VIRTIO_QUEUE_MAX 64u
+#define VIRTIO_SECTOR_SIZE 512u
+#define VIRTIO_BLK_F_FLUSH (1u << 9)
 
 #define SPIKE_STOP_NONE 0u
 #define SPIKE_STOP_PANIC 1u
@@ -266,25 +305,60 @@ static void spike_log_flush(void) {
 #define UART_SIZE 0x00000100u
 #define UART_IRQ 10u
 
+#define MSTATUS_SIE (1u << 1)
+#define MSTATUS_SPIE (1u << 5)
+#define MSTATUS_SPP (1u << 8)
+#define MSTATUS_SUM (1u << 18)
+#define MSTATUS_MXR (1u << 19)
 #define MSTATUS_MIE (1u << 3)
 #define MSTATUS_MPIE (1u << 7)
 #define MSTATUS_MPP_SHIFT 11
 #define MSTATUS_MPP_MASK (3u << 11)
+#define MSTATUS_MPRV (1u << 17)
+#define SSTATUS_MASK (MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | \
+                      MSTATUS_SUM | MSTATUS_MXR)
 
+#define MIP_SSIP (1u << 1)
 #define MIP_MSIP (1u << 3)
+#define MIP_STIP (1u << 5)
 #define MIP_MTIP (1u << 7)
+#define MIP_SEIP (1u << 9)
 #define MIP_MEIP (1u << 11)
 
+#define MIE_SSIE (1u << 1)
 #define MIE_MSIE (1u << 3)
+#define MIE_STIE (1u << 5)
 #define MIE_MTIE (1u << 7)
+#define MIE_SEIE (1u << 9)
 #define MIE_MEIE (1u << 11)
 
 #define CAUSE_MISALIGNED_FETCH 0u
 #define CAUSE_INSTRUCTION_FAULT 1u
 #define CAUSE_ILLEGAL_INSN 2u
 #define CAUSE_BREAKPOINT 3u
+#define CAUSE_MISALIGNED_LOAD 4u
+#define CAUSE_LOAD_ACCESS 5u
+#define CAUSE_MISALIGNED_STORE 6u
+#define CAUSE_STORE_ACCESS 7u
 #define CAUSE_ECALL_U 8u
+#define CAUSE_ECALL_S 9u
 #define CAUSE_ECALL_M 11u
+#define CAUSE_INST_PAGE_FAULT 12u
+#define CAUSE_LOAD_PAGE_FAULT 13u
+#define CAUSE_STORE_PAGE_FAULT 15u
+
+#define ACCESS_READ 1u
+#define ACCESS_WRITE 2u
+#define ACCESS_EXEC 4u
+
+#define PTE_V 0x001u
+#define PTE_R 0x002u
+#define PTE_W 0x004u
+#define PTE_X 0x008u
+#define PTE_U 0x010u
+#define PTE_G 0x020u
+#define PTE_A 0x040u
+#define PTE_D 0x080u
 
 /* Small CPU state first; guest_ram is the only large .bss array. */
 static unsigned int regs[32];
@@ -304,14 +378,16 @@ static unsigned int mcountinhibit;
 static unsigned int pmpcfg[4];
 static unsigned int pmpaddr[16];
 
-static unsigned int sstatus;
-static unsigned int sie;
+static unsigned int medeleg;
+static unsigned int mideleg;
 static unsigned int stvec;
 static unsigned int sscratch;
 static unsigned int sepc;
 static unsigned int scause;
 static unsigned int stval;
 static unsigned int satp;
+static unsigned int scounteren;
+static unsigned int sbi_timer_armed;
 
 static unsigned int mcycle_lo;
 static unsigned int mcycle_hi;
@@ -354,7 +430,33 @@ static unsigned int plic_prio[96];
 static unsigned int plic_enable[2][32];
 static unsigned int plic_claimed[2][3];
 static unsigned int plic_threshold[2];
-static unsigned int plic_ext_pending;
+
+/* Virtio-mmio block device state.  Only queue 0 is implemented. */
+static unsigned int virtio_status;
+static unsigned int virtio_features_sel;
+static unsigned int virtio_driver_features_sel;
+static unsigned int virtio_driver_features_lo;
+static unsigned int virtio_driver_features_hi;
+static unsigned int virtio_queue_sel;
+static unsigned int virtio_queue_num;
+static unsigned int virtio_queue_ready;
+static unsigned int virtio_queue_desc_lo;
+static unsigned int virtio_queue_desc_hi;
+static unsigned int virtio_queue_avail_lo;
+static unsigned int virtio_queue_avail_hi;
+static unsigned int virtio_queue_used_lo;
+static unsigned int virtio_queue_used_hi;
+static unsigned int virtio_interrupt_status;
+static unsigned int virtio_last_avail;
+static unsigned int virtio_disk_sectors;
+#ifdef SPIKE_HOST
+static unsigned char *host_disk_snapshot;
+static FILE *host_disk_file;
+#else
+static unsigned int disk_ram[DISK_SIZE / 4u];
+#endif
+
+static unsigned int kernel_load_offset;
 
 #ifdef SPIKE_HOST
 static void uart_feed_rx(void);
@@ -364,12 +466,33 @@ static unsigned int uart_input_eof;
 static void uart_feed_rx(void);
 #endif
 
-/* 4 MiB guest RAM stored as 32-bit words so aligned fetches and input
- * loading touch one indexed cell instead of four byte accesses. */
+/* Guest RAM stored as 32-bit words so aligned fetches and input loading
+ * touch one indexed cell instead of four byte accesses. */
 static unsigned int guest_ram[RAM_SIZE / 4u];
+
+/* Fetches use a separate last-page cache so data accesses cannot evict the
+ * current code page. Data TLB tags contain the virtual page, privilege,
+ * SUM/MXR, a valid bit and the completed access checks for this page. */
+#define TLB_ENTRIES 16u
+#define TLB_MASK (TLB_ENTRIES - 1u)
+#define TLB_VALID (1u << 5)
+#define TLB_PERMISSIONS (ACCESS_READ | ACCESS_WRITE | ACCESS_EXEC)
+static unsigned int fetch_tag;
+static unsigned int fetch_base;
+static unsigned int tlb_tag[TLB_ENTRIES];
+static unsigned int tlb_base[TLB_ENTRIES];
+
+static void tlb_flush(void) {
+    unsigned int i;
+    fetch_tag = 0u;
+    for (i = 0u; i < TLB_ENTRIES; i++)
+        tlb_tag[i] = 0u;
+}
 
 static void plic_update(void);
 static void uart_update(void);
+static int plic_ctx_pending(unsigned int ctx);
+static int virtio_irq_line(void);
 
 /* ---- small helpers ---- */
 
@@ -392,7 +515,7 @@ static unsigned int mulhu32(unsigned int a, unsigned int b) {
 
 static int in_ram(unsigned int addr, unsigned int size) {
     /* Unsigned subtraction also rejects addresses below RAM_BASE. */
-    return addr - RAM_BASE <= RAM_SIZE - size;
+    return size <= RAM_SIZE && addr - RAM_BASE <= RAM_SIZE - size;
 }
 
 static unsigned int ram_read8(unsigned int off) {
@@ -504,10 +627,15 @@ static int mtime_lt_mtimecmp(void) {
 
 static unsigned int get_mip(void) {
     unsigned int mip = mip_sw;
-    if (timer_pending())
+    if (timer_pending()) {
         mip |= MIP_MTIP;
-    if (plic_ext_pending)
+        if (sbi_timer_armed)
+            mip |= MIP_STIP;
+    }
+    if (plic_ctx_pending(0u))
         mip |= MIP_MEIP;
+    if (plic_ctx_pending(1u))
+        mip |= MIP_SEIP;
     if (msip)
         mip |= MIP_MSIP;
     return mip;
@@ -523,19 +651,53 @@ static int uart_irq_line(void) {
     return 0;
 }
 
-/* UART is the only wired source. Its bit is in the first word of both
- * contexts, so a priority scan cannot select any other interrupt. */
-static int plic_deliverable(unsigned int ctx) {
-    unsigned int mask = 1u << UART_IRQ;
-    return (plic_enable[ctx][0] & mask) && !(plic_claimed[ctx][0] & mask) &&
-           plic_prio[UART_IRQ] > plic_threshold[ctx];
+static int virtio_irq_line(void) {
+    return virtio_interrupt_status != 0u;
+}
+
+static int irq_line(unsigned int irq) {
+    if (irq == UART_IRQ)
+        return uart_irq_line();
+    if (irq == VIRTIO_IRQ)
+        return virtio_irq_line();
+    return 0;
+}
+
+static int plic_deliverable(unsigned int ctx, unsigned int irq) {
+    unsigned int word = irq >> 5;
+    unsigned int bit = 1u << (irq & 31u);
+    if (ctx > 1u || irq == 0u || irq >= 96u)
+        return 0;
+    if (!irq_line(irq))
+        return 0;
+    if (!(plic_enable[ctx][word] & bit))
+        return 0;
+    if (plic_claimed[ctx][word] & bit)
+        return 0;
+    return plic_prio[irq] > plic_threshold[ctx];
+}
+
+static int plic_ctx_pending(unsigned int ctx) {
+    if (ctx > 1u)
+        return 0;
+    /* irq_line() currently has only these two physical sources. */
+    return plic_deliverable(ctx, UART_IRQ) ||
+           plic_deliverable(ctx, VIRTIO_IRQ);
 }
 
 static unsigned int plic_claim(unsigned int ctx) {
-    if (ctx > 1u || !uart_irq_line() || !plic_deliverable(ctx))
+    unsigned int best_irq = 0u;
+    if (ctx > 1u)
         return 0u;
-    plic_claimed[ctx][0] |= 1u << UART_IRQ;
-    return UART_IRQ;
+    /* At equal priority the lower interrupt ID wins. */
+    if (plic_deliverable(ctx, VIRTIO_IRQ))
+        best_irq = VIRTIO_IRQ;
+    if (plic_deliverable(ctx, UART_IRQ) &&
+        (!best_irq || plic_prio[UART_IRQ] > plic_prio[VIRTIO_IRQ]))
+        best_irq = UART_IRQ;
+    if (best_irq)
+        plic_claimed[ctx][best_irq >> 5] |= 1u << (best_irq & 31u);
+    return best_irq;
 }
 
 static void plic_complete(unsigned int ctx, unsigned int irq) {
@@ -546,12 +708,10 @@ static void plic_complete(unsigned int ctx, unsigned int irq) {
     word = irq >> 5;
     bit = 1u << (irq & 31u);
     plic_claimed[ctx][word] &= ~bit;
-    plic_update();
 }
 
 static void plic_update(void) {
-    plic_ext_pending = uart_irq_line() &&
-                       (plic_deliverable(0u) || plic_deliverable(1u));
+    /* Pending state is derived from the device lines on demand. */
 }
 
 static unsigned int plic_read32(unsigned int addr) {
@@ -564,7 +724,13 @@ static unsigned int plic_read32(unsigned int addr) {
     }
     if (off >= 0x1000u && off < 0x1080u) {
         unsigned int word = (off - 0x1000u) >> 2;
-        return word == 0u && uart_irq_line() ? 1u << UART_IRQ : 0u;
+        unsigned int value = 0u;
+        unsigned int irq;
+        for (irq = word * 32u; irq < word * 32u + 32u && irq < 96u; irq++) {
+            if (irq_line(irq))
+                value |= 1u << (irq & 31u);
+        }
+        return value;
     }
     if (off >= 0x2000u && off < 0x4000u) {
         unsigned int rel = off - 0x2000u;
@@ -595,7 +761,6 @@ static void plic_write32(unsigned int addr, unsigned int val) {
         unsigned int irq = off >> 2;
         if (irq < 96u)
             plic_prio[irq] = val & 7u;
-        plic_update();
         return;
     }
     if (off >= 0x2000u && off < 0x4000u) {
@@ -604,7 +769,6 @@ static void plic_write32(unsigned int addr, unsigned int val) {
         unsigned int word = (rel & 0x7fu) >> 2;
         if (ctx < 2u && word < 32u)
             plic_enable[ctx][word] = val;
-        plic_update();
         return;
     }
     if (off >= 0x200000u) {
@@ -615,7 +779,6 @@ static void plic_write32(unsigned int addr, unsigned int val) {
             return;
         if (reg == 0u) {
             plic_threshold[ctx] = val & 7u;
-            plic_update();
         } else if (reg == 4u) {
             plic_complete(ctx, val);
         }
@@ -664,7 +827,8 @@ static void record_stop(unsigned int reason, unsigned int code,
 static void uart_feed_rx(void) {
     unsigned int irq_bit = 1u << (UART_IRQ % 32u);
     /* Keep one byte in flight until the PLIC claim has been completed. */
-    if (plic_claimed[0][UART_IRQ / 32u] & irq_bit)
+    if ((plic_claimed[0][UART_IRQ / 32u] |
+         plic_claimed[1][UART_IRQ / 32u]) & irq_bit)
         return;
 #ifdef SPIKE_HOST
     if (uart_input_armed && !uart_rx_pending && host_input_data &&
@@ -777,6 +941,547 @@ static void uart_write8(unsigned int off, unsigned int val) {
     uart_update();
 }
 
+/* ---- SBI (M-mode firmware emulation for S-mode Linux) ---- */
+
+static int sbi_extension_supported(unsigned int eid) {
+    if (eid == 0x10u)
+        return 1; /* BASE */
+    if (eid == 0x54494d45u)
+        return 1; /* TIME */
+    if (eid == 0x735049u)
+        return 1; /* IPI */
+    if (eid == 0x52464e43u)
+        return 1; /* RFENCE */
+    if (eid == 0x53525354u)
+        return 1; /* SRST */
+    return 0;
+}
+
+static void sbi_legacy_call(unsigned int eid) {
+    if (eid == 0u) { /* SET_TIMER */
+        mtimecmp_lo = regs[10];
+        mtimecmp_hi = regs[11];
+        sbi_timer_armed = 1u;
+        regs[10] = 0u;
+        return;
+    }
+    if (eid == 1u) { /* CONSOLE_PUTCHAR */
+        uart_write8(0u, regs[10] & 0xffu);
+        regs[10] = 0u;
+        return;
+    }
+    if (eid == 2u) { /* CONSOLE_GETCHAR */
+        uart_feed_rx();
+        if (uart_rx_pending) {
+            regs[10] = uart_rx_byte & 0xffu;
+            uart_rx_pending = 0u;
+            plic_update();
+        } else {
+            regs[10] = 0xffffffffu;
+        }
+        return;
+    }
+    if (eid == 8u) { /* SHUTDOWN */
+        record_stop(SPIKE_STOP_POWERDOWN, BFVMN_TEST_POWEROFF, BFVMN_TEST_BASE);
+        regs[10] = 0u;
+        return;
+    }
+    if (eid == 5u || eid == 6u) { /* REMOTE_SFENCE_VMA[_ASID] */
+        /* A full local flush also covers legacy requests targeting hart 0. */
+        tlb_flush();
+    }
+    regs[10] = 0u;
+}
+
+static void sbi_v02_call(void) {
+    unsigned int eid = regs[17];
+    unsigned int fid = regs[16];
+    unsigned int a0 = regs[10];
+    unsigned int a1 = regs[11];
+    unsigned int a2 = regs[12];
+    unsigned int err = 0u;
+    unsigned int val = 0u;
+
+    if (eid == 0x10u) { /* BASE */
+        if (fid == 0u) {
+            val = 2u; /* SBI v0.2 */
+        } else if (fid == 1u) {
+            val = 1u;
+        } else if (fid == 2u) {
+            val = 1u;
+        } else if (fid == 3u) {
+            val = (unsigned int)sbi_extension_supported(a0);
+        } else if (fid == 4u || fid == 5u || fid == 6u) {
+            val = 0u;
+        } else {
+            err = (unsigned int)-2;
+        }
+    } else if (eid == 0x54494d45u) { /* TIME */
+        if (fid == 0u) {
+            mtimecmp_lo = a0;
+            mtimecmp_hi = a1;
+            sbi_timer_armed = 1u;
+        } else {
+            err = (unsigned int)-2;
+        }
+    } else if (eid == 0x735049u) { /* IPI */
+        if (fid != 0u) {
+            err = (unsigned int)-2;
+        } else if (a1 == 0xffffffffu || (a1 == 0u && (a0 & 1u))) {
+            mip_sw |= MIP_SSIP;
+        }
+    } else if (eid == 0x52464e43u) { /* RFENCE */
+        if (fid > 2u) {
+            err = (unsigned int)-2;
+        } else if (fid != 0u &&
+                   (a1 == 0xffffffffu || (a1 == 0u && (a0 & 1u)))) {
+            tlb_flush();
+        }
+    } else if (eid == 0x53525354u) { /* SRST */
+        if (fid == 0u) {
+            if (a0 == 0u)
+                record_stop(SPIKE_STOP_POWERDOWN, BFVMN_TEST_POWEROFF,
+                            BFVMN_TEST_BASE);
+            else
+                record_stop(SPIKE_STOP_REBOOT, BFVMN_TEST_REBOOT,
+                            BFVMN_TEST_BASE);
+        } else {
+            err = (unsigned int)-2;
+        }
+    } else {
+        err = (unsigned int)-2;
+    }
+    (void)a2;
+    regs[10] = err;
+    regs[11] = val;
+}
+
+static void sbi_call(void) {
+    unsigned int eid = regs[17];
+    if (eid <= 8u)
+        sbi_legacy_call(eid);
+    else
+        sbi_v02_call();
+}
+
+/* ---- virtio-mmio block device ---- */
+
+static int virtio_phys_read16(unsigned int addr, unsigned int *val) {
+    if (!in_ram(addr, 2u))
+        return 0;
+    *val = ram_read(addr - RAM_BASE, 2u);
+    return 1;
+}
+
+static int virtio_phys_write16(unsigned int addr, unsigned int val) {
+    if (!in_ram(addr, 2u))
+        return 0;
+    ram_write(addr - RAM_BASE, 2u, val);
+    return 1;
+}
+
+static int virtio_phys_read32(unsigned int addr, unsigned int *val) {
+    if (!in_ram(addr, 4u))
+        return 0;
+    *val = ram_read(addr - RAM_BASE, 4u);
+    return 1;
+}
+
+static int virtio_phys_write32(unsigned int addr, unsigned int val) {
+    if (!in_ram(addr, 4u))
+        return 0;
+    ram_write(addr - RAM_BASE, 4u, val);
+    return 1;
+}
+
+/* The caller validates the entire DMA and disk range before transferring. */
+static int disk_transfer(unsigned int addr, unsigned int off,
+                         unsigned int len, int to_guest) {
+#ifdef SPIKE_HOST
+    unsigned char *guest = (unsigned char *)guest_ram + (addr - RAM_BASE);
+    if (host_disk_file) {
+        if (fseek(host_disk_file, (long)off, SEEK_SET) != 0)
+            return 0;
+        if (to_guest)
+            return fread(guest, 1, len, host_disk_file) == len;
+        return fwrite(guest, 1, len, host_disk_file) == len;
+    }
+    if (to_guest)
+        memcpy(guest, host_disk_snapshot + off, len);
+    else
+        memcpy(host_disk_snapshot + off, guest, len);
+#else
+    unsigned int guest_off = addr - RAM_BASE;
+    /* Linux block DMA is normally word-aligned. Keep the byte path for
+     * individual unaligned segments without imposing alignment on the ring. */
+    if (((guest_off | off) & 3u) == 0u) {
+        while (len >= 4u) {
+            if (to_guest)
+                guest_ram[guest_off >> 2] = disk_ram[off >> 2];
+            else
+                disk_ram[off >> 2] = guest_ram[guest_off >> 2];
+            guest_off += 4u;
+            off += 4u;
+            len -= 4u;
+        }
+    }
+    while (len) {
+        unsigned int shift = (off & 3u) * 8u;
+        unsigned int word = disk_ram[off >> 2];
+        if (to_guest) {
+            ram_write8(guest_off, (word >> shift) & 0xffu);
+        } else {
+            unsigned int byte = ram_read8(guest_off);
+            disk_ram[off >> 2] =
+                (word & ~(0xffu << shift)) | (byte << shift);
+        }
+        guest_off++;
+        off++;
+        len--;
+    }
+#endif
+    return 1;
+}
+
+static int disk_flush(void) {
+#ifdef SPIKE_HOST
+    if (host_disk_file) {
+        if (fflush(host_disk_file) != 0)
+            return 0;
+#ifdef _WIN32
+        return _commit(_fileno(host_disk_file)) == 0;
+#else
+        return fsync(fileno(host_disk_file)) == 0;
+#endif
+    }
+#endif
+    return 1;
+}
+
+static unsigned int virtio_ring_slot(unsigned int idx) {
+    return idx & (virtio_queue_num - 1u);
+}
+
+static void virtio_complete(unsigned int head, unsigned int len) {
+    unsigned int used_idx;
+    unsigned int entry;
+    if (!virtio_queue_used_lo || !virtio_queue_num ||
+        virtio_queue_num > VIRTIO_QUEUE_MAX)
+        return;
+    if (!virtio_phys_read16(virtio_queue_used_lo + 2u, &used_idx))
+        return;
+    entry = virtio_queue_used_lo + 4u +
+            virtio_ring_slot(used_idx) * 8u;
+    virtio_phys_write32(entry, head);
+    virtio_phys_write32(entry + 4u, len);
+    virtio_phys_write16(virtio_queue_used_lo + 2u, used_idx + 1u);
+    virtio_interrupt_status |= 1u;
+}
+
+static void virtio_handle_request(unsigned int head) {
+    unsigned int idx = head;
+    unsigned int steps = 0u;
+    unsigned int desc_addr;
+    unsigned int addr;
+    unsigned int len;
+    unsigned int flags;
+    unsigned int next;
+    unsigned int header_addr = 0u;
+    unsigned int header_len = 0u;
+    unsigned int req_type = 0u;
+    unsigned int sector = 0u;
+    unsigned int sector_hi = 0u;
+    unsigned int addr_hi;
+    unsigned int disk_off;
+    unsigned int disk_end = virtio_disk_sectors * VIRTIO_SECTOR_SIZE;
+    unsigned int status_addr = 0u;
+    unsigned int status = 0u;
+    unsigned int used_len = 0u;
+    unsigned int have_status = 0u;
+    unsigned int get_id_written = 0u;
+
+    /* The head contains the 16-byte, device-readable request header. */
+    desc_addr = virtio_queue_desc_lo + idx * 16u;
+    if (!virtio_phys_read32(desc_addr, &addr) ||
+        !virtio_phys_read32(desc_addr + 4u, &addr_hi) ||
+        !virtio_phys_read32(desc_addr + 8u, &header_len) ||
+        !virtio_phys_read16(desc_addr + 12u, &flags) ||
+        !virtio_phys_read16(desc_addr + 14u, &next)) {
+        virtio_complete(head, 0u);
+        return;
+    }
+    header_addr = addr;
+    if (addr_hi || header_len < 16u || flags != 1u ||
+        !in_ram(header_addr, 16u)) {
+        virtio_complete(head, 0u);
+        return;
+    }
+    if (!virtio_phys_read32(header_addr, &req_type) ||
+        !virtio_phys_read32(header_addr + 8u, &sector) ||
+        !virtio_phys_read32(header_addr + 12u, &sector_hi)) {
+        virtio_complete(head, 0u);
+        return;
+    }
+    disk_off = sector * VIRTIO_SECTOR_SIZE;
+    if (req_type <= 1u) {
+        if (sector_hi || sector >= virtio_disk_sectors)
+            status = 1u;
+    } else if (req_type != 4u && req_type != 8u) {
+        status = 2u; /* VIRTIO_BLK_S_UNSUPP */
+    }
+
+    idx = next;
+    for (;;) {
+        if (++steps >= virtio_queue_num) {
+            status = 1u;
+            break;
+        }
+        if (idx >= virtio_queue_num) {
+            status = 1u;
+            break;
+        }
+        desc_addr = virtio_queue_desc_lo + idx * 16u;
+        if (!virtio_phys_read32(desc_addr, &addr) ||
+            !virtio_phys_read32(desc_addr + 4u, &addr_hi) ||
+            !virtio_phys_read32(desc_addr + 8u, &len) ||
+            !virtio_phys_read16(desc_addr + 12u, &flags) ||
+            !virtio_phys_read16(desc_addr + 14u, &next)) {
+            status = 1u;
+            break;
+        }
+        if (!(flags & 1u)) {
+            /* Last descriptor is the 1-byte device-writable status. */
+            if (!addr_hi && len && flags == 2u && in_ram(addr, 1u)) {
+                status_addr = addr;
+                have_status = 1u;
+            }
+            break;
+        }
+        idx = next;
+        if (status)
+            continue;
+        if (addr_hi || (flags & ~3u) || !len || !in_ram(addr, len)) {
+            status = 1u;
+            continue;
+        }
+        if (req_type <= 1u) { /* IN / OUT */
+            int to_guest = req_type == 0u;
+            if (((flags & 2u) != 0u) != to_guest ||
+                len > disk_end - disk_off ||
+                !disk_transfer(addr, disk_off, len, to_guest)) {
+                status = 1u;
+            } else {
+                disk_off += len;
+                if (to_guest)
+                    used_len += len;
+            }
+        } else if (req_type == 8u) { /* GET_ID */
+            static const char id[] = "bfvmn-disk";
+            unsigned int i;
+            if (!(flags & 2u)) {
+                status = 1u;
+                continue;
+            }
+            for (i = 0u; i < len && get_id_written < 20u; i++) {
+                unsigned int ch = get_id_written < sizeof(id) ?
+                    (unsigned int)(unsigned char)id[get_id_written] : 0u;
+                ram_write8(addr - RAM_BASE + i, ch);
+                get_id_written++;
+                used_len++;
+            }
+        } else { /* FLUSH has no data descriptors. */
+            status = 1u;
+        }
+    }
+    if (!have_status) {
+        virtio_complete(head, used_len);
+        return;
+    }
+    if (status == 0u && req_type == 4u && !disk_flush())
+        status = 1u;
+    ram_write8(status_addr - RAM_BASE, status);
+    used_len += 1u;
+    virtio_complete(head, used_len);
+}
+
+static void virtio_process_queue(void) {
+    unsigned int avail_idx;
+    unsigned int processed = 0u;
+    if (!(virtio_status & 4u) || !virtio_queue_ready || !virtio_disk_sectors)
+        return;
+    if (!virtio_queue_num || virtio_queue_num > VIRTIO_QUEUE_MAX ||
+        (virtio_queue_num & (virtio_queue_num - 1u)) ||
+        virtio_queue_desc_hi || virtio_queue_avail_hi || virtio_queue_used_hi ||
+        (virtio_queue_desc_lo & 15u) || (virtio_queue_avail_lo & 1u) ||
+        (virtio_queue_used_lo & 3u) ||
+        !in_ram(virtio_queue_desc_lo, virtio_queue_num * 16u) ||
+        !in_ram(virtio_queue_avail_lo, 4u + virtio_queue_num * 2u) ||
+        !in_ram(virtio_queue_used_lo, 4u + virtio_queue_num * 8u))
+        return;
+    if (!virtio_phys_read16(virtio_queue_avail_lo + 2u, &avail_idx))
+        return;
+    if (((avail_idx - virtio_last_avail) & 0xffffu) > virtio_queue_num)
+        return;
+    while (virtio_last_avail != avail_idx) {
+        unsigned int slot = virtio_ring_slot(virtio_last_avail);
+        unsigned int head;
+        if (++processed > VIRTIO_QUEUE_MAX)
+            break;
+        if (!virtio_phys_read16(virtio_queue_avail_lo + 4u + slot * 2u,
+                                &head))
+            break;
+        virtio_last_avail = (virtio_last_avail + 1u) & 0xffffu;
+        if (head < virtio_queue_num)
+            virtio_handle_request(head);
+    }
+}
+
+static unsigned int virtio_read_config(unsigned int off, unsigned int size) {
+    unsigned int rel = off - 0x100u;
+    unsigned int word_idx = rel >> 2;
+    unsigned int shift = (rel & 3u) * 8u;
+    unsigned int word = 0u;
+    if (word_idx == 0u)
+        word = virtio_disk_sectors;
+    else if (word_idx == 1u)
+        word = 0u;
+    else
+        return 0u;
+    if (size == 4u)
+        return word;
+    if (size == 2u)
+        return (word >> shift) & 0xffffu;
+    if (size == 1u)
+        return (word >> shift) & 0xffu;
+    return 0u;
+}
+
+static unsigned int virtio_read32(unsigned int off) {
+    if (off == 0x000u)
+        return 0x74726976u; /* magic "virt" */
+    if (off == 0x004u)
+        return 2u; /* modern virtio-mmio */
+    if (off == 0x008u)
+        return virtio_disk_sectors ? 2u : 0u; /* block device or empty slot */
+    if (off == 0x00cu)
+        return 0x554d4551u;
+    if (off == 0x010u) {
+        if (virtio_features_sel == 1u)
+            return 1u; /* VIRTIO_F_VERSION_1 */
+#ifdef SPIKE_HOST
+        if (virtio_features_sel == 0u && host_disk_file)
+            return VIRTIO_BLK_F_FLUSH;
+#endif
+        return 0u;
+    }
+    if (off == 0x034u)
+        return virtio_queue_sel == 0u ? VIRTIO_QUEUE_MAX : 0u;
+    if (off == 0x038u)
+        return virtio_queue_num;
+    if (off == 0x044u)
+        return virtio_queue_ready;
+    if (off == 0x060u)
+        return virtio_interrupt_status;
+    if (off == 0x070u)
+        return virtio_status;
+    if (off == 0x0fcu)
+        return 0u; /* config generation */
+    if (off >= 0x100u && off < 0x108u)
+        return virtio_read_config(off, 4u);
+    return 0u;
+}
+
+static void virtio_reset(void) {
+    virtio_status = 0u;
+    virtio_features_sel = 0u;
+    virtio_driver_features_sel = 0u;
+    virtio_driver_features_lo = 0u;
+    virtio_driver_features_hi = 0u;
+    virtio_queue_sel = 0u;
+    virtio_queue_num = 0u;
+    virtio_queue_ready = 0u;
+    virtio_queue_desc_lo = 0u;
+    virtio_queue_desc_hi = 0u;
+    virtio_queue_avail_lo = 0u;
+    virtio_queue_avail_hi = 0u;
+    virtio_queue_used_lo = 0u;
+    virtio_queue_used_hi = 0u;
+    virtio_interrupt_status = 0u;
+    virtio_last_avail = 0u;
+}
+
+static void virtio_write32(unsigned int off, unsigned int val) {
+    if (off == 0x014u) {
+        virtio_features_sel = val;
+        return;
+    }
+    if (off == 0x020u) {
+        if (virtio_driver_features_sel == 0u)
+            virtio_driver_features_lo = val;
+        else
+            virtio_driver_features_hi = val;
+        return;
+    }
+    if (off == 0x024u) {
+        virtio_driver_features_sel = val;
+        return;
+    }
+    if (off == 0x030u) {
+        virtio_queue_sel = val;
+        return;
+    }
+    if (off == 0x038u) {
+        virtio_queue_num = val;
+        return;
+    }
+    if (off == 0x044u) {
+        virtio_queue_ready = val ? 1u : 0u;
+        if (!val)
+            virtio_last_avail = 0u;
+        return;
+    }
+    if (off == 0x050u) {
+        if (val == 0u)
+            virtio_process_queue();
+        return;
+    }
+    if (off == 0x064u) {
+        virtio_interrupt_status &= ~val;
+        return;
+    }
+    if (off == 0x070u) {
+        if (val == 0u)
+            virtio_reset();
+        else
+            virtio_status = val;
+        return;
+    }
+    if (off == 0x080u) {
+        virtio_queue_desc_lo = val;
+        return;
+    }
+    if (off == 0x084u) {
+        virtio_queue_desc_hi = val;
+        return;
+    }
+    if (off == 0x090u) {
+        virtio_queue_avail_lo = val;
+        return;
+    }
+    if (off == 0x094u) {
+        virtio_queue_avail_hi = val;
+        return;
+    }
+    if (off == 0x0a0u) {
+        virtio_queue_used_lo = val;
+        return;
+    }
+    if (off == 0x0a4u) {
+        virtio_queue_used_hi = val;
+        return;
+    }
+}
+
 /* ---- bus ---- */
 
 static unsigned int mmio_read(unsigned int addr, unsigned int size) {
@@ -805,6 +1510,14 @@ static unsigned int mmio_read(unsigned int addr, unsigned int size) {
     if (addr >= UART_BASE && addr - UART_BASE <= UART_SIZE - size) {
         if (size == 1u)
             return uart_read8(addr - UART_BASE);
+        return 0;
+    }
+    if (addr >= VIRTIO_BASE && addr - VIRTIO_BASE <= VIRTIO_SIZE - size) {
+        unsigned int off = addr - VIRTIO_BASE;
+        if (size == 4u)
+            return virtio_read32(off);
+        if (off >= 0x100u)
+            return virtio_read_config(off, size);
         return 0;
     }
     return 0;
@@ -838,6 +1551,11 @@ static void mmio_write(unsigned int addr, unsigned int size, unsigned int val) {
             uart_write8(addr - UART_BASE, val);
         return;
     }
+    if (addr >= VIRTIO_BASE && addr - VIRTIO_BASE <= VIRTIO_SIZE - size) {
+        if (size == 4u)
+            virtio_write32(addr - VIRTIO_BASE, val);
+        return;
+    }
     if (size == 4u && addr >= BFVMN_TEST_BASE &&
         addr - BFVMN_TEST_BASE < BFVMN_TEST_SIZE) {
         if (addr == BFVMN_TEST_BASE && val == BFVMN_TEST_POWEROFF)
@@ -854,18 +1572,245 @@ static void mmio_write(unsigned int addr, unsigned int size, unsigned int val) {
     }
 }
 
-static unsigned int bus_read(unsigned int addr, unsigned int size) {
-    if (in_ram(addr, size))
-        return ram_read(addr - RAM_BASE, size);
-    return mmio_read(addr, size);
+static int is_mmio(unsigned int addr, unsigned int size) {
+    if (addr >= CLINT_BASE && addr - CLINT_BASE <= CLINT_SIZE - size)
+        return 1;
+    if (addr >= PLIC_BASE && addr - PLIC_BASE <= PLIC_SIZE - size)
+        return 1;
+    if (addr >= UART_BASE && addr - UART_BASE <= UART_SIZE - size)
+        return 1;
+    if (addr >= VIRTIO_BASE && addr - VIRTIO_BASE <= VIRTIO_SIZE - size)
+        return 1;
+    if (addr >= BFVMN_TEST_BASE &&
+        addr - BFVMN_TEST_BASE <= BFVMN_TEST_SIZE - size)
+        return 1;
+    return 0;
 }
 
-static void bus_write(unsigned int addr, unsigned int size, unsigned int val) {
-    if (in_ram(addr, size)) {
-        ram_write(addr - RAM_BASE, size, val);
-        return;
+/* ---- Sv32 MMU ---- */
+
+/* Check leaf permissions and update the accessed and dirty bits in RAM. */
+static int pte_access_ok(unsigned int pte, unsigned int access,
+                         unsigned int pte_addr, unsigned int effective_priv) {
+    unsigned int u = (pte & PTE_U) ? 1u : 0u;
+    unsigned int need_r = (access & ACCESS_READ) != 0u;
+    unsigned int need_w = (access & ACCESS_WRITE) != 0u;
+    unsigned int need_x = (access & ACCESS_EXEC) != 0u;
+    unsigned int newpte = pte;
+
+    if (need_w && !(pte & PTE_W))
+        return 0;
+    if (need_r &&
+        !(pte & (PTE_R | ((mstatus & MSTATUS_MXR) ? PTE_X : 0u))))
+        return 0;
+    if (need_x && !(pte & PTE_X))
+        return 0;
+
+    if (effective_priv == 0u) {
+        if (!u)
+            return 0;
+    } else {
+        if (need_x) {
+            if (u)
+                return 0;
+        } else if (u && !(mstatus & MSTATUS_SUM)) {
+            return 0;
+        }
     }
-    mmio_write(addr, size, val);
+
+    if (!(newpte & PTE_A))
+        newpte |= PTE_A;
+    if (need_w && !(newpte & PTE_D))
+        newpte |= PTE_D;
+    if (newpte != pte)
+        ram_write(pte_addr - RAM_BASE, 4u, newpte);
+    return 1;
+}
+
+/* Return the trap cause on failure. Sv32 PPNs can address 34 bits, but
+ * addresses above 32 bits have no backing on this machine. */
+static unsigned int walk_sv32(unsigned int va, unsigned int access,
+                              unsigned int effective_priv,
+                              unsigned int *pa_out) {
+    unsigned int ppn;
+    unsigned int page_fault;
+    unsigned int access_fault;
+    int level;
+
+    if (access == ACCESS_EXEC) {
+        page_fault = CAUSE_INST_PAGE_FAULT;
+        access_fault = CAUSE_INSTRUCTION_FAULT;
+    } else if (access & ACCESS_WRITE) {
+        page_fault = CAUSE_STORE_PAGE_FAULT;
+        access_fault = CAUSE_STORE_ACCESS;
+    } else {
+        page_fault = CAUSE_LOAD_PAGE_FAULT;
+        access_fault = CAUSE_LOAD_ACCESS;
+    }
+    ppn = satp & 0x3fffffu;
+    for (level = 1; level >= 0; level--) {
+        unsigned int vpn = (va >> (12 + 10 * level)) & 0x3ffu;
+        unsigned int pte_addr = (ppn << 12) + vpn * 4u;
+        unsigned int pte;
+        if (ppn > 0xfffffu || !in_ram(pte_addr, 4u))
+            return access_fault;
+        pte = ram_read(pte_addr - RAM_BASE, 4u);
+        if (!(pte & PTE_V) || ((pte & PTE_W) && !(pte & PTE_R)))
+            return page_fault;
+        ppn = pte >> 10;
+        if (pte & (PTE_R | PTE_X)) {
+            unsigned int offset_mask = level ? 0x3fffffu : 0xfffu;
+            if ((level && (ppn & 0x3ffu)) ||
+                !pte_access_ok(pte, access, pte_addr, effective_priv))
+                return page_fault;
+            if (ppn > 0xfffffu)
+                return access_fault;
+            *pa_out = (ppn << 12) | (va & offset_mask);
+            return 0u;
+        }
+        if (pte & (PTE_U | PTE_A | PTE_D))
+            return page_fault;
+    }
+    return page_fault;
+}
+
+static unsigned int translate_data(unsigned int va, unsigned int access,
+                                   unsigned int *pa_out) {
+    unsigned int effective_priv = priv;
+    unsigned int index;
+    unsigned int tag;
+    unsigned int old_tag;
+    unsigned int cause;
+
+    if (priv == 3u && (mstatus & MSTATUS_MPRV))
+        effective_priv = (mstatus & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT;
+    if (effective_priv == 3u || !(satp >> 31)) {
+        *pa_out = va;
+        return 0u;
+    }
+    tag = (va & ~0xfffu) | (effective_priv << 3) | TLB_VALID |
+          ((mstatus & (MSTATUS_SUM | MSTATUS_MXR)) >> 12);
+    index = (va >> 12) & TLB_MASK;
+    old_tag = tlb_tag[index];
+    if ((old_tag & ~TLB_PERMISSIONS) == tag && (old_tag & access) == access) {
+        *pa_out = tlb_base[index] | (va & 0xfffu);
+        return 0u;
+    }
+    cause = walk_sv32(va, access, effective_priv, pa_out);
+    if (!cause) {
+        /* A first store must walk if the entry was filled by a read, so
+         * any hardware dirty-bit update uses the current leaf PTE. */
+        tlb_tag[index] = tag | access | ACCESS_READ;
+        tlb_base[index] = *pa_out & ~0xfffu;
+    }
+    return cause;
+}
+
+static unsigned int translate_fetch(unsigned int va, unsigned int *pa_out) {
+    unsigned int tag;
+    unsigned int cause;
+
+    if (priv == 3u || !(satp >> 31)) {
+        *pa_out = va;
+        return 0u;
+    }
+    tag = (va & ~0xfffu) | (priv << 3) | TLB_VALID;
+    if (fetch_tag == tag) {
+        *pa_out = fetch_base | (va & 0xfffu);
+        return 0u;
+    }
+    cause = walk_sv32(va, ACCESS_EXEC, priv, pa_out);
+    if (!cause) {
+        fetch_tag = tag;
+        fetch_base = *pa_out & ~0xfffu;
+    }
+    return cause;
+}
+
+/* On a split access, report the first failing byte to the trap handler. */
+static unsigned int mem_read(unsigned int *addr, unsigned int size,
+                             unsigned int *val) {
+    unsigned int va = *addr;
+    unsigned int pa;
+    unsigned int v = 0u;
+    unsigned int i;
+    unsigned int cause;
+
+    if ((va & 0xfffu) <= 0x1000u - size) {
+        cause = translate_data(va, ACCESS_READ, &pa);
+        if (cause)
+            return cause;
+        if (in_ram(pa, size)) {
+            *val = ram_read(pa - RAM_BASE, size);
+            return 0u;
+        }
+        if ((pa & (size - 1u)) == 0u && is_mmio(pa, size)) {
+            *val = mmio_read(pa, size);
+            return 0u;
+        }
+        return CAUSE_LOAD_ACCESS;
+    }
+
+    for (i = 0u; i < size; i++) {
+        cause = translate_data(va + i, ACCESS_READ, &pa);
+        if (cause) {
+            *addr = va + i;
+            return cause;
+        }
+        if (in_ram(pa, 1u)) {
+            v |= ram_read8(pa - RAM_BASE) << (i * 8u);
+        } else {
+            *addr = va + i;
+            return CAUSE_LOAD_ACCESS;
+        }
+    }
+    *val = v;
+    return 0u;
+}
+
+static void ram_store(unsigned int pa, unsigned int size, unsigned int val) {
+    ram_write(pa - RAM_BASE, size, val);
+    if (reservation_valid &&
+        (pa - reservation_addr < 4u || reservation_addr - pa < size))
+        reservation_valid = 0u;
+}
+
+static unsigned int mem_write(unsigned int *addr, unsigned int size,
+                              unsigned int val) {
+    unsigned int va = *addr;
+    unsigned int pa;
+    unsigned int i;
+    unsigned int cause;
+
+    if ((va & 0xfffu) <= 0x1000u - size) {
+        cause = translate_data(va, ACCESS_WRITE, &pa);
+        if (cause)
+            return cause;
+        if (in_ram(pa, size)) {
+            ram_store(pa, size, val);
+            return 0u;
+        }
+        if ((pa & (size - 1u)) == 0u && is_mmio(pa, size)) {
+            mmio_write(pa, size, val);
+            return 0u;
+        }
+        return CAUSE_STORE_ACCESS;
+    }
+
+    for (i = 0u; i < size; i++) {
+        cause = translate_data(va + i, ACCESS_WRITE, &pa);
+        if (cause) {
+            *addr = va + i;
+            return cause;
+        }
+        if (in_ram(pa, 1u)) {
+            ram_store(pa, 1u, val >> (i * 8u));
+        } else {
+            *addr = va + i;
+            return CAUSE_STORE_ACCESS;
+        }
+    }
+    return 0u;
 }
 
 /* ---- CSRs ---- */
@@ -921,11 +1866,13 @@ static unsigned int csr_read(unsigned int csr) {
     if (csr == 0xc82u)
         return minstret_hi;
     if (csr == 0x100u)
-        return sstatus;
+        return mstatus & SSTATUS_MASK;
     if (csr == 0x104u)
-        return sie;
+        return mie & mideleg;
     if (csr == 0x105u)
         return stvec;
+    if (csr == 0x106u)
+        return scounteren;
     if (csr == 0x140u)
         return sscratch;
     if (csr == 0x141u)
@@ -935,9 +1882,13 @@ static unsigned int csr_read(unsigned int csr) {
     if (csr == 0x143u)
         return stval;
     if (csr == 0x144u)
-        return get_mip() & sie;
+        return get_mip() & mideleg;
     if (csr == 0x180u)
         return satp;
+    if (csr == 0x302u)
+        return medeleg;
+    if (csr == 0x303u)
+        return mideleg;
     return 0;
 }
 
@@ -1010,15 +1961,19 @@ static void csr_write(unsigned int csr, unsigned int val) {
         return;
     }
     if (csr == 0x100u) {
-        sstatus = val;
+        mstatus = (mstatus & ~SSTATUS_MASK) | (val & SSTATUS_MASK);
         return;
     }
     if (csr == 0x104u) {
-        sie = val;
+        mie = (mie & ~mideleg) | (val & mideleg);
         return;
     }
     if (csr == 0x105u) {
         stvec = val;
+        return;
+    }
+    if (csr == 0x106u) {
+        scounteren = val;
         return;
     }
     if (csr == 0x140u) {
@@ -1037,18 +1992,31 @@ static void csr_write(unsigned int csr, unsigned int val) {
         stval = val;
         return;
     }
+    if (csr == 0x144u) {
+        mip_sw = (mip_sw & ~MIP_SSIP) | (val & MIP_SSIP);
+        return;
+    }
     if (csr == 0x180u) {
         satp = val;
+        tlb_flush();
+        return;
+    }
+    if (csr == 0x302u) {
+        medeleg = val;
+        return;
+    }
+    if (csr == 0x303u) {
+        mideleg = val;
         return;
     }
 }
 
 /* ---- traps ---- */
 
-/* Trap entry disables M-mode interrupts. Only a SYSTEM instruction can
+/* M-mode trap entry disables M-mode interrupts. Only a SYSTEM instruction can
  * enable them again, and it synchronizes counters before changing state. */
-static unsigned int trap(unsigned int epc, unsigned int cause, unsigned int tval,
-                         int interrupt) {
+static unsigned int trap_m(unsigned int epc, unsigned int cause,
+                           unsigned int tval, int interrupt) {
     unsigned int old_mie;
     mepc = epc;
     mcause = (interrupt ? 0x80000000u : 0u) | cause;
@@ -1063,6 +2031,34 @@ static unsigned int trap(unsigned int epc, unsigned int cause, unsigned int tval
     if (interrupt && (mtvec & 3u) == 1u)
         return (mtvec & ~3u) + 4u * cause;
     return mtvec & ~3u;
+}
+
+static unsigned int trap_s(unsigned int epc, unsigned int cause,
+                           unsigned int tval, int interrupt) {
+    unsigned int old_sie;
+    sepc = epc;
+    scause = (interrupt ? 0x80000000u : 0u) | cause;
+    stval = tval;
+    old_sie = (mstatus & MSTATUS_SIE) ? 1u : 0u;
+    mstatus &= ~(MSTATUS_SIE | MSTATUS_SPIE);
+    mstatus |= old_sie << 5;
+    mstatus &= ~MSTATUS_SPP;
+    mstatus |= (priv & 1u) << 8;
+    priv = 1u;
+    reservation_valid = 0u;
+    if (interrupt && (stvec & 3u) == 1u)
+        return (stvec & ~3u) + 4u * cause;
+    return stvec & ~3u;
+}
+
+static unsigned int take_trap(unsigned int epc, unsigned int cause,
+                              unsigned int tval, int interrupt) {
+    if (priv < 3u) {
+        unsigned int deleg = interrupt ? mideleg : medeleg;
+        if ((deleg >> cause) & 1u)
+            return trap_s(epc, cause, tval, interrupt);
+    }
+    return trap_m(epc, cause, tval, interrupt);
 }
 
 /* ---- instruction execution ---- */
@@ -1102,7 +2098,7 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
             res = a & imm;
         else if (funct3 == 1u) {
             if (funct7 != 0u) {
-                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+                return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
             res = a << shamt;
         } else {
@@ -1111,7 +2107,7 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
             else if (funct7 == 0x20u)
                 res = (unsigned int)((int)a >> shamt);
             else {
-                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+                return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
         }
         set_rd(rd, res);
@@ -1170,7 +2166,7 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
                 else if (funct7 == 0x20u)
                     res = (unsigned int)((int)a >> (b & 31u));
                 else {
-                    return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+                    return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
                 }
             } else if (funct3 == 6u)
                 res = a | b;
@@ -1180,36 +2176,50 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
         set_rd(rd, res);
     } else if (opcode == 0x03u) { /* LOAD */
         unsigned int addr = regs[rs1] + (unsigned int)sext12(insn >> 20);
-        unsigned int v;
+        unsigned int v = 0u;
+        unsigned int cause;
         if (funct3 == 0u) {
-            v = bus_read(addr, 1u);
+            cause = mem_read(&addr, 1u, &v);
+            if (cause)
+                return take_trap(cur_pc, cause, addr, 0);
             set_rd(rd, (unsigned int)((int)(v << 24) >> 24));
         } else if (funct3 == 1u) {
-            v = bus_read(addr, 2u);
+            cause = mem_read(&addr, 2u, &v);
+            if (cause)
+                return take_trap(cur_pc, cause, addr, 0);
             set_rd(rd, (unsigned int)((int)(v << 16) >> 16));
         } else if (funct3 == 2u) {
-            set_rd(rd, bus_read(addr, 4u));
+            cause = mem_read(&addr, 4u, &v);
+            if (cause)
+                return take_trap(cur_pc, cause, addr, 0);
+            set_rd(rd, v);
         } else if (funct3 == 4u) {
-            set_rd(rd, bus_read(addr, 1u) & 0xffu);
+            cause = mem_read(&addr, 1u, &v);
+            if (cause)
+                return take_trap(cur_pc, cause, addr, 0);
+            set_rd(rd, v & 0xffu);
         } else if (funct3 == 5u) {
-            set_rd(rd, bus_read(addr, 2u) & 0xffffu);
+            cause = mem_read(&addr, 2u, &v);
+            if (cause)
+                return take_trap(cur_pc, cause, addr, 0);
+            set_rd(rd, v & 0xffffu);
         } else {
-            return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+            return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
         }
     } else if (opcode == 0x23u) { /* STORE */
         unsigned int v = ((insn >> 25) << 5) | ((insn >> 7) & 0x1fu);
         unsigned int addr = regs[rs1] + (unsigned int)sext12(v);
+        unsigned int cause;
         if (funct3 == 0u)
-            bus_write(addr, 1u, regs[rs2]);
+            cause = mem_write(&addr, 1u, regs[rs2]);
         else if (funct3 == 1u)
-            bus_write(addr, 2u, regs[rs2]);
+            cause = mem_write(&addr, 2u, regs[rs2]);
         else if (funct3 == 2u)
-            bus_write(addr, 4u, regs[rs2]);
-        else {
-            return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-        }
-        if (reservation_valid && reservation_addr == addr)
-            reservation_valid = 0u;
+            cause = mem_write(&addr, 4u, regs[rs2]);
+        else
+            return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+        if (cause)
+            return take_trap(cur_pc, cause, addr, 0);
     } else if (opcode == 0x63u) { /* BRANCH */
         unsigned int a = regs[rs1];
         unsigned int b = regs[rs2];
@@ -1227,7 +2237,7 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
         else if (funct3 == 7u)
             take = (a >= b);
         else {
-            return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+            return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
         }
         if (take) {
             unsigned int v = ((insn >> 31) << 12) |
@@ -1247,7 +2257,7 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
     } else if (opcode == 0x67u) { /* JALR */
         unsigned int target;
         if (funct3 != 0u) {
-            return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+            return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
         }
         target = (regs[rs1] + (unsigned int)sext12(insn >> 20)) & ~1u;
         set_rd(rd, cur_pc + 4u);
@@ -1262,16 +2272,20 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
         sync_counters();
         if (funct3 == 0u) {
             if (insn == 0x00000073u) { /* ECALL */
-                return trap(cur_pc, (priv == 3u) ? CAUSE_ECALL_M : CAUSE_ECALL_U, 0, 0);
-            }
-            if (insn == 0x00100073u) { /* EBREAK */
-                return trap(cur_pc, CAUSE_BREAKPOINT, cur_pc, 0);
-            }
-            if (insn == 0x30200073u) { /* MRET */
+                if (priv == 1u) {
+                    sbi_call();
+                } else if (priv == 0u) {
+                    return take_trap(cur_pc, CAUSE_ECALL_U, 0, 0);
+                } else {
+                    return take_trap(cur_pc, CAUSE_ECALL_M, 0, 0);
+                }
+            } else if (insn == 0x00100073u) { /* EBREAK */
+                return take_trap(cur_pc, CAUSE_BREAKPOINT, cur_pc, 0);
+            } else if (insn == 0x30200073u) { /* MRET */
                 unsigned int mpp;
                 unsigned int mpie;
                 if (priv < 3u) {
-                    return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+                    return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
                 }
                 mpp = (mstatus >> MSTATUS_MPP_SHIFT) & 3u;
                 mpie = (mstatus & MSTATUS_MPIE) ? 1u : 0u;
@@ -1279,20 +2293,22 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
                 mstatus |= mpie << 3;
                 mstatus |= MSTATUS_MPIE;
                 mstatus &= ~MSTATUS_MPP_MASK;
+                if (mpp != 3u)
+                    mstatus &= ~MSTATUS_MPRV;
                 priv = mpp;
                 next_pc = mepc;
             } else if (insn == 0x10200073u) { /* SRET */
                 unsigned int spp;
                 unsigned int spie;
                 if (priv < 1u) {
-                    return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+                    return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
                 }
-                spp = (sstatus >> 8) & 1u;
-                spie = (sstatus & (1u << 5)) ? 1u : 0u;
-                sstatus &= ~(1u << 1);
-                sstatus |= spie << 1;
-                sstatus |= (1u << 5);
-                sstatus &= ~(1u << 8);
+                spp = (mstatus >> 8) & 1u;
+                spie = (mstatus & MSTATUS_SPIE) ? 1u : 0u;
+                mstatus &= ~(MSTATUS_SIE | MSTATUS_SPIE);
+                mstatus |= spie << 1;
+                mstatus |= MSTATUS_SPIE;
+                mstatus &= ~MSTATUS_SPP;
                 priv = spp;
                 next_pc = sepc;
             } else if (insn == 0x10500073u) { /* WFI */
@@ -1308,10 +2324,13 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
                             mtime_hi++;
                     }
                 }
-            } else if (funct7 == 0x09u) {
-                /* SFENCE.VMA and other fence-like system instructions. */
+            } else if (funct7 == 0x09u && rd == 0u) {
+                if (priv < 1u)
+                    return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+                /* Address and ASID operands are ignored by this small TLB. */
+                tlb_flush();
             } else {
-                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+                return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
         } else {
             unsigned int csr = (insn >> 20) & 0xfffu;
@@ -1320,7 +2339,7 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
             unsigned int nv;
             int do_write = 1;
             if (((csr >> 8) & 3u) > priv) {
-                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+                return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
             old = csr_read(csr);
             nv = old;
@@ -1333,7 +2352,7 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
                 nv = old & ~src;
                 do_write = (src != 0u);
             } else {
-                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+                return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
             }
             if (do_write)
                 csr_write(csr, nv);
@@ -1342,24 +2361,38 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
     } else if (opcode == 0x2fu) { /* AMO */
         unsigned int funct5 = insn >> 27;
         unsigned int addr = regs[rs1];
-        if (funct3 != 2u) {
-            return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-        }
+        unsigned int access = funct5 == 0x02u ? ACCESS_READ : ACCESS_WRITE;
+        unsigned int pa;
+        unsigned int cause;
+        if (funct3 != 2u || (funct5 == 0x02u && rs2 != 0u) ||
+            (funct5 > 0x03u && funct5 != 0x04u && funct5 != 0x08u &&
+             funct5 != 0x0cu && funct5 != 0x10u && funct5 != 0x14u &&
+             funct5 != 0x18u && funct5 != 0x1cu))
+            return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+        if (addr & 3u)
+            return take_trap(cur_pc, access == ACCESS_READ ?
+                             CAUSE_MISALIGNED_LOAD : CAUSE_MISALIGNED_STORE,
+                             addr, 0);
+        cause = translate_data(addr, access, &pa);
+        if (cause)
+            return take_trap(cur_pc, cause, addr, 0);
+        if (!in_ram(pa, 4u))
+            return take_trap(cur_pc, access == ACCESS_READ ?
+                             CAUSE_LOAD_ACCESS : CAUSE_STORE_ACCESS, addr, 0);
         if (funct5 == 0x02u) { /* LR.W */
-            unsigned int old = bus_read(addr, 4u);
             reservation_valid = 1u;
-            reservation_addr = addr;
-            set_rd(rd, old);
+            reservation_addr = pa;
+            set_rd(rd, ram_read(pa - RAM_BASE, 4u));
         } else if (funct5 == 0x03u) { /* SC.W */
-            if (reservation_valid && reservation_addr == addr) {
-                bus_write(addr, 4u, regs[rs2]);
+            if (reservation_valid && reservation_addr == pa) {
+                ram_store(pa, 4u, regs[rs2]);
                 set_rd(rd, 0u);
             } else {
                 set_rd(rd, 1u);
             }
             reservation_valid = 0u;
         } else {
-            unsigned int old = bus_read(addr, 4u);
+            unsigned int old = ram_read(pa - RAM_BASE, 4u);
             unsigned int b = regs[rs2];
             unsigned int nv;
             if (funct5 == 0x01u)
@@ -1378,21 +2411,18 @@ static unsigned int exec_insn(unsigned int insn, unsigned int cur_pc) {
                 nv = ((int)old > (int)b) ? old : b;
             else if (funct5 == 0x18u)
                 nv = (old < b) ? old : b;
-            else if (funct5 == 0x1cu)
+            else /* AMOMAXU.W */
                 nv = (old > b) ? old : b;
-            else {
-                return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
-            }
-            bus_write(addr, 4u, nv);
+            ram_store(pa, 4u, nv);
             set_rd(rd, old);
         }
     } else {
-        return trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
+        return take_trap(cur_pc, CAUSE_ILLEGAL_INSN, insn, 0);
     }
     return next_pc;
 }
 
-static unsigned int highest_interrupt(unsigned int pending) {
+static unsigned int highest_m_interrupt(unsigned int pending) {
     if (pending & MIE_MEIE)
         return 11u;
     if (pending & MIE_MSIE)
@@ -1402,14 +2432,42 @@ static unsigned int highest_interrupt(unsigned int pending) {
     return 0;
 }
 
+static unsigned int highest_s_interrupt(unsigned int pending) {
+    if (pending & MIE_SEIE)
+        return 9u;
+    if (pending & MIE_SSIE)
+        return 1u;
+    if (pending & MIE_STIE)
+        return 5u;
+    return 0;
+}
+
 /* ---- reset and main loop ---- */
 
 static void reset_cpu(void) {
     /* All other state is zero-initialized in .bss and this runs once. */
-    pc = RAM_BASE;
-    priv = 3u;
+    pc = RAM_BASE + kernel_load_offset;
+    if (kernel_load_offset != 0u) {
+        /* S-mode Linux image: M-mode firmware state is preconfigured. */
+        priv = 1u;
+        mstatus = 0u;
+        medeleg = 0xb1ffu;
+        mideleg = 0x222u;
+        mcounteren = 7u;
+        scounteren = 7u;
+    } else {
+        /* Bare-metal M-mode image (nommu test kernel). */
+        priv = 3u;
+        mstatus = 0u;
+        medeleg = 0u;
+        mideleg = 0u;
+        mcounteren = 0u;
+        scounteren = 0u;
+    }
+    satp = 0u;
     mtimecmp_lo = 0xffffffffu;
     mtimecmp_hi = 0xffffffffu;
+    sbi_timer_armed = 0u;
     regs[10] = 0u;          /* a0 = hartid */
     regs[11] = DTB_ADDR;    /* a1 = DTB */
     regs[12] = 0u;          /* a2 = 0 */
@@ -1417,6 +2475,7 @@ static void reset_cpu(void) {
     uart_boot_match = 0u;
     uart_boot_seen = 0u;
     uart_prompt_pending = 0u;
+    virtio_reset();
     stop_reason = SPIKE_STOP_NONE;
     stop_code = 0u;
     stop_mmio_addr = 0u;
@@ -1468,11 +2527,29 @@ static unsigned int run_guest(unsigned int max_steps) {
                 return guest_steps;
             }
             pending = get_mip() & mie;
-            if (pending && ((mstatus & MSTATUS_MIE) || priv < 3u)) {
-                unsigned int cause = highest_interrupt(pending);
-                if (cause) {
-                    cur_pc = trap(cur_pc, cause, 0, 1);
-                    continue;
+            if (priv == 3u) {
+                if ((mstatus & MSTATUS_MIE) && (pending & ~mideleg)) {
+                    unsigned int cause = highest_m_interrupt(pending & ~mideleg);
+                    if (cause) {
+                        cur_pc = take_trap(cur_pc, cause, 0, 1);
+                        continue;
+                    }
+                }
+            } else {
+                if (pending & ~mideleg) {
+                    unsigned int cause = highest_m_interrupt(pending & ~mideleg);
+                    if (cause) {
+                        cur_pc = take_trap(cur_pc, cause, 0, 1);
+                        continue;
+                    }
+                }
+                if ((pending & mideleg) &&
+                    (priv == 0u || (mstatus & MSTATUS_SIE))) {
+                    unsigned int cause = highest_s_interrupt(pending & mideleg);
+                    if (cause) {
+                        cur_pc = take_trap(cur_pc, cause, 0, 1);
+                        continue;
+                    }
                 }
             }
             {
@@ -1487,14 +2564,22 @@ static unsigned int run_guest(unsigned int max_steps) {
             }
         }
         if (cur_pc & 3u) {
-            cur_pc = trap(cur_pc, CAUSE_MISALIGNED_FETCH, cur_pc, 0);
+            cur_pc = take_trap(cur_pc, CAUSE_MISALIGNED_FETCH, cur_pc, 0);
             continue;
         }
-        if (!in_ram(cur_pc, 4u)) {
-            cur_pc = trap(cur_pc, CAUSE_INSTRUCTION_FAULT, cur_pc, 0);
-            continue;
+        {
+            unsigned int fetch_pa;
+            unsigned int cause = translate_fetch(cur_pc, &fetch_pa);
+            if (cause) {
+                cur_pc = take_trap(cur_pc, cause, cur_pc, 0);
+                continue;
+            }
+            if (!in_ram(fetch_pa, 4u)) {
+                cur_pc = take_trap(cur_pc, CAUSE_INSTRUCTION_FAULT, cur_pc, 0);
+                continue;
+            }
+            insn = ram_read(fetch_pa - RAM_BASE, 4u);
         }
-        insn = ram_read(cur_pc - RAM_BASE, 4u);
         cur_pc = exec_insn(insn, cur_pc);
         ticks_left--;
         if (stop_reason) {
@@ -1542,6 +2627,23 @@ static int read_hex_byte(void) {
     return (hi << 4) | lo;
 }
 
+/* The FDT header stores the magic and total size in big-endian order. */
+static int dtb_header_valid(unsigned int off, unsigned int len) {
+    unsigned int total;
+    if (len < 40u || ram_read(off, 4u) != 0xedfe0dd0u)
+        return 0;
+    total = (ram_read8(off + 4u) << 24) | (ram_read8(off + 5u) << 16) |
+            (ram_read8(off + 6u) << 8) | ram_read8(off + 7u);
+    return total >= 40u && total <= len;
+}
+
+static unsigned int truncated_hex_kernel(void) {
+    spike_log_reset();
+    spike_log_str("spike: hex input truncated before the declared kernel length");
+    spike_log_flush();
+    return 0;
+}
+
 /* Read the hex stream: 8 length digits, kernel bytes, then DTB bytes. */
 static unsigned int load_hex_stream(void) {
     int c0;
@@ -1552,11 +2654,17 @@ static unsigned int load_hex_stream(void) {
     int b1;
     int b2;
     int b3;
+    unsigned int hdr_words[4];
+    unsigned int hdr_bytes;
+    unsigned int hdr_read;
+    unsigned int load_off;
+    unsigned int max_kernel;
     unsigned int klen;
     unsigned int off;
     unsigned int dtb_off;
     unsigned int dtb_bytes;
     unsigned int next_report;
+    unsigned int i;
     int b;
 
     spike_log_reset();
@@ -1575,29 +2683,56 @@ static unsigned int load_hex_stream(void) {
     }
     klen = (unsigned int)c0 | ((unsigned int)c1 << 8) |
            ((unsigned int)c2 << 16) | ((unsigned int)c3 << 24);
-    if (klen > RAM_SIZE)
-        klen = RAM_SIZE;
+    max_kernel = DTB_ADDR - RAM_BASE;
+    if (klen == 0u || klen > max_kernel) {
+        spike_log_reset();
+        spike_log_str("spike: invalid kernel length");
+        spike_log_flush();
+        return 0;
+    }
     spike_log_reset();
     spike_log_str("spike: kernel bytes=");
     spike_log_dec(klen);
     spike_log_flush();
 
-    off = 0u;
+    hdr_bytes = klen < 16u ? klen : 16u;
+    for (i = 0u; i < 4u; i++)
+        hdr_words[i] = 0u;
+    hdr_read = 0u;
+    while (hdr_read < hdr_bytes) {
+        b = read_hex_byte();
+        if (b < 0)
+            return truncated_hex_kernel();
+        hdr_words[hdr_read >> 2] |= ((unsigned int)b) <<
+            ((hdr_read & 3u) * 8u);
+        hdr_read++;
+    }
+    load_off = 0u;
+    if (hdr_read >= 12u) {
+        load_off = hdr_words[2];
+        if (load_off > max_kernel || (load_off & 0xfffu) != 0u)
+            load_off = 0u;
+    }
+    if (load_off + klen > max_kernel) {
+        spike_log_reset();
+        spike_log_str("spike: kernel overlaps DTB");
+        spike_log_flush();
+        return 0;
+    }
+    kernel_load_offset = load_off;
+    for (i = 0u; i < hdr_read; i++)
+        ram_write8(load_off + i,
+                   (hdr_words[i >> 2] >> ((i & 3u) * 8u)) & 0xffu);
+    off = hdr_read;
     next_report = 65536u;
     while (off + 4u <= klen) {
         b0 = read_hex_byte();
         b1 = read_hex_byte();
         b2 = read_hex_byte();
         b3 = read_hex_byte();
-        if (b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0) {
-            spike_log_reset();
-            spike_log_str("spike: hex input truncated at ");
-            spike_log_dec(off);
-            spike_log_str(" bytes");
-            spike_log_flush();
-            return klen;
-        }
-        guest_ram[off >> 2] = (unsigned int)b0 |
+        if (b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0)
+            return truncated_hex_kernel();
+        guest_ram[(load_off + off) >> 2] = (unsigned int)b0 |
             ((unsigned int)b1 << 8) | ((unsigned int)b2 << 16) |
             ((unsigned int)b3 << 24);
         off += 4u;
@@ -1616,14 +2751,15 @@ static unsigned int load_hex_stream(void) {
     while (off < klen) {
         b = read_hex_byte();
         if (b < 0)
-            break;
-        ram_write8(off, (unsigned int)b);
+            return truncated_hex_kernel();
+        ram_write8(load_off + off, (unsigned int)b);
         off++;
     }
     spike_log_reset();
     spike_log_str("spike: kernel loaded ");
     spike_log_dec(off);
-    spike_log_str(" bytes");
+    spike_log_str(" bytes at offset ");
+    spike_log_dec(load_off);
     spike_log_flush();
 
     dtb_off = DTB_ADDR - RAM_BASE;
@@ -1676,6 +2812,12 @@ static unsigned int load_hex_stream(void) {
         off++;
     }
     dtb_bytes = off - dtb_off;
+    if (!dtb_header_valid(dtb_off, dtb_bytes)) {
+        spike_log_reset();
+        spike_log_str("spike: incomplete or invalid device tree");
+        spike_log_flush();
+        return 0;
+    }
     spike_log_reset();
     spike_log_str("spike: dtb loaded ");
     spike_log_dec(dtb_bytes);
@@ -1741,6 +2883,111 @@ static unsigned int load_file_syscalls(const char *path, unsigned int off,
     spike_log_str(" bytes from ");
     spike_log_str(path);
     spike_log_flush();
+    return dtb_header_valid(off, total) ? total : 0u;
+}
+
+/* Load the kernel image through Linux syscalls and honor its text_offset
+ * header so both M-mode (offset 0) and S-mode (offset 0x400000) images work. */
+static unsigned int load_kernel_syscalls(const char *path) {
+    long fd;
+    unsigned int hdr[4];
+    unsigned int hdr_read = 0u;
+    unsigned int load_off = 0u;
+    unsigned int total = 0u;
+    unsigned int max_kernel = DTB_ADDR - RAM_BASE;
+    unsigned int maxlen;
+    unsigned int i;
+
+    spike_log_reset();
+    spike_log_str("spike: open ");
+    spike_log_str(path);
+    spike_log_flush();
+    fd = linux_openat(LINUX_AT_FDCWD, path, LINUX_O_RDONLY, 0);
+    if (fd < 0) {
+        spike_log_reset();
+        spike_log_str("spike: open failed errno=");
+        spike_log_dec((unsigned int)(-fd));
+        spike_log_flush();
+        return 0u;
+    }
+    while (hdr_read < 16u) {
+        long n = linux_read((int)fd, (unsigned char *)hdr + hdr_read,
+                            16u - hdr_read);
+        if (n <= 0)
+            break;
+        hdr_read += (unsigned int)n;
+    }
+    if (hdr_read >= 12u) {
+        load_off = hdr[2];
+        if (load_off > max_kernel || (load_off & 0xfffu) != 0u)
+            load_off = 0u;
+    }
+    kernel_load_offset = load_off;
+    for (i = 0u; i < hdr_read; i++)
+        ram_write8(load_off + i, ((unsigned char *)hdr)[i]);
+    total = hdr_read;
+    maxlen = max_kernel - load_off;
+    while (total < maxlen) {
+        unsigned int want = maxlen - total;
+        long n;
+        if (want > 4096u)
+            want = 4096u;
+        n = linux_read((int)fd, (unsigned char *)guest_ram + load_off + total,
+                       want);
+        if (n < 0) {
+            spike_log_reset();
+            spike_log_str("spike: read failed errno=");
+            spike_log_dec((unsigned int)(-n));
+            spike_log_flush();
+            linux_close((int)fd);
+            return 0u;
+        }
+        if (n == 0)
+            break;
+        total += (unsigned int)n;
+    }
+    linux_close((int)fd);
+    spike_log_reset();
+    spike_log_str("spike: loaded kernel ");
+    spike_log_dec(total);
+    spike_log_str(" bytes at offset ");
+    spike_log_dec(load_off);
+    spike_log_flush();
+    return total;
+}
+
+static unsigned int load_disk_syscalls(const char *path) {
+    long fd;
+    unsigned int total = 0u;
+    spike_log_reset();
+    spike_log_str("spike: open disk ");
+    spike_log_str(path);
+    spike_log_flush();
+    fd = linux_openat(LINUX_AT_FDCWD, path, LINUX_O_RDONLY, 0);
+    if (fd < 0) {
+        spike_log_reset();
+        spike_log_str("spike: disk open failed errno=");
+        spike_log_dec((unsigned int)(-fd));
+        spike_log_flush();
+        return 0u;
+    }
+    while (total < DISK_SIZE) {
+        unsigned int want = DISK_SIZE - total;
+        long n;
+        if (want > 4096u)
+            want = 4096u;
+        n = linux_read((int)fd, (unsigned char *)disk_ram + total, want);
+        if (n <= 0)
+            break;
+        total += (unsigned int)n;
+    }
+    linux_close((int)fd);
+    virtio_disk_sectors = total / VIRTIO_SECTOR_SIZE;
+    spike_log_reset();
+    spike_log_str("spike: loaded disk ");
+    spike_log_dec(total);
+    spike_log_str(" bytes");
+    spike_log_flush();
     return total;
 }
 #endif
@@ -1755,6 +3002,11 @@ static unsigned int host_load_file(const char *path, unsigned int off,
         return 0;
     }
     n = (unsigned int)fread((unsigned char *)guest_ram + off, 1, maxlen, f);
+    if (fgetc(f) != EOF || ferror(f) || !dtb_header_valid(off, n)) {
+        fprintf(stderr, "cannot read complete device tree: %s\n", path);
+        fclose(f);
+        return 0;
+    }
     fclose(f);
     spike_log_reset();
     spike_log_str("spike: loaded ");
@@ -1763,6 +3015,94 @@ static unsigned int host_load_file(const char *path, unsigned int off,
     spike_log_str(path);
     spike_log_flush();
     return n;
+}
+
+static unsigned int host_load_kernel(const char *path) {
+    FILE *f = fopen(path, "rb");
+    unsigned int hdr[16];
+    unsigned int hdr_read;
+    unsigned int load_off = 0u;
+    unsigned int total;
+    unsigned int max_kernel = DTB_ADDR - RAM_BASE;
+    unsigned int maxlen;
+    unsigned int i;
+    if (!f) {
+        fprintf(stderr, "cannot open %s\n", path);
+        return 0;
+    }
+    hdr_read = (unsigned int)fread(hdr, 1, sizeof(hdr), f);
+    if (hdr_read == sizeof(hdr) && hdr[14] == 0x05435352u) {
+        /* RISC-V Image: 64-bit text offset and resident size. */
+        load_off = hdr[2];
+        if (hdr[3] || hdr[5] || (load_off & 0xfffu) ||
+            load_off > max_kernel - hdr_read ||
+            hdr[4] > max_kernel - load_off) {
+            fprintf(stderr, "kernel Image does not fit before the DTB: %s\n", path);
+            fclose(f);
+            return 0;
+        }
+    }
+    kernel_load_offset = load_off;
+    for (i = 0u; i < hdr_read; i++)
+        ram_write8(load_off + i, ((unsigned char *)hdr)[i]);
+    total = hdr_read;
+    maxlen = max_kernel - load_off;
+    while (total < maxlen) {
+        unsigned int n = (unsigned int)fread(
+            (unsigned char *)guest_ram + load_off + total, 1,
+            maxlen - total, f);
+        if (n == 0u)
+            break;
+        total += n;
+    }
+    if (fgetc(f) != EOF || ferror(f)) {
+        fprintf(stderr, "cannot read complete kernel before the DTB: %s\n", path);
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    spike_log_reset();
+    spike_log_str("spike: loaded kernel ");
+    spike_log_dec(total);
+    spike_log_str(" bytes at offset ");
+    spike_log_dec(load_off);
+    spike_log_str(" from ");
+    spike_log_str(path);
+    spike_log_flush();
+    return total;
+}
+
+static int host_load_disk(const char *path, int writable) {
+    FILE *f = fopen(path, writable ? "r+b" : "rb");
+    long size;
+    if (!f) {
+        fprintf(stderr, "cannot open disk %s\n", path);
+        return 0;
+    }
+    if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) <= 0 ||
+        size > 0x7fffffffL || size % VIRTIO_SECTOR_SIZE != 0 ||
+        fseek(f, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "invalid disk size for %s (expected whole sectors below 2 GiB)\n", path);
+        fclose(f);
+        return 0;
+    }
+    if (writable) {
+        host_disk_file = f;
+    } else {
+        host_disk_snapshot = malloc((size_t)size);
+        if (!host_disk_snapshot ||
+            fread(host_disk_snapshot, 1, (size_t)size, f) != (size_t)size) {
+            fprintf(stderr, "cannot load disk snapshot %s\n", path);
+            free(host_disk_snapshot);
+            fclose(f);
+            return 0;
+        }
+        fclose(f);
+    }
+    virtio_disk_sectors = (unsigned int)size / VIRTIO_SECTOR_SIZE;
+    fprintf(stderr, "spike: attached %ld-byte disk %s (%s)\n",
+            size, path, writable ? "writeback" : "snapshot");
+    return 1;
 }
 
 static int host_load_input(const char *path) {
@@ -1803,81 +3143,61 @@ int main(int argc, char **argv) {
     unsigned int max_steps = 0u;
     unsigned int steps;
     const char *input_path = NULL;
+    const char *disk_path = NULL;
+    int disk_writeback = 0;
     int argi;
-    if (argc >= 3 && strcmp(argv[1], "--hex") == 0) {
+    if (argc < 3)
+        goto usage;
+    for (argi = 3; argi < argc; argi++) {
+        if (strcmp(argv[argi], "--input") == 0 && argi + 1 < argc)
+            input_path = argv[++argi];
+        else if ((strcmp(argv[argi], "--max-steps") == 0 ||
+                  strcmp(argv[argi], "--max-insn") == 0) && argi + 1 < argc)
+            max_steps = (unsigned int)strtoul(argv[++argi], NULL, 0);
+        else if (strcmp(argv[argi], "--progress-steps") == 0 && argi + 1 < argc)
+            spike_progress_steps = (unsigned int)strtoul(argv[++argi], NULL, 0);
+        else if (strcmp(argv[argi], "--no-progress") == 0)
+            spike_progress_steps = 0u;
+        else if ((strcmp(argv[argi], "--disk") == 0 ||
+                  strcmp(argv[argi], "--disk-writeback") == 0) &&
+                 argi + 1 < argc && !disk_path) {
+            disk_writeback = strcmp(argv[argi], "--disk-writeback") == 0;
+            disk_path = argv[++argi];
+        } else if (strcmp(argv[argi], "--interactive") == 0) {
+            /* Interactive input is the default. */
+        } else if (argv[argi][0] != '-')
+            max_steps = (unsigned int)strtoul(argv[argi], NULL, 0);
+        else
+            goto usage;
+    }
+    if (strcmp(argv[1], "--hex") == 0) {
+        unsigned int loaded;
         host_hex_file = fopen(argv[2], "rb");
         if (!host_hex_file) {
             fprintf(stderr, "cannot open %s\n", argv[2]);
             return 1;
         }
-        argi = 3;
-        while (argi < argc) {
-            if (strcmp(argv[argi], "--input") == 0 && argi + 1 < argc)
-                input_path = argv[++argi];
-            else if ((strcmp(argv[argi], "--max-steps") == 0 ||
-                      strcmp(argv[argi], "--max-insn") == 0) &&
-                     argi + 1 < argc)
-                max_steps = (unsigned int)strtoul(argv[++argi], NULL, 0);
-            else if (strcmp(argv[argi], "--progress-steps") == 0 &&
-                     argi + 1 < argc)
-                spike_progress_steps =
-                    (unsigned int)strtoul(argv[++argi], NULL, 0);
-            else if (strcmp(argv[argi], "--no-progress") == 0)
-                spike_progress_steps = 0u;
-            else if (strcmp(argv[argi], "--interactive") == 0)
-                ;
-            else if (argv[argi][0] != '-')
-                max_steps = (unsigned int)strtoul(argv[argi], NULL, 0);
-            else
-                goto usage;
-            argi++;
-        }
-        reset_cpu();
-        load_hex_stream();
+        loaded = load_hex_stream();
         fclose(host_hex_file);
         host_hex_file = NULL;
-    } else if (argc >= 3) {
-        argi = 3;
-        while (argi < argc) {
-            if (strcmp(argv[argi], "--input") == 0 && argi + 1 < argc)
-                input_path = argv[++argi];
-            else if ((strcmp(argv[argi], "--max-steps") == 0 ||
-                      strcmp(argv[argi], "--max-insn") == 0) &&
-                     argi + 1 < argc)
-                max_steps = (unsigned int)strtoul(argv[++argi], NULL, 0);
-            else if (strcmp(argv[argi], "--progress-steps") == 0 &&
-                     argi + 1 < argc)
-                spike_progress_steps =
-                    (unsigned int)strtoul(argv[++argi], NULL, 0);
-            else if (strcmp(argv[argi], "--no-progress") == 0)
-                spike_progress_steps = 0u;
-            else if (strcmp(argv[argi], "--interactive") == 0)
-                ;
-            else if (argv[argi][0] != '-')
-                max_steps = (unsigned int)strtoul(argv[argi], NULL, 0);
-            else
-                goto usage;
-            argi++;
-        }
-        reset_cpu();
-        if (!host_load_file(argv[1], 0u, DTB_ADDR - RAM_BASE))
-            return 1;
-        if (!host_load_file(argv[2], DTB_ADDR - RAM_BASE, 0x100000u))
+        if (!loaded)
             return 1;
     } else {
-        fprintf(stderr,
-                "usage: %s kernel.bin dtb [--interactive] [--input FILE] "
-                "[--max-steps N] [--progress-steps N | --no-progress]\n"
-                "       %s --hex input.hex [--interactive] [--input FILE] "
-                "[--max-steps N] [--progress-steps N | --no-progress]\n",
-                argv[0], argv[0]);
-        return 2;
+        if (!host_load_kernel(argv[1]))
+            return 1;
+        if (!host_load_file(argv[2], DTB_ADDR - RAM_BASE, RAM_SIZE - (DTB_ADDR - RAM_BASE)))
+            return 1;
     }
     if (input_path && !host_load_input(input_path)) {
         fprintf(stderr, "cannot load input %s\n", input_path);
         return 1;
     }
+    if (disk_path && !host_load_disk(disk_path, disk_writeback))
+        return 1;
+    reset_cpu();
     if (!host_input_eof) {
+        /* Guest echo and editing sequences must be visible before Enter. */
+        setvbuf(stdout, NULL, _IONBF, 0);
         atexit(host_restore_stdin);
         host_prepare_stdin();
     }
@@ -1903,14 +3223,26 @@ int main(int argc, char **argv) {
             "mtime=%08x%08x\n",
             steps, stop_reason_name(), stop_code, stop_mmio_addr, pc, priv,
             mtime_hi, mtime_lo);
+    free(host_disk_snapshot);
+    if (host_disk_file) {
+        int flushed = disk_flush();
+        if (fclose(host_disk_file) != 0 || !flushed) {
+            fprintf(stderr, "cannot flush disk %s\n", disk_path);
+            return 1;
+        }
+    }
     return 0;
 
 usage:
     fprintf(stderr,
-            "usage: %s kernel.bin dtb [--interactive] [--input FILE] "
-            "[--max-steps N] [--progress-steps N | --no-progress]\n"
-            "       %s --hex input.hex [--interactive] [--input FILE] "
-            "[--max-steps N] [--progress-steps N | --no-progress]\n"
+            "usage: %s kernel.bin dtb [--disk FILE | --disk-writeback FILE] "
+            "[--input FILE] [--max-steps N] "
+            "[--progress-steps N | --no-progress]\n"
+            "       %s --hex input.hex [--disk FILE | --disk-writeback FILE] "
+            "[--input FILE] [--max-steps N] "
+            "[--progress-steps N | --no-progress]\n"
+            "       --disk FILE attaches a writable in-memory snapshot\n"
+            "       --disk-writeback FILE saves guest disk writes to FILE\n"
             "       --progress-steps N reports guest steps every N instructions "
             "(0 disables); --no-progress disables reports\n"
             "       --input - reads console bytes from stdin; without it, "
@@ -1949,7 +3281,6 @@ int main_(int argc, char **argv) {
 int main_(void) {
 #endif
     unsigned int steps;
-    reset_cpu();
 #if defined(BFVMN_LINUX_SYSCALLS) && BFVMN_LINUX_SYSCALLS
     {
         long flags = linux_fcntl(0, LINUX_F_GETFL, 0);
@@ -1959,7 +3290,7 @@ int main_(void) {
     spike_log_reset();
     spike_log_str("spike: loading kernel via Linux syscalls");
     spike_log_flush();
-    if (!load_file_syscalls(SPIKE_KERNEL_PATH, 0u, DTB_ADDR - RAM_BASE)) {
+    if (!load_kernel_syscalls(SPIKE_KERNEL_PATH)) {
         spike_log_reset();
         spike_log_str("spike: kernel load failed");
         spike_log_flush();
@@ -1972,9 +3303,13 @@ int main_(void) {
         spike_log_flush();
         linux_exit(1);
     }
+    load_disk_syscalls(SPIKE_DISK_PATH);
+    reset_cpu();
     uart_update();
 #else
-    load_hex_stream();
+    if (!load_hex_stream())
+        return 1;
+    reset_cpu();
 #endif
     spike_log_reset();
     spike_log_str("spike: starting guest until kernel stop");

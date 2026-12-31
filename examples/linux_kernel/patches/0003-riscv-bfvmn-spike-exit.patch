@@ -8,19 +8,18 @@ notifier so a panic can terminate the simulator without parsing console text.
 ---
 --- a/arch/riscv/Kconfig
 +++ b/arch/riscv/Kconfig
-@@ -1183,3 +1183,12 @@
+@@ -1183,3 +1183,11 @@
  source "arch/riscv/kvm/Kconfig"
  
  source "drivers/acpi/Kconfig"
 +
 +config BFVMN_SPIKE_EXIT
 +	bool "BFVMN spike exit mailbox"
-+	depends on RISCV_M_MODE
 +	default n
 +	help
 +	  Write a simulator-specific panic marker to the BFVMN test device.
-+	  This is intended for the nommu test kernel only.  The mailbox is at
-+	  physical address 0x00100004 in the current BFVMN spike DTB.
++	  The mailbox is at physical address 0x00100004 in the current
++	  BFVMN spike DTB.
 --- a/arch/riscv/kernel/Makefile
 +++ b/arch/riscv/kernel/Makefile
 @@ -3,6 +3,8 @@
@@ -34,7 +33,7 @@ notifier so a panic can terminate the simulator without parsing console text.
  CFLAGS_REMOVE_patch.o	= $(CC_FLAGS_FTRACE)
 --- /dev/null
 +++ b/arch/riscv/kernel/bfvmn_spike_exit.c
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,37 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Notify the BFVMN spike simulator when the kernel enters panic handling. */
 +
@@ -43,8 +42,10 @@ notifier so a panic can terminate the simulator without parsing console text.
 +#include <linux/notifier.h>
 +#include <linux/panic_notifier.h>
 +
-+#define BFVMN_EXIT_ADDR ((void __iomem *)0x00100004UL)
++#define BFVMN_EXIT_PHYS 0x00100004UL
 +#define BFVMN_EXIT_PANIC 0x42465001U
++
++static void __iomem *bfvmn_exit_addr;
 +
 +static int bfvmn_spike_panic(struct notifier_block *nb, unsigned long action,
 +			     void *data)
@@ -52,7 +53,8 @@ notifier so a panic can terminate the simulator without parsing console text.
 +	(void)nb;
 +	(void)action;
 +	(void)data;
-+	writel(BFVMN_EXIT_PANIC, BFVMN_EXIT_ADDR);
++	if (bfvmn_exit_addr)
++		writel(BFVMN_EXIT_PANIC, bfvmn_exit_addr);
 +	return NOTIFY_DONE;
 +}
 +
@@ -62,6 +64,9 @@ notifier so a panic can terminate the simulator without parsing console text.
 +
 +static int __init bfvmn_spike_exit_init(void)
 +{
++	bfvmn_exit_addr = ioremap(BFVMN_EXIT_PHYS, 4);
++	if (!bfvmn_exit_addr)
++		return -ENOMEM;
 +	return atomic_notifier_chain_register(&panic_notifier_list,
 +					     &bfvmn_spike_panic_nb);
 +}

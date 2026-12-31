@@ -59,46 +59,7 @@ Omit `--no-trace-syscalls` to see the syscall trace shown below.
 
 ### Linux kernel port
 
-[`examples/linux_kernel/`](examples/linux_kernel/README.md) runs a real minimal
-Linux 6.12 `!MMU` RV32IMA kernel with a busybox initramfs. The current BF route
-compiles the freestanding RV32IMA simulator
-[`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) into
-`spike_rv32sim_linux.bfc` (2,663,678 bytes). With `--linux-syscalls` it loads
-`vmlinux.sim.bin` and `virt4m.dtb` through Linux syscalls and interprets the
-guest on the BF target. The kernel reaches `/init`, which starts BusyBox ash as
-an interactive shell; the console shows the expected panic when the shell
-exits.
-
-```
-Run /init as init process
-BusyBox v1.36.1 ... built-in shell (ash)
-# uname
-Linux
-Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
-```
-
-Run from the repository root:
-
-```powershell
-python compiler.py examples\linux_kernel\sim\spike_rv32sim.c `
-  -o examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc `
-  --arch rv32im --ram-bytes 4096 --linux-syscalls
-.\build\bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 `
-  --input examples\linux_kernel\scripts\test\shell.input `
-  .\examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc
-```
-
-In a cold Windows x86-64 JIT run (`--jit --no-cache`) with an input file
-containing `uname` and `exit`, the first kernel message (`Linux version ...`)
-appears at 24.29 s, the shell prompt at 220.61 s, `uname` output at 221.13 s,
-and the simulator stops at 221.46 s after 22,528,468 guest instructions. The
-run executes 592,868,410,074,709,343 BF steps in 203.68 s with 752 JIT regions
-and 8,379,049 bytes of generated code, averaging about 112,000 guest
-instructions per second plus about 20.6 s of startup. The native host simulator
-finishes the same run in about 0.13-0.19 s. See
-[the Linux measurements](examples/linux_kernel/README.md) for details.
-
-![Linux kernel booting on bfr](docs/a_running_linux.png)
+The native Spike simulator in `examples/linux_kernel/` boots a single-hart RV32IMA Linux 6.12 guest with an Sv32 MMU and a writable ext2 or ext4 root disk. BusyBox runs regular ELF programs and pipelines. See the [Linux kernel example](examples/linux_kernel/README.md) for build instructions, native tests, and the fastfetch demo.
 
 ## Pipeline
 
@@ -146,7 +107,7 @@ bf_explain.py                HTML report explaining generated BF (BF ↔ assembl
 demo.c                       small C example
 
 examples/                    md5.c, vm_stdio.h, linux_syscall.h, Linux syscall and HTTP/HTTPS examples
-examples/linux_kernel/       minimal Linux 6.12 nommu kernel, busybox ash/uname, RV32 spike simulator
+examples/linux_kernel/       Sv32 Linux 6.12, ext2/ext4 root disk, BusyBox, and RV32 Spike simulator
 
 stage0/                      standard Brainfuck (8-bit cells, the only real execution layer)
   bfr/                       Rust implementation: optimizing interpreter, x86-64 JIT, AOT cache,

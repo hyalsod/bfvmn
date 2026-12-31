@@ -1,0 +1,25 @@
+--- a/src/detection/disk/disk_linux.c
++++ b/src/detection/disk/disk_linux.c
+@@ -259,9 +259,6 @@
+     } else {
+         currentDisk->type = FF_DISK_VOLUME_TYPE_REGULAR_BIT;
+     }
+-    if (hasmntopt(device, MNTOPT_RO)) {
+-        currentDisk->type |= FF_DISK_VOLUME_TYPE_READONLY_BIT;
+-    }
+ }
+ 
+ #endif
+@@ -291,11 +288,10 @@
+     }
+ #endif
+ 
+-#ifdef __ANDROID__ // hasmntopt requires a higher Android API level
++    // musl's hasmntopt can match "ro" inside a longer option such as "errors".
+     if (fs.f_flag & ST_RDONLY) {
+         disk->type |= FF_DISK_VOLUME_TYPE_READONLY_BIT;
+     }
+-#endif
+ }
+ 
+ const char* ffDetectDisksImpl(FFDiskOptions* options, FFlist* disks) {

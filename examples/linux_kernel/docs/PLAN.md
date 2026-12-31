@@ -10,8 +10,8 @@ the bfvmn toolchain. It is updated when the chosen route changes.
 
 The target is the real Linux kernel, not a Linux-ABI replacement. The current
 machine model is a single-hart RV32IMA core with M/S/U privilege, Zicsr,
-CLINT, PLIC and an 8250 UART, running a nommu RV32 Linux 6.12 kernel with a
-built-in initramfs. The machine model is implemented by
+CLINT, PLIC, an 8250 UART and a virtio-mmio block device. It runs an Sv32
+RV32 Linux 6.12 kernel with an ext2 or ext4 root disk. The machine model is implemented by
 [`sim/spike_rv32sim.c`](../sim/spike_rv32sim.c); its native host build boots
 the image to an interactive BusyBox ash shell.
 
@@ -50,28 +50,29 @@ implementation for validating kernel/DTB input and UART behavior.
 
 `../sim/spike_rv32sim.c` implements the machine model in the restricted C subset:
 
-- guest RAM: 4 MiB at `0x80000000`, DTB at `0x80200000` (top minus 2 MiB);
+- guest RAM starts at `0x80000000` and spans 16 MiB. The DTB starts at
+  `0x80e00000`, 2 MiB below the end of RAM. The Linux boot header places the
+  S-mode kernel at `0x80400000`;
 - without `--linux-syscalls`, kernel and DTB are read from the BF input
   stream as ASCII hex: 8 hex digits for the little-endian kernel length,
   then kernel bytes, then DTB bytes until EOF;
-- with `--linux-syscalls`, the BF build opens `SPIKE_KERNEL_PATH` and
-  `SPIKE_DTB_PATH` (defaults
+- with `--linux-syscalls`, the BF build opens `SPIKE_KERNEL_PATH`,
+  `SPIKE_DTB_PATH`, and `SPIKE_DISK_PATH` (defaults
   `examples/linux_kernel/build/phase0/vmlinux.sim.bin` and
-  `examples/linux_kernel/build/phase0/virt4m.dtb`, relative to the
-  repository root) and loads them with `openat`/`read`, capped at 4096
-  bytes per read by the syscall transport;
+  `examples/linux_kernel/build/phase0/virt16m.dtb` for the kernel and DTB,
+  and `examples/linux_kernel/build/phase0/rootfs.ext2` for the root disk).
+  Paths are relative to the repository root and reads are capped at 4096
+  bytes by the syscall transport. The disk buffer holds up to 4 MiB;
 - load progress and periodic guest progress lines use the `spike:` prefix
   on the BF output stream; `--progress-steps N` and `--no-progress` control
   the periodic guest reports in host runs and, after `--`, in BF runs;
 - UART THR writes call `vm_putbyte`, so guest console output is BF stdout;
 - host and BF builds arm UART input after ash writes the first `# ` prompt,
-  preventing `/init` setup from consuming command bytes; the host build polls
+  preventing `/sbin/init` setup from consuming command bytes; the host build polls
   terminal input while the BF build receives bytes through the syscall
   transport;
-- the initramfs starts `/bin/sh -i`; BusyBox is built with
-  `CONFIG_FEATURE_SH_NOFORK` and enabled applets are marked NOFORK, so commands
-  such as `ls`, `uname` and `whoami` run in-process; the native smoke test
-  sends `pwd` and `true` through the emulated console;
+- the root disk contains a normal static-PIE BusyBox ELF, and `/sbin/init`
+  mounts procfs, sysfs, devpts and tmpfs before starting `/bin/sh -i`;
 - 64-bit CLINT/mcycle state is represented as pairs of 32-bit words;
 - the default execution has no guest-instruction timeout and returns when the
   guest writes the structured exit mailbox; an explicit `--max-steps` value
@@ -86,7 +87,7 @@ implementation for validating kernel/DTB input and UART behavior.
 
 ### 2. Large-memory support in the compiler
 
-A 4 MiB guest RAM contains 1,048,576 words. The 24-bit `fN%k` and `FN%k`
+A 16 MiB guest RAM contains 4,194,304 words. The 24-bit `fN%k` and `FN%k`
 operations let the simulator address it as one bank. Stage2 selects this form
 above 65,536 words and places the bank at slot 65,536 or higher to keep the
 rewind on the tape. Each bank can contain up to `1 << 24` words.
@@ -98,13 +99,12 @@ stride generates long pointer runs even when few moves execute. See the
 
 ### 3. Validation
 
-The native run feeds `pwd` and `true` after ash prints its first prompt, then
-sends `exit`. With `CONFIG_BFVMN_SPIKE_EXIT`, the panic notifier writes the
-panic mailbox and ends the run. `test_spike_poweroff.sh` and
-`test_spike_reboot.sh` exercise the two syscon values. The BF-side milestone
-compiles the same simulator to `.bfc` with Linux syscall transport. BF
-execution is deferred until a separate performance and console-input
-measurement.
+The [native tests](../README.md#run-and-verify) send commands after ash
+prints its first prompt. They check runtime mounts, Sv32 protection faults
+and copy-on-write, disk persistence, and the syscon values for poweroff and
+reboot. When `exit` ends PID 1, the `CONFIG_BFVMN_SPIKE_EXIT` panic notifier
+writes the mailbox and ends the run. The [fastfetch test](../README.md#run-fastfetch)
+checks a separate upstream RV32 ELF. The Sv32 test suite runs on native Spike.
 
 ### 4. Experimental direct kernel lowering
 
@@ -112,16 +112,10 @@ Direct lowering is not the current route. Stage2 supports the privileged
 subset needed by the kernel image: CSR read/write, RV32A atomics, `mret`,
 `wfi`, `ebreak`, `fence`, a kernel-mode entry state and CLINT/UART MMIO hooks,
 but the resulting program is too large to be practical and the model lacks
-complete trap, interrupt, privilege and userland execution semantics. The
-experimental entry is `../scripts/experimental/build_kernel_bf.py`:
-
-```text
-python examples/linux_kernel/scripts/experimental/build_kernel_bf.py \
-  examples/linux_kernel/build/phase0/vmlinux.sim.elf \
-  examples/linux_kernel/build/phase0/virt4m.dtb \
-  examples/linux_kernel/build/phase0/kernel.s1 \
-  examples/linux_kernel/build/phase0/kernel.bfc
-```
+complete trap, interrupt, privilege and userland execution semantics.
+[The experimental script](../scripts/experimental/build_kernel_bf.py) takes a
+no-MMU kernel ELF based at `0x80000000` and a DTB for its 4 MiB RAM layout.
+It places the DTB at `0x80200000`.
 
 The 4 MiB image contained 229,311 RISC-V instructions. One Windows x86-64
 build generated 26,829,738 stage1 characters in 11.9 s (`stage2 gen`). Streaming
@@ -142,13 +136,9 @@ phases reported by the script. The generated code shares work across blocks.
 
 ### 5. Execution backend status
 
-A nonzero `--max-steps` selects the interpreter. To time JIT startup and
-execution, use the simulator command in [SPIKE.md](SPIKE.md) and stop at a
-chosen guest progress line. JIT tracks dispatches in 256-operation windows
-with an initial threshold of 65,536 dispatches. AOT selects regions before
-execution when the whole program exceeds its size estimate limit. The
-[runner manual](../../../stage0/bfr/README.md) gives both code budgets and
-cache rules.
+See the [runner manual](../../../stage0/bfr/README.md) for BF execution
+backends, code budgets, and cache options. The [native simulator manual](SPIKE.md)
+covers host execution and guest instruction limits.
 
 Direct lowering still requires the optimizer to process the full kernel IR
 before execution. The simulator uses a smaller RV32 program and implements
@@ -157,7 +147,7 @@ the traps and interrupts needed for the guest to boot.
 ## Files
 
 - [`../sim/spike_rv32sim.c`](../sim/spike_rv32sim.c): native and BF-compatible simulator;
-- [`SPIKE.md`](SPIKE.md) gives native milestones and BF timings.
+- [`SPIKE.md`](SPIKE.md): native simulator usage, disk modes, and exit protocol;
 - [`reports/sim_bf_spike.txt`](reports/sim_bf_spike.txt): spike measurements;
 - [`../scripts/tools/make_spike_input.py`](../scripts/tools/make_spike_input.py):
   packs the kernel and DTB into the simulator's hex input stream;
@@ -165,5 +155,5 @@ the traps and interrupts needed for the guest to boot.
   experimental direct lowering of the kernel ELF and DTB to stage1 and `.bfc`;
 - [`../scripts/build/build_sim_kernel.sh`](../scripts/build/build_sim_kernel.sh):
   kernel build entry;
-- [`../configs/sim-nommu-rv32.config`](../configs/sim-nommu-rv32.config): kernel
+- [`../configs/sim-mmu-rv32.config`](../configs/sim-mmu-rv32.config): kernel
   configuration.

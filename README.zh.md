@@ -52,43 +52,7 @@ BF 指令。在 Windows x86-64 上，从 C 重建并使用冷缓存时，完整�
 
 ### Linux 内核移植
 
-[`examples/linux_kernel/`](examples/linux_kernel/README.zh.md) 让真实的最小
-Linux 6.12 `!MMU` RV32IMA 内核带着 busybox initramfs 运行。当前 BF 路线把
-freestanding RV32IMA 模拟器
-[`sim/spike_rv32sim.c`](examples/linux_kernel/sim/spike_rv32sim.c) 编译为
-`spike_rv32sim_linux.bfc`（2,663,678 字节）。加上 `--linux-syscalls` 后，模拟器加载
-`vmlinux.sim.bin` 和 `virt4m.dtb`，在 BF 目标上解释执行客体。内核启动到 `/init`，
-后者启动 BusyBox ash 交互 shell；shell 退出后控制台显示预期的内核 panic。
-
-```
-Run /init as init process
-BusyBox v1.36.1 ... built-in shell (ash)
-# uname
-Linux
-Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000
-```
-
-在仓库根目录执行：
-
-```powershell
-python compiler.py examples\linux_kernel\sim\spike_rv32sim.c `
-  -o examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc `
-  --arch rv32im --ram-bytes 4096 --linux-syscalls
-.\build\bfr.exe --linux-syscalls --jit --no-cache --quiet --max-tape 134217728 `
-  --input examples\linux_kernel\scripts\test\shell.input `
-  .\examples\linux_kernel\build\phase0\spike_rv32sim_linux.bfc
-```
-
-在 Windows x86-64 上禁用磁盘缓存的冷 JIT 实测中（`--jit --no-cache`），输入文件
-包含 `uname` 和 `exit`：内核第一条消息（`Linux version ...`）出现在 24.29 秒，
-shell 提示符出现在 220.61 秒，`uname` 输出出现在 221.13 秒，模拟器在 221.46 秒
-停止，共执行 22,528,468 条 guest 指令。本次运行执行
-592,868,410,074,709,343 条 BF 步骤，耗时 203.68 秒，生成 752 个 JIT region 和
-8,379,049 字节机器码；guest 执行平均约 11.2 万条指令/秒，另有约 20.6 秒启动开销。
-原生宿主模拟器完成相同运行约需 0.13-0.19 秒。详见
-[示例说明](examples/linux_kernel/README.zh.md)。
-
-![Linux 内核在 bfr 上启动](docs/a_running_linux.png)
+`examples/linux_kernel/` 中的原生 Spike 模拟器可启动单核 RV32IMA Linux 6.12 客体，支持 Sv32 MMU 和可写的 ext2 或 ext4 根文件系统。BusyBox 可以运行标准 ELF 程序和 shell 管道。构建步骤、原生测试和 fastfetch 示例见 [Linux 内核示例](examples/linux_kernel/README.zh.md)。
 
 ## 流水线
 
@@ -132,7 +96,7 @@ bf_explain.py                BF 编译解释 HTML（BF ↔ 汇编 ↔ stage1）
 demo.c                       小型 C 示例
 
 examples/                    md5.c、vm_stdio.h、linux_syscall.h、Linux 系统调用与 HTTP/HTTPS 示例
-examples/linux_kernel/       最小 Linux 6.12 nommu 内核、busybox ash/uname 与 RV32 spike 模拟器
+examples/linux_kernel/       Sv32 Linux 6.12、ext2/ext4 根文件系统、BusyBox 与 RV32 Spike 模拟器
 
 stage0/                      标准 Brainfuck（8 位 cell，唯一真实执行层）
   bfr/                       Rust 实现：优化解释器、x86-64 JIT、AOT 缓存、热力图、Linux 系统调用传输

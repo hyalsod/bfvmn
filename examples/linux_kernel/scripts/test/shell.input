@@ -1,3 +1,10 @@
 pwd
 true
+uname -a
+cat /etc/passwd
+mount
+echo mmu-ok | cat
+mkdir /tmp/d
+echo fs-data > /tmp/d/f
+cat /tmp/d/f
 exit
