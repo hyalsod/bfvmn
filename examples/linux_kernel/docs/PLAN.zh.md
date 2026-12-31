@@ -50,9 +50,9 @@ Brainfuck 目标有以下约束：
   字节直到 EOF；
 - 使用 `--linux-syscalls` 时，BF 构建通过 `openat`/`read` 直接读取
   `SPIKE_KERNEL_PATH`、`SPIKE_DTB_PATH` 和 `SPIKE_DISK_PATH`。内核、DTB 与根盘
-  的默认路径分别为 `examples/linux_kernel/build/phase0/vmlinux.sim.bin`、
-  `examples/linux_kernel/build/phase0/virt16m.dtb` 和
-  `examples/linux_kernel/build/phase0/rootfs.ext2`，均相对仓库根目录。每次读取
+  的默认路径分别为 `examples/linux_kernel/build/vmlinux.sim.bin`、
+  `examples/linux_kernel/build/virt16m.dtb` 和
+  `examples/linux_kernel/build/rootfs.ext2`，均相对仓库根目录。每次读取
   上限为 4096 字节，磁盘缓冲区最多容纳 4 MiB；
 - 加载进度和周期性 guest 进度日志以 `spike:` 前缀写到 BF 输出流；
   `--progress-steps N` 和 `--no-progress` 在宿主运行以及 BF 运行（`--` 之后）

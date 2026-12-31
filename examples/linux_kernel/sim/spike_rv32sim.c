@@ -199,13 +199,13 @@ static int host_read_stdin(unsigned char *byte) {
 #include "exit_protocol.h"
 
 #ifndef SPIKE_KERNEL_PATH
-#define SPIKE_KERNEL_PATH "examples/linux_kernel/build/phase0/vmlinux.sim.bin"
+#define SPIKE_KERNEL_PATH "examples/linux_kernel/build/vmlinux.sim.bin"
 #endif
 #ifndef SPIKE_DTB_PATH
-#define SPIKE_DTB_PATH "examples/linux_kernel/build/phase0/virt16m.dtb"
+#define SPIKE_DTB_PATH "examples/linux_kernel/build/virt16m.dtb"
 #endif
 #ifndef SPIKE_DISK_PATH
-#define SPIKE_DISK_PATH "examples/linux_kernel/build/phase0/rootfs.ext2"
+#define SPIKE_DISK_PATH "examples/linux_kernel/build/rootfs.ext2"
 #endif
 
 #ifndef SPIKE_PROGRESS_STEPS

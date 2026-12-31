@@ -3,23 +3,23 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PHASE0="${PHASE0:-$HERE/../../build/phase0}"
-KERNEL="${1:-$PHASE0/vmlinux.sim.bin}"
-DTB="${2:-$PHASE0/virt16m.dtb}"
+source "$HERE/../paths.sh"
+KERNEL="${1:-$BUILD_DIR/vmlinux.sim.bin}"
+DTB="${2:-$BUILD_DIR/virt16m.dtb}"
 ROOTFS_TYPE="${ROOTFS_TYPE:-ext2}"
-DISK="${3:-$PHASE0/rootfs.$ROOTFS_TYPE}"
+DISK="${3:-$BUILD_DIR/rootfs.$ROOTFS_TYPE}"
 TIMEOUT="${SPIKE_TIMEOUT:-120}"
-WORK="$(mktemp -d)"
-trap 'rm -rf -- "$WORK"' EXIT
+TEST_DIR="$(mktemp -d)"
+trap 'rm -rf -- "$TEST_DIR"' EXIT
 
 gcc -O2 -Wall -Wextra -DSPIKE_HOST \
-    -o "$WORK/spike" "$HERE/../../sim/spike_rv32sim.c"
+    -o "$TEST_DIR/spike" "$HERE/../../sim/spike_rv32sim.c"
 riscv64-linux-gnu-gcc -Os -Wall -Wextra -march=rv32ima -mabi=ilp32 \
-    -static -nostdlib -fno-stack-protector -o "$WORK/mmu-check" "$HERE/mmu_check.c"
-cp -- "$DISK" "$WORK/disk.img"
-debugfs -w -R "write \"$WORK/mmu-check\" /mmu-check" "$WORK/disk.img"
+    -static -nostdlib -fno-stack-protector -o "$TEST_DIR/mmu-check" "$HERE/mmu_check.c"
+cp -- "$DISK" "$TEST_DIR/disk.img"
+debugfs -w -R "write \"$TEST_DIR/mmu-check\" /mmu-check" "$TEST_DIR/disk.img"
 
-cat > "$WORK/first.input" <<'EOF'
+cat > "$TEST_DIR/first.input" <<'EOF'
 set -e
 /mmu-check
 grep -E ' / ext[24] rw,' /proc/mounts
@@ -47,7 +47,7 @@ ln -s renamed /root/spike-test/symlink
 sync
 exec reboot -f
 EOF
-cat > "$WORK/second.input" <<'EOF'
+cat > "$TEST_DIR/second.input" <<'EOF'
 set -e
 test ! -e /tmp/spike-test
 test ! -e /root/spike-test/original
@@ -58,27 +58,27 @@ sync
 exec poweroff -f
 EOF
 
-if ! timeout "$TIMEOUT" "$WORK/spike" "$KERNEL" "$DTB" \
-        --disk-writeback "$WORK/disk.img" --no-progress \
-        --input "$WORK/first.input" > "$WORK/first.log" 2>&1 ||
-   ! grep -aFq " / $ROOTFS_TYPE rw," "$WORK/first.log" ||
-   ! grep -aEq $'^(# )*sv32 mmap/cow/mprotect passed\r*$' "$WORK/first.log" ||
-   ! grep -aq '^reason=reboot$' "$WORK/first.log"; then
-    cat "$WORK/first.log" >&2
+if ! timeout "$TIMEOUT" "$TEST_DIR/spike" "$KERNEL" "$DTB" \
+        --disk-writeback "$TEST_DIR/disk.img" --no-progress \
+        --input "$TEST_DIR/first.input" > "$TEST_DIR/first.log" 2>&1 ||
+   ! grep -aFq " / $ROOTFS_TYPE rw," "$TEST_DIR/first.log" ||
+   ! grep -aEq $'^(# )*sv32 mmap/cow/mprotect passed\r*$' "$TEST_DIR/first.log" ||
+   ! grep -aq '^reason=reboot$' "$TEST_DIR/first.log"; then
+    cat "$TEST_DIR/first.log" >&2
     exit 1
 fi
-cp -- "$WORK/disk.img" "$WORK/writeback.img"
+cp -- "$TEST_DIR/disk.img" "$TEST_DIR/writeback.img"
 
-if ! timeout "$TIMEOUT" "$WORK/spike" "$KERNEL" "$DTB" \
-        --disk "$WORK/disk.img" --no-progress \
-        --input "$WORK/second.input" > "$WORK/second.log" 2>&1 ||
-   ! grep -aEq $'^(# )*durable-data\r*$' "$WORK/second.log" ||
-   ! grep -aEq $'^(# )*snapshot-data\r*$' "$WORK/second.log" ||
-   ! grep -aq '^reason=power down$' "$WORK/second.log"; then
-    cat "$WORK/second.log" >&2
+if ! timeout "$TIMEOUT" "$TEST_DIR/spike" "$KERNEL" "$DTB" \
+        --disk "$TEST_DIR/disk.img" --no-progress \
+        --input "$TEST_DIR/second.input" > "$TEST_DIR/second.log" 2>&1 ||
+   ! grep -aEq $'^(# )*durable-data\r*$' "$TEST_DIR/second.log" ||
+   ! grep -aEq $'^(# )*snapshot-data\r*$' "$TEST_DIR/second.log" ||
+   ! grep -aq '^reason=power down$' "$TEST_DIR/second.log"; then
+    cat "$TEST_DIR/second.log" >&2
     exit 1
 fi
-if ! cmp -s "$WORK/disk.img" "$WORK/writeback.img"; then
+if ! cmp -s "$TEST_DIR/disk.img" "$TEST_DIR/writeback.img"; then
     echo "snapshot mode modified the host disk image" >&2
     exit 1
 fi

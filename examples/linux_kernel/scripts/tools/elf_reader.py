@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Minimal ELF32 reader and RV32 kernel image analyzer for the Phase 0 spike.
+"""Minimal ELF32 reader and RV32 kernel image analyzer.
 
 The kernel is linked by GNU ld (not stage2/rvasm.py), so the first step of the
 Linux port is to read the ELF sections and symbols and turn them into the flat

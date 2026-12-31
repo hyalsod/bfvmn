@@ -5,7 +5,8 @@
 # compressed instructions, so rebuild libc.a with -march=rv32ima -mabi=ilp32.
 set -euo pipefail
 
-WORK="${WORK:-/root/phase0}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/../paths.sh"
 TC="$WORK/riscv32-linux-musl-cross/bin"
 SRC="$WORK/musl-1.2.5"
 PREFIX="$WORK/musl32-soft"

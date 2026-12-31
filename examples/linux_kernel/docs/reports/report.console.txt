@@ -1,4 +1,4 @@
-file: examples\linux_kernel\build\phase0\vmlinux.console
+file: examples\linux_kernel\build\vmlinux.console
 entry: 0x80000000
 image span: 1,130,928 bytes
 executable bytes: 917,268
@@ -135,4 +135,4 @@ top functions by size:
      1,876 tty_ioctl
      1,824 shrink_folio_list
      1,804 ptrace_request
-json written: examples\linux_kernel\phase0\report.console.json
+json written: examples\linux_kernel\docs\reports\report.console.json

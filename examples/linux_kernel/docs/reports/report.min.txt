@@ -1,4 +1,4 @@
-file: examples\linux_kernel\build\phase0\vmlinux.min
+file: examples\linux_kernel\build\vmlinux.min
 entry: 0x80000000
 image span: 863,728 bytes
 executable bytes: 731,612
@@ -135,4 +135,4 @@ top functions by size:
      1,704 imsic_setup_state
      1,628 wait_consider_task
      1,576 __alloc_pages_noprof
-json written: examples\linux_kernel\phase0\report.min.json
+json written: examples\linux_kernel\docs\reports\report.min.json

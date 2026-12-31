@@ -10,9 +10,8 @@ segment displacement.  The musl static PIE startup code (rcrt1.o) then
 performs its own R_RISCV_RELATIVE relocations at runtime, so no flat
 relocation table is needed (reloc_count = 0).
 
-This is a Phase 0/1 bridge until a full RISC-V flat toolchain (elf2flt or
-FDPIC) is available.  It only handles the two-PT_LOAD layout produced by
-musl static PIE binaries.
+The converter supports only the two-PT_LOAD layout produced by musl
+static PIE binaries.
 
 Usage:
     python examples/linux_kernel/scripts/tools/elf_to_flat.py input.elf output.flat

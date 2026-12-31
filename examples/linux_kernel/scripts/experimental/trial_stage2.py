@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Phase 0 trial: feed a kernel ELF into the existing stage2 compiler front end.
+"""Feed a kernel ELF into the stage2 compiler front end.
 
 This measures the cost of merely constructing RV32Compiler and splitting the
 image into basic blocks.  It intentionally does not call gen(): the minimal

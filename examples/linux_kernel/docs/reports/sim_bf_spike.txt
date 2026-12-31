@@ -77,7 +77,7 @@ Native verification:
 
 BF build:
   python compiler.py examples/linux_kernel/sim/spike_rv32sim.c \
-      -o build/phase0/spike_rv32sim.bfc --arch rv32im --ram-bytes 4096
+      -o examples/linux_kernel/build/spike_rv32sim.bfc --arch rv32im --ram-bytes 4096
   host .text                   8,844 bytes
   host .bss                4,195,344 bytes (guest_ram 4 MiB)
   host .rodata                     0 bytes

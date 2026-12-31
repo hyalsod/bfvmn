@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Phase 0 minimal 32-bit RISC-V !MMU (M-mode) Linux kernels.
+# Build the minimal 32-bit RISC-V !MMU (M-mode) Linux kernels.
 #
 # Run inside a Linux environment (WSL2 or a container) with:
 #   bison flex bc libssl-dev libelf-dev cpio rsync gcc-riscv64-linux-gnu
@@ -7,19 +7,16 @@
 # Usage:
 #   examples/linux_kernel/scripts/build/build_kernel.sh [--work DIR] [--variant min|console|all]
 #
-# The resulting vmlinux files are copied to
-#   examples/linux_kernel/build/phase0/
-# where the analyzer and stage2 trial scripts can read them.
+# The analyzer and stage2 trial scripts read the vmlinux files from BUILD_DIR.
 
 set -euo pipefail
 
 LINUX_VERSION="${LINUX_VERSION:-6.12}"
-WORK="${WORK:-/root/phase0}"
 VARIANT="all"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/../paths.sh"
 REPO="$(cd "$HERE/../../../.." && pwd)"
 CONFIG_DIR="$HERE/../../configs"
-OUT_DIR="$REPO/examples/linux_kernel/build/phase0"
 CROSS="${CROSS_COMPILE:-riscv64-linux-gnu-}"
 MIRROR="${KERNEL_MIRROR:-https://mirrors.tencent.com/linux-kernel/v6.x}"
 JOBS="${JOBS:-$(nproc)}"
@@ -41,7 +38,7 @@ if ! command -v "${CROSS}gcc" >/dev/null 2>&1; then
     exit 1
 fi
 
-mkdir -p "$WORK" "$OUT_DIR"
+mkdir -p "$WORK" "$BUILD_DIR"
 SRC="$WORK/linux-$LINUX_VERSION"
 if [ ! -d "$SRC" ]; then
     TAR="$WORK/linux-$LINUX_VERSION.tar.xz"
@@ -75,9 +72,9 @@ build_one() {
     echo "Building variant '$name' ..."
     make -C "$SRC" ARCH=riscv CROSS_COMPILE="$CROSS" O="$out" "${TAPELET_MAKE_ARGS[@]}" \
         -j"$JOBS" vmlinux >/dev/null
-    cp "$out/vmlinux" "$OUT_DIR/vmlinux.$name"
-    cp "$out/System.map" "$OUT_DIR/System.map.$name"
-    echo "  -> $OUT_DIR/vmlinux.$name"
+    cp "$out/vmlinux" "$BUILD_DIR/vmlinux.$name"
+    cp "$out/System.map" "$BUILD_DIR/System.map.$name"
+    echo "  -> $BUILD_DIR/vmlinux.$name"
 }
 
 case "$VARIANT" in
@@ -91,4 +88,4 @@ case "$VARIANT" in
 esac
 
 echo "Done. Run:"
-echo "  python examples/linux_kernel/scripts/tools/elf_reader.py examples/linux_kernel/build/phase0/vmlinux.min"
+printf '  python examples/linux_kernel/scripts/tools/elf_reader.py %q\n' "$BUILD_DIR/vmlinux.${VARIANT/all/min}"

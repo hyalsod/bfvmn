@@ -58,9 +58,9 @@ implementation for validating kernel/DTB input and UART behavior.
   then kernel bytes, then DTB bytes until EOF;
 - with `--linux-syscalls`, the BF build opens `SPIKE_KERNEL_PATH`,
   `SPIKE_DTB_PATH`, and `SPIKE_DISK_PATH` (defaults
-  `examples/linux_kernel/build/phase0/vmlinux.sim.bin` and
-  `examples/linux_kernel/build/phase0/virt16m.dtb` for the kernel and DTB,
-  and `examples/linux_kernel/build/phase0/rootfs.ext2` for the root disk).
+  `examples/linux_kernel/build/vmlinux.sim.bin` and
+  `examples/linux_kernel/build/virt16m.dtb` for the kernel and DTB,
+  and `examples/linux_kernel/build/rootfs.ext2` for the root disk).
   Paths are relative to the repository root and reads are capped at 4096
   bytes by the syscall transport. The disk buffer holds up to 4 MiB;
 - load progress and periodic guest progress lines use the `spike:` prefix

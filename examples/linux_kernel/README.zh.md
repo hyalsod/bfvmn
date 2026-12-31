@@ -16,7 +16,7 @@ Shell 可以启动独立进程、运行管道，以及执行兼容的客体 ELF 
 在 Linux 或 WSL 中准备宿主 C 编译器、构建工具、`riscv64-linux-gnu-`
 交叉工具链、`dtc` 和 e2fsprogs。脚本从 `WORK` 查找 Linux 6.12 和
 musl 1.2.5 源码树、`riscv32-linux-musl-cross` 工具链以及
-`busybox-1.36.1.tar.bz2`，默认目录是 `/root/phase0`。编译内核还需要
+`busybox-1.36.1.tar.bz2`，默认目录是 `/root/linux_kernel`。编译内核还需要
 make、bc、bison、flex、libelf 和 OpenSSL 开发包等依赖。
 
 ```bash
@@ -27,8 +27,8 @@ bash examples/linux_kernel/scripts/build/build_sim_kernel.sh
 ```
 
 `vmlinux.sim.bin`、`virt16m.dtb` 和 `rootfs.ext2` 默认生成在
-`examples/linux_kernel/build/phase0/`。可为内核和根盘构建脚本设置
-`PHASE0` 来指定输出目录。根盘默认 4 MiB，可通过 `make_rootfs.sh`
+`examples/linux_kernel/build/`。要更改输出目录，请将内核构建、根盘构建和
+测试脚本的 `BUILD_DIR` 设为同一路径。根盘默认 4 MiB，可通过 `make_rootfs.sh`
 的 `ROOTFS_MIB` 给额外程序和数据留出空间。
 
 ### Tapelet Linux 版本号
@@ -58,11 +58,12 @@ PRETTY_NAME="Tapelet Linux 1.0.0-g38c5d6ca"
 默认配置使用 4 MiB 的 ext2 镜像和体积更小的内核。镜像容量相同时，ext2 没有日志，
 因此能为应用留出更多空间。
 需要 ext4 日志时，给内核构建、根盘构建和测试脚本设置 `ROOTFS_TYPE=ext4`。
-ext4 镜像默认 8 MiB。使用独立的 `PHASE0` 目录可将配套的内核、DTB 和根盘放在一起。
+ext4 镜像默认 8 MiB。下面的示例将配套的内核、DTB 和根盘放到 `build/ext4/`，
+以保留 ext2 镜像。
 
 ~~~bash
 export ROOTFS_TYPE=ext4
-export PHASE0="$PWD/examples/linux_kernel/build/phase0-ext4"
+export BUILD_DIR="$PWD/examples/linux_kernel/build/ext4"
 bash examples/linux_kernel/scripts/build/build_sim_kernel.sh
 bash examples/linux_kernel/scripts/build/make_rootfs.sh
 bash examples/linux_kernel/scripts/test/test_spike_storage.sh

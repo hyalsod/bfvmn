@@ -7,8 +7,8 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/../paths.sh"
 REPO="$(cd "$HERE/../../../.." && pwd)"
-WORK="${WORK:-/root/phase0}"
 TC="$WORK/riscv32-linux-musl-cross/bin"
 SRC="${BUSYBOX_SRC:-$WORK/busybox-mmu}"
 SOFT="$WORK/musl32-soft"

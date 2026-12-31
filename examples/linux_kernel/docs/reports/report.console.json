@@ -1,5 +1,5 @@
 {
-  "file": "examples\\linux_kernel\\build\\phase0\\vmlinux.console",
+  "file": "examples\\linux_kernel\\build\\vmlinux.console",
   "entry": 2147483648,
   "elf_sections": {
     ".head.text": {

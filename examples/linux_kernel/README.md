@@ -18,7 +18,7 @@ sysfs at `/sys`, devpts at `/dev/pts`, and tmpfs at `/tmp`, `/run` and
 Use a Linux or WSL shell with a host C compiler and build tools, the
 `riscv64-linux-gnu-` cross tools, `dtc` and e2fsprogs. The scripts expect a
 Linux 6.12 source tree, musl 1.2.5 source tree, `riscv32-linux-musl-cross`
-toolchain, and `busybox-1.36.1.tar.bz2` under `WORK` (default `/root/phase0`).
+toolchain, and `busybox-1.36.1.tar.bz2` under `WORK` (default `/root/linux_kernel`).
 The kernel builds also need the Linux build dependencies, including make,
 bc, bison, flex, and the libelf and OpenSSL development packages.
 
@@ -30,10 +30,10 @@ bash examples/linux_kernel/scripts/build/build_sim_kernel.sh
 ```
 
 The outputs are `vmlinux.sim.bin`, `virt16m.dtb`, and `rootfs.ext2` under
-`examples/linux_kernel/build/phase0/`. Set `PHASE0` on the kernel and root
-disk builders to use a different output directory. The root disk defaults to
-4 MiB. Set `ROOTFS_MIB` on `make_rootfs.sh` to make room for additional
-programs and data.
+`examples/linux_kernel/build/`. To use a different directory, set `BUILD_DIR`
+to the same path for the kernel builder, root disk builder and tests. The
+root disk defaults to 4 MiB. Set `ROOTFS_MIB` on `make_rootfs.sh` to make
+room for additional programs and data.
 
 ### Tapelet Linux release
 
@@ -66,12 +66,12 @@ The default uses a 4 MiB ext2 image and a smaller kernel. At equal image sizes,
 ext2 leaves more space for programs because it has no journal. For ext4 with
 its journal enabled, set
 `ROOTFS_TYPE=ext4` for the kernel builder, root disk builder and tests. The ext4
-image defaults to 8 MiB. A separate `PHASE0` directory keeps the matching kernel,
-DTB and root disk together.
+image defaults to 8 MiB. The example below uses `build/ext4/` to keep the
+ext4 kernel, DTB and root disk together and preserve the ext2 images.
 
 ~~~bash
 export ROOTFS_TYPE=ext4
-export PHASE0="$PWD/examples/linux_kernel/build/phase0-ext4"
+export BUILD_DIR="$PWD/examples/linux_kernel/build/ext4"
 bash examples/linux_kernel/scripts/build/build_sim_kernel.sh
 bash examples/linux_kernel/scripts/build/make_rootfs.sh
 bash examples/linux_kernel/scripts/test/test_spike_storage.sh

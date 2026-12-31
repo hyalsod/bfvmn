@@ -3,9 +3,8 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$HERE/../../../.." && pwd)"
-WORK="${WORK:-/root/phase0}"
-KERNEL_ELF="${KERNEL_ELF:-$REPO/examples/linux_kernel/build/phase0/vmlinux.console}"
+source "$HERE/../paths.sh"
+KERNEL_ELF="${KERNEL_ELF:-$BUILD_DIR/vmlinux.console}"
 KERNEL_BIN="${KERNEL_BIN:-$WORK/vmlinux.console.bin}"
 CPIO="$WORK/rootfs.cpio"
 

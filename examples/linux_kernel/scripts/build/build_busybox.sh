@@ -5,7 +5,8 @@
 # hard-float ilp32d libgcc).
 set -euo pipefail
 
-WORK="${WORK:-/root/phase0}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/../paths.sh"
 TC="$WORK/riscv32-linux-musl-cross/bin"
 SRC="$WORK/busybox-1.36.1"
 SOFT="$WORK/musl32-soft"

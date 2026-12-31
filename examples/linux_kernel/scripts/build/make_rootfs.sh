@@ -8,13 +8,12 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/../paths.sh"
 REPO="$(cd "$HERE/../../../.." && pwd)"
 source "$HERE/tapelet_release.sh"
-WORK="${WORK:-/root/phase0}"
-PHASE0="${PHASE0:-$REPO/examples/linux_kernel/build/phase0}"
 BUSYBOX="${BUSYBOX:-$WORK/busybox.mmu.elf}"
 ROOTFS_TYPE="${ROOTFS_TYPE:-ext2}"
-OUT="${1:-$PHASE0/rootfs.$ROOTFS_TYPE}"
+OUT="${1:-$BUILD_DIR/rootfs.$ROOTFS_TYPE}"
 
 case "$ROOTFS_TYPE" in
     ext2) SIZE_MIB="${ROOTFS_MIB:-4}" ;;

@@ -5,7 +5,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-WORK="${WORK:-/root/phase0}"
+source "$HERE/../paths.sh"
 OUT="${OUT:-$WORK/fastfetch.riscv32}"
 SOFT="${MUSL_SOFT:-$WORK/musl32-soft}"
 UAPI="${RV32_UAPI:-$WORK/riscv32-linux-musl-cross/riscv32-linux-musl/include}"

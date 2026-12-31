@@ -5,11 +5,12 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/../paths.sh"
 REPO="$(cd "$HERE/../../../.." && pwd)"
 source "$HERE/tapelet_release.sh"
 
-ROOT="${ROOT:-/root/phase0/rootfs}"
-OUT="${1:-/root/phase0/rootfs.cpio}"
+ROOT="${ROOT:-$WORK/rootfs}"
+OUT="${1:-$WORK/rootfs.cpio}"
 
 mkdir -p "$ROOT/bin" "$ROOT/dev" "$ROOT/etc" "$ROOT/proc" "$ROOT/sys" "$ROOT/tmp"
 rm -f "$ROOT/bin/sh" "$ROOT/bin/bash" "$ROOT/bin/uname" \

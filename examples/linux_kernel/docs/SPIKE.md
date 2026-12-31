@@ -20,9 +20,9 @@ From the repository root, after [building the images](../README.md), run:
 gcc -O2 -Wall -Wextra -DSPIKE_HOST \
   examples/linux_kernel/sim/spike_rv32sim.c -o /tmp/spike_rv32sim_host
 
-/tmp/spike_rv32sim_host examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-  examples/linux_kernel/build/phase0/virt16m.dtb \
-  --disk examples/linux_kernel/build/phase0/rootfs.ext2
+/tmp/spike_rv32sim_host examples/linux_kernel/build/vmlinux.sim.bin \
+  examples/linux_kernel/build/virt16m.dtb \
+  --disk examples/linux_kernel/build/rootfs.ext2
 ```
 
 `--input FILE` sends script bytes after the first ash prompt. Omitting it or
@@ -49,11 +49,11 @@ ext2 root image to a new directory and boot from the copy. Guest writes go
 directly to `$disk`.
 
 ```bash
-phase0=examples/linux_kernel/build/phase0
+build_dir=examples/linux_kernel/build
 disk="$(mktemp -d)/rootfs.ext2"
-cp "$phase0/rootfs.ext2" "$disk"
+cp "$build_dir/rootfs.ext2" "$disk"
 
-/tmp/spike_rv32sim_host "$phase0/vmlinux.sim.bin" "$phase0/virt16m.dtb" \
+/tmp/spike_rv32sim_host "$build_dir/vmlinux.sim.bin" "$build_dir/virt16m.dtb" \
   --disk-writeback "$disk" --no-progress
 ```
 

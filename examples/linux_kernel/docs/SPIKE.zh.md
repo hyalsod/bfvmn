@@ -17,9 +17,9 @@
 gcc -O2 -Wall -Wextra -DSPIKE_HOST \
   examples/linux_kernel/sim/spike_rv32sim.c -o /tmp/spike_rv32sim_host
 
-/tmp/spike_rv32sim_host examples/linux_kernel/build/phase0/vmlinux.sim.bin \
-  examples/linux_kernel/build/phase0/virt16m.dtb \
-  --disk examples/linux_kernel/build/phase0/rootfs.ext2 --no-progress
+/tmp/spike_rv32sim_host examples/linux_kernel/build/vmlinux.sim.bin \
+  examples/linux_kernel/build/virt16m.dtb \
+  --disk examples/linux_kernel/build/rootfs.ext2 --no-progress
 ```
 
 `--input FILE` 在 ash 首次显示提示符后发送脚本内容。省略
@@ -44,11 +44,11 @@ virtio flush 请求会同步宿主文件。原生模拟器接受小于 2 GiB 的
 客体写入会直接保存到 `$disk`。
 
 ```bash
-phase0=examples/linux_kernel/build/phase0
+build_dir=examples/linux_kernel/build
 disk="$(mktemp -d)/rootfs.ext2"
-cp "$phase0/rootfs.ext2" "$disk"
+cp "$build_dir/rootfs.ext2" "$disk"
 
-/tmp/spike_rv32sim_host "$phase0/vmlinux.sim.bin" "$phase0/virt16m.dtb" \
+/tmp/spike_rv32sim_host "$build_dir/vmlinux.sim.bin" "$build_dir/virt16m.dtb" \
   --disk-writeback "$disk" --no-progress
 ```
 

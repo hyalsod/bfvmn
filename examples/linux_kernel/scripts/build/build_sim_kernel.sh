@@ -3,14 +3,13 @@
 #
 # The kernel boots in S-mode with Sv32 paging, uses SBI for timer/IPI/rfence,
 # and mounts an ext2 or ext4 root disk over virtio-mmio. The raw image and
-# DTB are placed in PHASE0 alongside the disk from make_rootfs.sh.
+# DTB are placed in BUILD_DIR alongside the disk from make_rootfs.sh.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/../paths.sh"
 REPO="$(cd "$HERE/../../../.." && pwd)"
-WORK="${WORK:-/root/phase0}"
 SRC="$WORK/linux-6.12"
-PHASE0="${PHASE0:-$REPO/examples/linux_kernel/build/phase0}"
 ROOTFS_TYPE="${ROOTFS_TYPE:-ext2}"
 CONFIG="$REPO/examples/linux_kernel/configs/sim-mmu-rv32.config"
 DTS="$REPO/examples/linux_kernel/configs/virt16m.dts"
@@ -49,7 +48,7 @@ for p in "$REPO/examples/linux_kernel/patches"/*.patch; do
     fi
 done
 
-mkdir -p "$OUT" "$PHASE0"
+mkdir -p "$OUT" "$BUILD_DIR"
 tapelet_kernel_config "$CONFIG" > "$OUT/.config"
 "$SRC/scripts/config" --file "$OUT/.config" \
     --set-str CMDLINE "console=ttyS0 earlycon=uart8250,mmio,0x10000000 root=/dev/vda rw rootwait rootfstype=$ROOTFS_TYPE" \
@@ -67,6 +66,6 @@ if [ "$(stat -c %s "$OUT/arch/riscv/boot/Image")" -gt $((10 * 1024 * 1024)) ]; t
     echo "RV32 Image exceeds the 10 MiB region between its entry and the DTB" >&2
     exit 1
 fi
-cp "$OUT/arch/riscv/boot/Image" "$PHASE0/vmlinux.sim.bin"
-dtc -q -I dts -O dtb -o "$PHASE0/virt16m.dtb" "$DTS"
-ls -l "$PHASE0/vmlinux.sim.bin" "$PHASE0/virt16m.dtb" "$OUT/vmlinux"
+cp "$OUT/arch/riscv/boot/Image" "$BUILD_DIR/vmlinux.sim.bin"
+dtc -q -I dts -O dtb -o "$BUILD_DIR/virt16m.dtb" "$DTS"
+ls -l "$BUILD_DIR/vmlinux.sim.bin" "$BUILD_DIR/virt16m.dtb" "$OUT/vmlinux"
