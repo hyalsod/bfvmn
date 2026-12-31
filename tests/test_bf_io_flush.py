@@ -1,5 +1,6 @@
 """A blocking BF input must make earlier output visible to its caller."""
 import queue
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,14 +30,14 @@ class FlushTest(unittest.TestCase):
     def setUpClass(cls):
         cls.runner = bfbuild.ensure()
 
-    def interact(self, program, expected, reply):
-        want = expected if isinstance(expected, int) else len(expected)
+    def interact(self, program, *exchanges):
+        """Wait for each prompt before sending the corresponding reply."""
         p = subprocess.Popen([str(self.runner), "--quiet", str(program)],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, bufsize=0)
         received = queue.Queue()
 
-        def read_prefix():
+        def read_prefix(want):
             data = bytearray()
             while len(data) < want:
                 part = p.stdout.read(want - len(data))
@@ -45,16 +46,19 @@ class FlushTest(unittest.TestCase):
                 data.extend(part)
             received.put(bytes(data))
 
-        reader = threading.Thread(target=read_prefix, daemon=True)
-        reader.start()
+        reader = None
         try:
-            try:
-                prefix = received.get(timeout=15)
-            except queue.Empty:
-                self.fail("output was not flushed before BF input")
-            if not isinstance(expected, int):
-                self.assertEqual(prefix, expected)
-            p.stdin.write(reply)
+            for expected, reply in exchanges:
+                want = expected if isinstance(expected, int) else len(expected)
+                reader = threading.Thread(target=read_prefix, args=(want,), daemon=True)
+                reader.start()
+                try:
+                    prefix = received.get(timeout=15)
+                except queue.Empty:
+                    self.fail("output was not flushed before BF input")
+                if not isinstance(expected, int):
+                    self.assertEqual(prefix, expected)
+                p.stdin.write(reply)
             p.stdin.close()
             p.wait(timeout=20)
             return p.returncode, prefix, p.stdout.read(), p.stderr.read()
@@ -62,7 +66,8 @@ class FlushTest(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
                 p.wait(timeout=10)
-            reader.join(timeout=10)
+            if reader is not None:
+                reader.join(timeout=10)
             for stream in (p.stdin, p.stdout, p.stderr):
                 stream.close()
 
@@ -77,7 +82,7 @@ class FlushTest(unittest.TestCase):
                         path.write_bytes(compress_bytes(code.encode("ascii")))
                     else:
                         path.write_text(code, encoding="ascii")
-                    status, prefix, rest, err = self.interact(path, prompt, b"Z")
+                    status, prefix, rest, err = self.interact(path, (prompt, b"Z"))
                     self.assertEqual(status, 0, err)
                     self.assertEqual(prefix, prompt)
                     self.assertEqual(rest, b"Z")
@@ -94,9 +99,14 @@ class FlushTest(unittest.TestCase):
                                 "--linux-syscalls", "-o", str(path)],
                                capture_output=True, timeout=180)
             self.assertEqual(p.returncode, 0, p.stderr.decode("utf8", "replace"))
-            status, prefix, rest, err = self.interact(path, 65, b"00000000")
+            # Without host syscall handling the test must supply argv[0]
+            # before the guest can issue its first BFSC2 read request.
+            arg = path.name.encode("ascii")
+            startup = b"BFI1" + struct.pack("<II", 1, len(arg)) + arg
+            status, prefix, rest, err = self.interact(
+                path, (b"\x1eBFSC_INIT\n", startup), (65, b"00000000"))
             self.assertEqual(status, 0, err)
-            self.assertTrue(prefix.startswith(b"\x1eBFSC2 "), prefix)
+            self.assertTrue(prefix.startswith(b"\x1eBFSC2 3f000000"), prefix)
             self.assertTrue(prefix.endswith(b":\n"), prefix)
             self.assertTrue(rest.startswith(b"\x1eBFSC2 5d000000"), rest)
 
