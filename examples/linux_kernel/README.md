@@ -1,4 +1,4 @@
-# Linux on the RV32 Spike simulator
+# Tapelet Linux on the RV32 Spike simulator
 
 [简体中文](README.zh.md)
 
@@ -34,6 +34,31 @@ The outputs are `vmlinux.sim.bin`, `virt16m.dtb`, and `rootfs.ext2` under
 disk builders to use a different output directory. The root disk defaults to
 4 MiB. Set `ROOTFS_MIB` on `make_rootfs.sh` to make room for additional
 programs and data.
+
+### Tapelet Linux release
+
+The distribution version (`1.0.0`) is independent of the Linux kernel version.
+Set `TAPELET_VERSION` in [tapelet_release.sh](scripts/build/tapelet_release.sh)
+to change it. Build the root disk and kernel from the same bfvmn commit so
+their suffixes match. Each suffix starts with `-g` followed by the first
+eight characters of the commit hash. If Git cannot resolve the project's
+`HEAD`, both omit this suffix. The initramfs and root disk use the same
+`/etc/os-release` fields.
+
+A nonempty `LOCALVERSION` replaces only the kernel's Git suffix. For a
+custom build, pass the same value to the kernel builder and
+[fastfetch test](scripts/test/test_spike_fastfetch.sh) so the test can
+check the expected suffix.
+
+For example, a guest built from commit `38c5d6ca` reports the following
+values. Fastfetch displays them in its OS and Kernel lines, respectively.
+
+```console
+# grep '^PRETTY_NAME=' /etc/os-release
+PRETTY_NAME="Tapelet Linux 1.0.0-g38c5d6ca"
+# uname -r
+6.12.0-tapelet-1.0.0-g38c5d6ca
+```
 
 ### Journaled ext4 root disk
 

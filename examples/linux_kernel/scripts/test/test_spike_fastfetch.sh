@@ -19,6 +19,8 @@ gcc -O2 -Wall -Wextra -DSPIKE_HOST \
 
 cat > "$WORK/input" <<'EOF'
 set -e
+grep '^PRETTY_NAME=' /etc/os-release
+uname -r
 /usr/bin/fastfetch --version
 /usr/bin/fastfetch
 /usr/bin/fastfetch --pipe true --logo none --structure OS:Kernel:CPU:Memory:Disk
@@ -36,10 +38,17 @@ fi
 # Normalize terminal color and CRLF for assertions while preserving the raw log.
 PLAIN="$WORK/spike.txt"
 LC_ALL=C sed -E 's/\x1b\[[0-9;:]*m//g; s/\r$//' "$LOG" > "$PLAIN"
+# Check the image's own build ID, even when the host has moved to another HEAD.
+OS_NAME="$(sed -nE 's/^(# )*PRETTY_NAME="(Tapelet Linux [0-9]+\.[0-9]+\.[0-9]+(-g[0-9a-f]{8})?)"$/\2/p' "$PLAIN")"
+RELEASE="$(sed -nE 's/^(# )*([0-9]+\.[0-9]+\.[0-9]+-tapelet-[^ ]+)$/\2/p' "$PLAIN")"
+EXPECTED="${OS_NAME#Tapelet Linux }"
+if [ -n "${LOCALVERSION:-}" ]; then
+    EXPECTED="${EXPECTED%-g*}$LOCALVERSION"
+fi
 if ! grep -aEq '^(# )*fastfetch [0-9].*\(riscv\)' "$PLAIN" ||
-   ! grep -aq 'bfvmn Linux riscv32' "$PLAIN" ||
-   ! grep -aEq '^(# )*OS: .+riscv32' "$PLAIN" ||
-   ! grep -aEq '^Kernel: Linux ' "$PLAIN" ||
+   [ -z "$OS_NAME" ] || ! grep -aFq "OS: $OS_NAME riscv32" "$PLAIN" ||
+   [[ "$RELEASE" != *"-tapelet-$EXPECTED" ]] ||
+   ! grep -aFxq "Kernel: Linux $RELEASE" "$PLAIN" ||
    ! grep -aEq '^CPU: rv32ima' "$PLAIN" ||
    ! grep -aEq "^Disk [(]/[)]: [0-9].+ / [0-9].+$ROOTFS_TYPE$" "$PLAIN" ||
    ! grep -aEq "^(# )*Disk [(]/[)]: [0-9].+$ROOTFS_TYPE \[Read-only\]$" "$PLAIN" ||

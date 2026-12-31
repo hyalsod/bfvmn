@@ -1,4 +1,4 @@
-# 在 RV32 Spike 模拟器上运行 Linux
+# 在 RV32 Spike 模拟器上运行 Tapelet Linux
 
 [English](README.md)
 
@@ -30,6 +30,28 @@ bash examples/linux_kernel/scripts/build/build_sim_kernel.sh
 `examples/linux_kernel/build/phase0/`。可为内核和根盘构建脚本设置
 `PHASE0` 来指定输出目录。根盘默认 4 MiB，可通过 `make_rootfs.sh`
 的 `ROOTFS_MIB` 给额外程序和数据留出空间。
+
+### Tapelet Linux 版本号
+
+Tapelet Linux 的版本号 `1.0.0` 独立于 Linux 内核版本号，可在
+[tapelet_release.sh](scripts/build/tapelet_release.sh) 中修改 `TAPELET_VERSION`。
+根盘和内核的版本号都以 `-g` 加提交哈希的前 8 位作为后缀。使用 bfvmn 的同一次
+提交构建根盘和内核可使后缀一致。如果 Git 无法解析项目的 `HEAD`，二者都会省略该后缀。
+initramfs 和根盘使用相同的 `/etc/os-release` 字段。
+
+非空的 `LOCALVERSION` 只替换内核版本的 Git 后缀，不影响根盘。自定义后缀时，
+请给内核构建脚本和 [fastfetch 测试](scripts/test/test_spike_fastfetch.sh)
+传入相同的 `LOCALVERSION` 值，便于测试核对后缀。
+
+以提交 `38c5d6ca` 为例，在客体中运行以下命令即可查看 fastfetch 的 OS 和
+Kernel 行所用的系统名称和内核版本号。
+
+```console
+# grep '^PRETTY_NAME=' /etc/os-release
+PRETTY_NAME="Tapelet Linux 1.0.0-g38c5d6ca"
+# uname -r
+6.12.0-tapelet-1.0.0-g38c5d6ca
+```
 
 ### 启用带日志的 ext4 根盘
 

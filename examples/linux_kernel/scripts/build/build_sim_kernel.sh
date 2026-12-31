@@ -36,13 +36,11 @@ fi
 
 export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-kernel}"
 export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-bfvmn.hyalsod.com}"
-GIT_COMMIT="$(git -c safe.directory="$REPO" -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || true)"
-if [ -z "${LOCALVERSION:-}" ] && [ -n "$GIT_COMMIT" ]; then
-    LOCALVERSION="-g$GIT_COMMIT"
-fi
-export LOCALVERSION="${LOCALVERSION:-}"
+source "$HERE/tapelet_release.sh"
 
 for p in "$REPO/examples/linux_kernel/patches"/*.patch; do
+    # Tapelet supplies the release through make arguments.
+    [[ "$p" == */0004-bfvmn-kernel-version.patch ]] && continue
     if patch -p1 -d "$SRC" --forward --dry-run --silent < "$p" >/dev/null 2>&1; then
         patch -p1 -d "$SRC" --forward --batch < "$p" >/dev/null
     elif ! patch -p1 -d "$SRC" --reverse --dry-run --silent < "$p" >/dev/null 2>&1; then
@@ -52,14 +50,14 @@ for p in "$REPO/examples/linux_kernel/patches"/*.patch; do
 done
 
 mkdir -p "$OUT" "$PHASE0"
-cp "$CONFIG" "$OUT/.config"
+tapelet_kernel_config "$CONFIG" > "$OUT/.config"
 "$SRC/scripts/config" --file "$OUT/.config" \
     --set-str CMDLINE "console=ttyS0 earlycon=uart8250,mmio,0x10000000 root=/dev/vda rw rootwait rootfstype=$ROOTFS_TYPE" \
     --disable EXT2_FS --disable EXT4_FS --enable "${ROOTFS_TYPE^^}_FS" \
     --enable CMDLINE_FORCE \
     --set-str INITRAMFS_SOURCE ""
-make -C "$SRC" ARCH=riscv CROSS_COMPILE="$CROSS" O="$OUT" olddefconfig >/dev/null
-make -C "$SRC" ARCH=riscv CROSS_COMPILE="$CROSS" O="$OUT" -j"$JOBS" Image \
+make -C "$SRC" ARCH=riscv CROSS_COMPILE="$CROSS" O="$OUT" "${TAPELET_MAKE_ARGS[@]}" olddefconfig >/dev/null
+make -C "$SRC" ARCH=riscv CROSS_COMPILE="$CROSS" O="$OUT" "${TAPELET_MAKE_ARGS[@]}" -j"$JOBS" Image \
     > "$OUT/build.log" 2>&1 || {
     tail -50 "$OUT/build.log" >&2
     exit 1

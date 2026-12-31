@@ -9,6 +9,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../../../.." && pwd)"
+source "$HERE/tapelet_release.sh"
 WORK="${WORK:-/root/phase0}"
 PHASE0="${PHASE0:-$REPO/examples/linux_kernel/build/phase0}"
 BUSYBOX="${BUSYBOX:-$WORK/busybox.mmu.elf}"
@@ -74,11 +75,7 @@ EOF
 ln -s /proc/mounts "$ROOT/etc/mtab"
 ln -s /run "$ROOT/var/run"
 ln -s /run/lock "$ROOT/var/lock"
-cat > "$ROOT/etc/os-release" <<'EOF'
-NAME="bfvmn Linux"
-ID=bfvmn
-PRETTY_NAME="bfvmn Linux"
-EOF
+tapelet_os_release > "$ROOT/etc/os-release"
 
 cat > "$ROOT/sbin/init" <<'EOF'
 #!/bin/sh

@@ -26,11 +26,7 @@ JOBS="${JOBS:-$(nproc)}"
 
 export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-kernel}"
 export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-bfvmn.hyalsod.com}"
-GIT_COMMIT="$(git -c safe.directory="$REPO" -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || true)"
-if [ -z "${LOCALVERSION:-}" ] && [ -n "$GIT_COMMIT" ]; then
-    LOCALVERSION="-g$GIT_COMMIT"
-fi
-export LOCALVERSION="${LOCALVERSION:-}"
+source "$HERE/tapelet_release.sh"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -60,6 +56,8 @@ fi
 
 # Apply the nommu flat-loader patches if they are not present yet.
 for p in "$HERE/../../patches"/*.patch; do
+    # Tapelet supplies the release through make arguments.
+    [[ "$p" == */0004-bfvmn-kernel-version.patch ]] && continue
     if patch -p1 -d "$SRC" --dry-run --silent < "$p" >/dev/null 2>&1; then
         echo "Applying $(basename "$p") ..."
         patch -p1 -d "$SRC" < "$p" >/dev/null
@@ -71,11 +69,11 @@ build_one() {
     local out="$WORK/out-$name"
     rm -rf "$out"
     mkdir -p "$out"
-    cp "$CONFIG_DIR/$cfg" "$out/.config"
-    make -C "$SRC" ARCH=riscv CROSS_COMPILE="$CROSS" O="$out" \
+    tapelet_kernel_config "$CONFIG_DIR/$cfg" > "$out/.config"
+    make -C "$SRC" ARCH=riscv CROSS_COMPILE="$CROSS" O="$out" "${TAPELET_MAKE_ARGS[@]}" \
         olddefconfig >/dev/null
     echo "Building variant '$name' ..."
-    make -C "$SRC" ARCH=riscv CROSS_COMPILE="$CROSS" O="$out" \
+    make -C "$SRC" ARCH=riscv CROSS_COMPILE="$CROSS" O="$out" "${TAPELET_MAKE_ARGS[@]}" \
         -j"$JOBS" vmlinux >/dev/null
     cp "$out/vmlinux" "$OUT_DIR/vmlinux.$name"
     cp "$out/System.map" "$OUT_DIR/System.map.$name"

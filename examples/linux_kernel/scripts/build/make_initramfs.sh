@@ -4,6 +4,10 @@
 # on /dev/console.  Input/output is expected on the serial console.
 set -euo pipefail
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/../../../.." && pwd)"
+source "$HERE/tapelet_release.sh"
+
 ROOT="${ROOT:-/root/phase0/rootfs}"
 OUT="${1:-/root/phase0/rootfs.cpio}"
 
@@ -26,6 +30,7 @@ ln -sf busybox "$ROOT/bin/whoami"
 cat > "$ROOT/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/sh
 EOF
+tapelet_os_release > "$ROOT/etc/os-release"
 
 cat > "$ROOT/init" <<'EOF'
 #!/bin/sh
