@@ -2,43 +2,79 @@
 
 [简体中文](LOWERING.zh.md)
 
-This document describes `stage1/s1_to_bf.py`: how a stage1 program is turned into
-standard Brainfuck, why each instruction has a constant cost independent of tape
-position, and which parts of the specification the polyfill covers. The
-representation itself is described in [REPRESENTATION.md](REPRESENTATION.md).
+[The stage1 translator](stage1/s1_to_bf.py) emits standard Brainfuck.
+This document describes the layout, how the translator selects byte
+operations and indexed accesses, and what determines the size and
+execution cost of the result. See [REPRESENTATION.md](REPRESENTATION.md)
+for the choice of byte lanes.
 
-## 1. The problem: BF has one head
+## 1. Three stage1 pointers and one BF head
 
-stage0 has a single data pointer; stage1 has three independent pointers
-`P1 P2 P3`. Simulating multiple pointers on a single-head machine normally
-requires moving between pointer positions at runtime. A naive implementation
-keeps a "home" cell for each pointer, moves the head home before every access
-and then moves to the target; the cost of one instruction then grows with tape
-position, and real programs slow down immediately.
+The translator tracks the three stage1 pointers in `Translator.P`. A move
+such as `>1#4` changes a compile-time cell number and emits no BF. The
+polyfill requires each loop to restore the pointer positions on its back
+edge. That lets it calculate the locations of registers, scratch cells and
+absolute operands throughout the loop.
 
-The polyfill avoids runtime positioning completely.
+The physical BF head only moves when an operation needs a particular byte.
+For example, moving between the same byte of two slots 100 words apart
+takes `100 × 64` literal pointer commands. An arithmetic macro can have a
+fixed number of byte operations while its BF text grows with the distance
+between operands.
 
-## 2. Key property: stage1 pointers are compile-time constants
+## 2. Indexed access
 
-`>N` and `<N` move one cell at a time, and `[N` / `]N` must be paired with the
-same pointer position on entry and exit. Therefore, when any stage1 instruction
-executes, `P1 P2 P3` are compile-time constants.
+For `f` and `F`, the pointer identifies the index cell. The target depends on
+its value at runtime. The `@` form keeps the low 16 bits and requires a base
+of at least 256. The `%` form keeps 24 bits and requires at least 65536.
+The translator masks the index before adding the base, preserving the carry.
+For example, `f1@256` with index `0x1ffff` reads cell `256 + 65535 = 65791`
+into the cell just after the index.
 
-The translation is entirely static: the tape, cell and byte affected by each
-instruction are known at compile time. No runtime positioning code is emitted.
+The walk starts no farther right than the base. For RV32 addresses the
+translator measures the gap as `max(base - index_slot, 0)`. It chooses one
+of two ways to cover that gap.
 
-`Translator.P = [0, 0, 0]` tracks these compile-time pointers. `>N` and `<N`
-only update `P[N]` (or use the counted form `>N#k` / `<N#k`) and emit no BF code
-at all.
+* **16-bit index with a gap below 65536 slots.** The low two hexadecimal
+  digits of the index count strides of 1 and 16 slots. The entire high
+  byte counts strides of 256 slots. This takes at most `15 + 15 + 255`
+  steps each way for the index. For gaps up to 256 slots the walk starts
+  at the base. For larger gaps it starts near the index slot and covers
+  the gap after the index steps, with `ceil(gap / 512)` equal jumps of at
+  most 512 slots each. The starting slot absorbs the remainder. For
+  example, from cell 0, `f1@1025` starts at slot 2 and adds three jumps of
+  341 slots. Keeping the gap separate saves a runtime addition.
+* **Other 16-bit accesses and all 24-bit accesses.** The translator adds
+  the gap to the masked index and splits the displacement into hexadecimal
+  digits. For `0x123` the head takes three single steps, two strides of 16
+  and one of 256. Higher digits repeat the 256-slot stride in batches of
+  16. This bounds the length of an individual move in the loop body even
+  when the bank starts millions of cells away. The number of iterations
+  still depends on the displacement.
 
-| stage1 instruction | Implementation | Cost |
-| --- | --- | --- |
-| `>N` / `<N` / `>N#k` / `<N#k` | compile-time bookkeeping | O(0) |
-| `+N` / `-N` | 32-bit increment/decrement at a known address | O(32) |
-| `&N` `\|N` `^N` `~N` | in-place at a known address | O(32) |
+Each arrival leaves a marker for its stride. The return loops consume the
+markers in reverse order, skipping strides with no arrivals. A store
+carries four data bytes out to the target. A load brings four bytes back.
+Each slot reserves 16 `WALK` cells for up to eight counters, three markers,
+one copy temporary and four data bytes. The extra jumps for a nearby
+16-bit bank use an otherwise free counter cell as a fourth marker. The
+walk clears these cells and preserves all three words in intermediate slots.
 
-This is the basis of position-independent O(1) access for all stage1
-operations.
+### 2.1 Sparse data initialization
+
+The addresses in `Y` instructions are known at compile time. For a gap of
+at least 1024 slots in either direction, `_seek_data` uses a counted loop
+with a 16-slot stride. The next direct move covers the remainder. The
+loop needs no return markers because the translator knows the final slot.
+Each of the 16 `WALK` cells can hold one hexadecimal digit of the step
+count. The translator rejects a single gap of `2^68` slots or more because
+the number of 16-slot strides would need more than 16 digits.
+Consecutive `Y` instructions share the BF head, even across tape changes.
+Only the last one seeks back toward its tape's stage1 pointer.
+
+For example, `Y1@1114112:01020304 Y1@1114113:05060708 .1` writes two
+adjacent words. The head crosses the gap once in each direction. The
+skipped words keep their contents, and `.1` reads the original current cell.
 
 ## 3. Representation: 4 × 8-bit byte lanes
 
@@ -49,9 +85,9 @@ for the full layout and cost comparison.
 
 ### 3.1 Scratch layout inside a slot
 
-Each slot has 64 cells: 12 cells for the three tapes' words, 36 scratch cells
-(`S[0..35]`), and 16 cells for bounded indirect word access (`WALK`, cells
-48..63). The constants at the top of `s1_to_bf.py` fix the scratch allocation:
+Each slot has 64 cells. The three tapes' words occupy 12 cells, arithmetic
+scratch occupies 36 (`S[0..35]`), and indexed accesses and data seeks share
+the last 16 (`WALK`, cells 48..63). The translator allocates scratch as follows.
 
 | Constant | Range | Use |
 | --- | --- | --- |
@@ -78,15 +114,16 @@ that.
 | --- | --- | --- |
 | `+N` / `-N` | 4-byte carry chain | O(32) |
 | `aN#v` (add immediate) | `w_add_const`: byte-wise static add | O(32) |
-| `AN#v` / `ON#v` / `XN#v` | static mask; set / flip / clear selected bits | O(number of selected bits) |
+| `AN#v` / `ON#v` / `XN#v` | handle full bytes directly, scan partial masks up to their highest set bit | up to 8 bits per byte |
 | `q` `r` (runtime) | `w_add_var` with a byte carry or borrow | 4 byte rounds |
 | `&` `\|` `^` (runtime) | `byte_bitop` splits and recombines bits | 4 × 8 bits |
 | `*` (runtime) | shift-add on the bytes that contribute to the low word | up to 32 rounds |
 | `s` `t` (runtime) | word comparison by borrow | 4 byte rounds |
 | `u` (unsigned high product) | 32-round shift-add, keeping high word and carry | 32 word rounds |
 | `d` / `e` (unsigned div / rem) | 32-round restoring division | 32 word rounds |
-| `fN@k` / `FN@k` (16-bit indirect word access) | strides of 256, 16 and 1 slots | up to 285 steps each way |
-| `fN%k` / `FN%k` (24-bit indirect word access) | strides of 65,536, 4,096, 256, 16 and 1 slots | up to 315 steps each way |
+| `fN@k` / `FN@k` (16-bit index) | strides of 1, 16 and 256 slots, with a separate base adjustment for nearby banks | depends on index and base |
+| `fN%k` / `FN%k` (24-bit index) | strides of 1, 16 and 256 slots | depends on displacement |
+| `YN@k:hex` | seek across large gaps in 16-slot strides, then write consecutive words | depends on gap and payload length |
 
 `u`, `d`, `e` use the current slot and the next slot's private scratch, then
 clear it. RV32M signed high multiply adjusts the unsigned high word according to
@@ -115,19 +152,46 @@ bytes. For example, subtracting 16 borrows when the resulting low byte
 is at least 240. The shift helper writes the quotient directly to the
 vacated byte and can send the remainder to the next lower byte.
 
-### 3.4 Streaming compression
+### 3.4 Combining copies with shifts, masks and comparisons
 
-`compiler.py` feeds the BF stream to a single LZMA worker in generation
-order. At most eight chunks are in flight. This lets long pointer runs
+The translator looks for an absolute copy followed by immediate operations
+on the same tape. With the destination at cell 2, `c1@7 H1#8 A1#255`
+copies only byte 1 of cell 7 into byte 0 of cell 2 and clears the other
+destination bytes. A mask can select several bytes. Partial byte masks
+are applied at the destination. In-place extraction uses the ordinary
+shift and mask operations so that clearing the destination cannot erase
+the input.
+
+For a distinct destination, `c1@7 X1#42 L1#1` tests cell 7 for equality
+with 42, reusing one scratch byte for each lane at the source. A direct
+unsigned comparison such as `c1@7 L1#42` uses a scratch word to propagate
+borrows. Both transfer only the boolean. If extraction uses `A1#255` and
+the following `L1` constant fits in a byte, the translator saves the
+selected byte before clearing the destination and writes the comparison
+result directly there. This also works when source and destination coincide.
+
+Some combinations need only a clear. For example, `c1@7 H1#24 A1#256`
+keeps no bits of the shifted word. With a distinct destination, this
+sequence never visits cell 7. An unsigned comparison with zero (`L1#0`)
+after a fused word copy or byte extraction also always yields zero.
+
+### 3.5 Streaming compression
+
+Streaming translation caches BF fragments. The key includes the operation,
+tape, slot, incoming BF head position and any combined operation with its
+byte offset and constant. This keeps different extractions from the same
+source distinct. The cache holds at most 4096 entries and 8 MiB of BF text.
+
+[The compiler](compiler.py) feeds the BF stream to a single LZMA worker
+in generation order. At most eight chunks are in flight. This lets long pointer runs
 compress while the translator emits more complicated word operations.
 The compiler checks every queued write before finalizing the BFC file.
 
 ## 4. Control flow: direct mapping
 
-stage1 `[N` / `]N` have the same zero-test semantics as BF `[` / `]`; they only
-differ in which tape they act on. Since the slot address is known at compile
-time, `[N` moves the head to byte 0 of the slot and emits `[`, and `]N` emits
-`]`. No PC, dispatch tree or basic-block splitting is needed.
+The translator emits BF brackets for stage1 loops. The condition determines
+which BF cell the brackets test. This translation needs no program counter
+or dispatch tree.
 
 ### 4.1 Loop flags
 
@@ -153,62 +217,57 @@ recomputes the flag from the current word value, matching BF loop semantics.
 | --- | --- |
 | Base | `+N` `-N` `>N` `<N` `[N` `]N` `{N` `}N` `.N` `,N` `zN` `~N` |
 | Immediate (`#` form) | `k a b A O X q r & \| ^ L J G H I u d e D E` (and `s`/`t` aliases for `J`/`L`) |
-| Absolute index (`@k` form) | `f F c w q r & \| ^ * u d e s t` |
+| Absolute index (`@k` form) | `c w q r & \| ^ * u d e s t` |
+| Indexed word (`@k` / `%k`) | `f F` |
 | Adjacent operand | `c w x q r & \| ^ * u d e s t` |
 | Data | `YN@k:hex` |
 
-Not implemented (reported as `LowerError`, never silently miscompiled):
-`g h i n` (unary shifts / zero test), `M` (immediate multiply), `pN=j` /
-`PN=j` (byte lanes). These are operations that would need extra bit-level
-expansion; stage2 never emits them, so the end-to-end chain is unaffected. The
-reference interpreter `stage1/ref_s1.py` implements the full specification and
-is used for differential testing against the polyfill.
+The translator raises `LowerError` for `g h i n` (unary shifts and zero test),
+`MN#v` and `*N#v` (immediate low product), and `pN=j` and `PN=j` (byte lanes).
+The [reference interpreter](stage1/ref_s1.py) provides the expected results
+for differential tests.
 
 ## 6. stage2 cost structure
 
-Performance depends on how the upper layer uses stage1's static addressing. The
-stage2 compiler keeps its state in known tape-1 cells:
+The stage2 compiler assigns register and service cells at compile time.
+Keeping them close together limits the distances traveled for frequent
+direct transfers. The table lists their positions on tape 1.
 
-| Resource | Location (tape 1) | Access cost |
+| Resource | Location (tape 1) | Access |
 | --- | --- | --- |
-| `x0..x31` | cells 0..31 | O(1), fixed offset |
-| temporaries `t0..t8` | cells 32..40 | O(1) |
-| NEXT, GUARD, MATCHFLAG, RUN, EXIT, PC, DVAL | cells 41..47 | O(1); NEXT, GUARD and MATCHFLAG are adjacent for guard tests |
-| dynamic memory state and bank selection | cells 48..62 | O(1) |
-| Linux syscall state | cells 64..130 | O(1) |
-| mapped memory words | from cell 256, one word per cell | static access O(1); dynamic access selects a bank and uses `f`/`F` |
+| `x0..x31` | cells 0..31 | fixed offsets |
+| temporaries `t0..t8` | cells 32..40 | fixed offsets |
+| NEXT, GUARD, MATCHFLAG, RUN, EXIT, PC, DVAL | cells 41..47 | NEXT, GUARD and MATCHFLAG are adjacent for guard tests |
+| dynamic memory state and partition flags | cells 48..63 | MEM_INDEX and its data word occupy cells 58 and 59 |
+| Linux syscall state | cells 64..130 | fixed offsets |
+| RV32A service and timers | cells 131..141 | fixed offsets |
+| control and status registers | cells 150..255 | assigned to the registers used by the image |
+| mapped memory words | from cell 256, one word per cell | direct access for nearby cells, indexed access for distant or dynamic addresses |
 
-Mapped words cover RAM, writable image sections, read-only data and executable
-image words. Each contiguous run is split into banks of at most `1 << 24`
-words (`MEM_BANK_WORDS`); banks up to 65536 words use `f1@base_cell` /
-`F1@base_cell`, while larger banks use the 24-bit `f1%base_cell` /
-`F1%base_cell` and start at or above cell 65536 so the top walk rewind stays
-non-negative. Outside kernel mode, stage2 places whole words of writable
-zero-filled sections larger than 256 KiB after the smaller sections and ROM.
-This keeps pointer moves to literals short even with a 4 MiB array. RV32
-addresses still follow the assembler's layout.
+The [stage2 compiler](stage2/rv32i_to_s1.py) groups full words that are
+consecutive in both guest address and stage1 cell number into banks of up
+to `1 << 24` words. The shared memory services select a bank by guest word
+address, subtract its starting word and check the unsigned index against
+the bank size. A bank with up to 65536 words uses `f1@base` or `F1@base`.
+Larger banks use `f1%base` or `F1%base` and start at cell 65536 or above.
+Cell `MEM_INDEX` holds the index, and the next cell holds the value.
 
-A bank access writes the bank-local word index into
-`MEM_INDEX` and reads or writes the indexed cell. Dynamic address selection
-partitions the banks by word address with a binary tree; partial-mask boundary
-words use a small masked fallback tree. Initialization writes every non-zero
-mapped word in chunks of at most 1024 words (`INIT_CHUNK_WORDS`), so large RAM
-and read-only data are emitted linearly without exceeding a bank's index range.
-The cost of reaching a bank depends on its base. At slot 0, `f1@256` emits
-691,159 BF commands and `F1@256` emits 542,454. At the minimum 24-bit base,
-`f1%65536` emits 211,078,971 commands and `F1%65536` emits 172,771,846.
-The 24-bit walk uses one byte and four nibbles, so each direction takes at
-most `255 + 4 × 15` iterations. The counters, return markers, temporary and
-four data bytes occupy 15 of the 16 walk cells in each slot.
-The shared memory services
-contain the bank selection and register writeback trees.
+Words with partial permissions use a separate selection tree. For a
+distant writable boundary word, the service reads that word at index zero,
+applies the byte mask locally and uses the same index to write back on a
+store. This avoids repeated literal pointer moves across the entire bank.
+
+Initialization visits explicitly mapped words in cell order. A `Y1` line
+contains at most 1024 consecutive nonzero words (`INIT_CHUNK_WORDS`).
+Zero-filled ranges need no initialization commands. See [DESIGN.md](DESIGN.md)
+for the allocation order and rules for direct access.
 
 The outer `RUN` loop dispatches on the byte address in `NEXT`. Large images
 partition block starts by address byte, then check full addresses at the
 leaves. This also handles targets computed at runtime by `jalr`.
 
-These counts measure emitted BF text. The parser folds consecutive identical
-pointer moves into a single operation and preserves their original weight for
-step accounting. A longer stride can therefore increase the number of BF
-steps substantially even when the number of dispatches changes little.
-See [FINDINGS.md](FINDINGS.md) for measurements of complete programs.
+Generated BF length, executed BF steps and interpreter dispatches measure
+different costs. A literal pointer run contributes its full length to the
+source and to the step count each time it runs. The parser can fold the
+run into a single operation. Conversely, a short loop can execute many
+times. See [FINDINGS.md](FINDINGS.md) for whole-program measurements.

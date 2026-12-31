@@ -78,10 +78,10 @@ BF 指令。在 Windows x86-64 上，从 C 重建并使用冷缓存时，完整�
 - **stage2**（`rvasm.py`、`rv32i_to_s1.py`）读取平坦的 RV32I 镜像，按跳转目标切分
   基本块，把每条指令直接编译成 stage1 代码。编译器会记录每条 stage1 行来自哪条
   汇编指令，后续工具据此把生成的 BF 反查到汇编。
-- **stage1** 是三磁带 32 位 Brainfuck 扩展，支持字级运算和绝对下标操作数。绝对
-  下标让编译器能把寄存器和临时值放在固定地址上，所有运算都变成静态偏移访问。
-- **stage0** 是标准 8 位 Brainfuck。`s1_to_bf.py` 把每条 stage1 指令翻译成固定
-  大小的 polyfill；`bfr` 再通过游程折叠、优化、JIT/AOT 编译和热力图来执行结果。
+- **stage1** 把 Brainfuck 扩展为三条磁带，每个字为 32 位。寄存器和临时值使用
+  固定地址，间接读写使用运行时计算的 16 位或 24 位偏移。
+- **stage0** 是标准 8 位 Brainfuck。`s1_to_bf.py` 把 stage1 操作翻译成 BF，
+  并可合并相邻操作。`bfr` 执行生成的程序，支持游程折叠、优化、JIT/AOT 编译和热力图。
 
 完整设计见 [DESIGN.zh.md](DESIGN.zh.md)，32 位表示见
 [REPRESENTATION.zh.md](REPRESENTATION.zh.md)，polyfill 布局见
@@ -173,7 +173,9 @@ python compiler.py examples/check_longlong.c --entry main_ --explain -o build/ll
 `--keep` 把中间文件保留在源文件旁的 `<源文件名>_build/`（`prog.s`、`prog.bin`、
 `prog.sym.json`、`prog.s1`），下面的逐层验证会用到这些文件。编译进度和运行统计
 输出到 stderr，stdout 只保留程序输出。`--max-steps` 限制 BF 步数（默认 0，不限）。
-`--ram-bytes` 调整栈和工作区大小；RAM 越大会增加生成的 BF 体积。
+`--ram-bytes` 调整栈和工作区大小。编译器按区间记录大片零初始化内存。
+访问远端字时仍可能需要更大的 BF 磁带。[DESIGN.zh.md](DESIGN.zh.md)
+用 4 MiB 的例子说明如何设置 `bfr --max-tape`。
 
 省略 `--entry` 时依次查找 `_start`、`main`、`main_`。入口符号必须已定义且位于
 对齐的可执行节中，否则编译失败。`--arch rv32im` 启用 M 扩展（默认 `rv32i`）；
@@ -406,10 +408,12 @@ Linux 系统调用模式、支持的调用与 BF 输入输出协议见 [SYSCALLS
 - `.data*`、`.sdata*`、`.bss*`、`.sbss*` 按镜像地址映射为可写存储，BSS 初始为零。
   代码节和只读节可读取。
 - 栈和工作区默认 256 字节，可用 `--ram-bytes` 调整。工作区从 `0x10000` 开始，
-  与镜像重叠时移到镜像之后。初始 `sp` 在工作区顶部下方 64 字节并按 16 字节对齐。
-- 静态地址直接访问，运行时地址通过共享访存服务。`lb/lbu/lh/lhu/lw` 和
-  `sb/sh/sw` 支持小端、非对齐及跨字访问。动态访问未映射字节读零、写入忽略；
-  只读字节不可写。静态可确定的非法访问在编译时报错。不提供 `malloc`。
+  与镜像重叠时移到镜像之后。默认模式下，初始 `sp` 在工作区顶部下方 64 字节，
+  按 16 字节对齐。
+- 地址已知时可使用 ROM 常量或近端可写单元。远端可写单元和运行时地址使用共享
+  访存服务。`lb/lbu/lh/lhu/lw` 和 `sb/sh/sw` 支持小端、非对齐及跨字访问。
+  直接访问在编译时检查权限。动态读取未映射字节返回零，向未映射或只读字节
+  的动态写入会被忽略。不提供 `malloc`。
 - 直接使用 `RV32Compiler` 时，传入 `sections=asm.symbol_json['sections']` 和
   `base=asm.base`，以保留数据节与 BSS 的映射。
 - 精简 I/O 头文件 [vm_stdio.h](examples/vm_stdio.h) 通过 `ecall` 实现 `getc` 和

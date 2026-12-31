@@ -86,12 +86,11 @@ The native Spike simulator in `examples/linux_kernel/` boots a single-hart RV32I
   into basic blocks and compiles each instruction directly into stage1 code.
   The compiler records which assembly instruction produced each stage1 line, so
   later tools can map generated BF back to assembly.
-- **stage1** is a three-tape 32-bit extension of Brainfuck with word operations
-  and absolute-index operands. The absolute-index form lets the compiler put
-  registers and temporaries at fixed addresses, so every operation becomes a
-  static-offset access.
-- **stage0** is standard 8-bit Brainfuck. `s1_to_bf.py` translates each stage1
-  instruction into a fixed-size polyfill; `bfr` then executes the result with
+- **stage1** extends Brainfuck with three tapes and 32-bit words. Registers
+  and temporaries have fixed addresses. Indexed loads and stores use a
+  16-bit or 24-bit offset computed at runtime.
+- **stage0** is standard 8-bit Brainfuck. `s1_to_bf.py` translates stage1
+  operations into BF and can combine adjacent operations. `bfr` runs it with
   run-length folding, optimization, JIT/AOT compilation and heatmap support.
 
 The detailed design is in [DESIGN.md](DESIGN.md), the 32-bit representation in
@@ -189,7 +188,9 @@ is used as `argv[0]`, and the remaining values become `argv[1..]`.
 layer-by-layer verification below uses. Compiler progress and runtime
 statistics go to stderr, so program output on stdout stays clean.
 `--max-steps` limits BF steps (default 0, unlimited). `--ram-bytes` changes the
-stack and workspace size; larger RAM increases generated BF size.
+stack and workspace size. The compiler represents large zero-filled ranges
+compactly. Accessing a distant word can still require a larger BF tape.
+See [DESIGN.md](DESIGN.md) for a 4 MiB example and the `bfr --max-tape` limit.
 
 Without `--entry`, the compiler tries `_start`, `main`, `main_` in that order.
 The entry symbol must be defined and lie in an aligned executable section;
@@ -451,13 +452,13 @@ in [SYSCALLS.md](SYSCALLS.md). The full implemented/unimplemented list is in
   sections are readable.
 - Stack and workspace default to 256 bytes and can be changed with `--ram-bytes`.
   The workspace starts at `0x10000` and moves after the image if it overlaps.
-  Initial `sp` is 64 bytes below the top, 16-byte aligned.
-- Static addresses are accessed directly. Runtime addresses use the shared
-  memory service. `lb/lbu/lh/lhu/lw` and `sb/sh/sw` support little-endian,
-  unaligned and cross-word access. Dynamic reads from unmapped bytes return zero
-  and writes are
-  ignored; read-only bytes are not writable. Statically provable invalid accesses
-  fail at compile time. There is no `malloc`.
+  In the default mode, `sp` starts 64 bytes below the top, aligned to 16 bytes.
+- Known addresses can use ROM constants or nearby writable cells. Distant
+  writable cells and runtime addresses use shared memory services.
+  `lb/lbu/lh/lhu/lw` and `sb/sh/sw` support little-endian, unaligned and
+  cross-word access. Direct accesses check permissions at compile time.
+  Dynamic reads from unmapped bytes return zero. Dynamic writes to unmapped
+  or read-only bytes are ignored. There is no `malloc`.
 - Direct `RV32Compiler` use requires `sections=asm.symbol_json['sections']` and
   `base=asm.base` to preserve data and BSS mappings.
 - The reduced I/O header [vm_stdio.h](examples/vm_stdio.h) implements `getc` and

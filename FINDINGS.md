@@ -118,3 +118,54 @@ The compiler streams BF to a single LZMA1 worker (preset 3, 1 MiB dictionary).
 It tracks up to eight outstanding chunks in order, so translation can continue
 while the worker compresses earlier output. The [BFC tests](tests/test_bfc.py)
 compare execution statistics and output for raw and compressed programs.
+
+## 4. Code generation with a fixed runner
+
+The [benchmark](tests/bench_codegen.py) assembles four small programs and
+two that write and read the last word of a 4 MiB range. With `--runner`,
+it checks the output and all 32 registers against the RV32 simulator in
+both the stage1 interpreter and uncached BF execution. This comparison
+used the Windows x86-64 release runner from `dd721b6` for both compilers.
+Point `--runner` at a copy of that executable.
+
+```powershell
+python tests/bench_codegen.py --large-mib 4 --repeat 3 --runner build/codegen-dd721b6/bfr.exe
+```
+
+All six programs agreed across the three execution paths. The table
+compares the decoded command count and compressed file size for each
+large range. The baseline compiler is from `dd721b6`.
+
+| Range | Baseline BF commands | BF commands | Baseline BFC bytes | BFC bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 4 MiB BSS | 782,963,040 | 7,011,240 | 123,883 | 12,341 |
+| 4 MiB RAM | 8,336,484,344 | 5,361,685 | 1,189,579 | 10,385 |
+
+After one warm-up, median stage2 generation and stage1 translation times
+over three runs were 0.980 and 12.943 ms for BSS, and 0.740 and 11.158 ms
+for RAM. Translating stage1 directly to BFC took 36.565 and 28.660 ms
+respectively. This separate measurement includes translation, compression
+and file output. Sparse allocation reduces generated code, but execution
+still needs enough tape to reach the last word.
+
+### HTTPS on the same RV32 image
+
+Both compilers used the same 99,168-byte [HTTPS client](examples/linux_https.c)
+image, 8 KiB of RAM and a loopback server with an EC certificate. The
+baseline produced 1,341,965,791 BF commands and 2,075,942 BFC bytes. The
+current compiler produced 441,543,136 commands and 1,928,991 bytes.
+
+Each series alternated the two builds in both orders on logical CPU 6
+with `--linux-syscalls --stats-json --jit`. Each entry is the median of
+eight cache hits. All runs verified the GET request, the complete 47-byte
+response and guest exit status zero.
+
+| Series | Baseline `run_seconds` | Current `run_seconds` | Baseline process CPU (s) | Current process CPU (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 16.061 | 16.020 | 15.000 | 15.125 |
+| 2 | 14.887 | 15.066 | 14.438 | 14.672 |
+
+The median changed direction between series. In the second series,
+execution ranged from 14.557 to 15.899 s for the baseline and 14.349 to
+16.416 s for the current compiler. These samples establish the size
+reduction but cannot rule out a small runtime regression.

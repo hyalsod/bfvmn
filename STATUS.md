@@ -33,6 +33,8 @@ optional features are skipped when their prerequisites are missing.
 | End-to-end C → BF | `test_e2e.py`, `test_array.py`, `test_md5.py`, `test_compiler_entry.py` | full chain, arrays/stack frames, MD5 vs `hashlib`, entry resolution and CLI errors |
 | RV32I assembler | `test_rvasm.py` | images and disassembly byte-for-byte against real GCC/binutils, directives, relocations, error paths |
 | RV32I → stage1 | `test_dynamic_memory.py`, `test_rv32m.py`, `test_float.py` | dynamic memory service, M extension across layers, compile-time float folding and runtime failure |
+| RV32I code generation | [test_codegen_rv32.py](tests/test_codegen_rv32.py), [test_sparse_memory.py](tests/test_sparse_memory.py) | constant propagation, computed jump targets, large zero-filled ranges, permissions and bank boundaries |
+| stage1 → BF code generation | [test_codegen_s1.py](tests/test_codegen_s1.py), [test_indexed_walk.py](tests/test_indexed_walk.py) | fused copies and comparisons, streaming output, 16-bit and 24-bit indexing, sparse initialization and scratch cleanup |
 | stage1 reference interpreter and polyfill | `test_translation.py`, `test_polyfill.py`, `test_polyfill_binop.py`, `test_polyfill_bitwise.py`, `test_shifts.py`, `test_word_add.py`, `test_word_bitop.py`, `test_bytebf_core.py`, `test_bytebf_incdec.py` | each stage1 operation against the reference interpreter |
 | BF runner and format | `test_bf_loops.py`, `test_bf_io_flush.py`, `test_bfc.py` | loop semantics, I/O flushing, `.bfc` round-trip, step-count equality between `.bf` and `.bfc` |
 | Heatmaps and reports | `test_heatmap.py`, `test_asm_heatmap.py`, `test_explain.py` | folding-independent heatmaps, region maps, HTML reports |
@@ -45,6 +47,10 @@ Environment switches:
   requires Python `cryptography`.
 - `RVASM_TOOLCHAIN`: directory containing `riscv-none-elf-gcc` for
   `test_rvasm.py`.
+- `BFR` selects an existing runner for `test_codegen_s1.py` and
+  `test_indexed_walk.py`. Both default to `build/bfr.exe` and disable caching.
+  The [code generation benchmark](tests/bench_codegen.py) takes the runner
+  path separately via `--runner`. See [FINDINGS.md](FINDINGS.md) for a 4 MiB run.
 
 ## 3. Reproduction
 

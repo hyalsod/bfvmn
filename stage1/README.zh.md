@@ -7,19 +7,19 @@ stage1 位于 RV32I 和标准 Brainfuck 之间。它仍然是类 Brainfuck 语�
 操作数。这样的组合让上层编译器得到一台寄存器机器，同时让到标准 Brainfuck 的
 polyfill 保持小而规整。
 
-`SPEC.md` 是权威语言规范，所有实现必须遵循它。
+[SPEC.zh.md](SPEC.zh.md) 定义语言及其指令语义。
 
 ## 文件
 
 | 文件 | 作用 |
 | --- | --- |
-| `SPEC.md` | 语言规范（权威） |
-| `ref_s1.py` | 实现完整规范的 Python 参考解释器 |
-| `s1_to_bf.py` | polyfill：stage1 → stage0（标准 Brainfuck） |
-| `bfcore.py` | BF 代码缓冲与绝对磁头位置追踪，宏库的基类 |
-| `bytebf.py` | 4×8-bit 字节通道宏库 |
-| `wordops.py` | 32 位运行时字运算（两个操作数都是运行时值） |
-| `runtimeops.py` | 运行时位运算 / 移位 / 比较 |
+| [SPEC.zh.md](SPEC.zh.md) | 语言规范（权威） |
+| [ref_s1.py](ref_s1.py) | Python 参考解释器 |
+| [s1_to_bf.py](s1_to_bf.py) | stage1 → stage0（标准 Brainfuck） |
+| [bfcore.py](bfcore.py) | BF 代码缓冲与绝对磁头位置追踪，宏库的基类 |
+| [bytebf.py](bytebf.py) | 4×8-bit 字节通道宏库 |
+| [wordops.py](wordops.py) | 32 位运行时字运算（两个操作数都是运行时值） |
+| [runtimeops.py](runtimeops.py) | 运行时位运算、移位与比较 |
 
 ## 语言概要
 
@@ -38,11 +38,11 @@ cell。
 | 传送 | `c w x` |
 | 立即数 | `kN#v` `aN#v` … `JN#v`（十进制 / `0x` / `0b`） |
 | 绝对下标 | `qN@k` `cN@k` `wN@k` …（编译期常量下标） |
-| 间接字访存 | `fN@k` `FN@k` |
+| 间接字访存 | `fN@k` / `FN@k`（16 位索引）、`fN%k` / `FN%k`（24 位索引） |
 | 字节通道 | `pN=j`（取第 j 字节）/ `PN=j`（插入第 j 字节） |
 | 数据 | `YN@k:hex` |
 
-### 三种操作数形态
+### 二元运算的三种操作数形态
 
 | 形态 | 语法 | 操作数 | 运算后 |
 | --- | --- | --- | --- |
@@ -50,21 +50,21 @@ cell。
 | 立即数 | `qN#5` | 常量 5 | 不适用 |
 | 绝对下标 | `qN@7` | `tape[7]` | 保留 |
 
-绝对下标让 stage1 成为可用的编译目标：编译器能把寄存器、临时值放在编译期已知的
-固定地址上，所有运算都变成静态偏移访问，而不需要在运行期把值搬到彼此旁边。邻接
-操作数用于前一条传送指令刚产生的短生命周期值。
-
-完整语义、副作用、字面量语法与性能要求见 `SPEC.md`。
+绝对下标让编译器能把寄存器和临时值放在固定地址。间接访问时，当前字提供
+索引，下一个字存放数据。例如，`k1#3 f1%65536` 把单元 65539 的值读到下一格，
+stage1 指针保持不变。基址限制与掩码规则见 [SPEC.zh.md](SPEC.zh.md)。
 
 ## polyfill 约束
 
-`s1_to_bf.py` 覆盖规范的一个子集；未实现的指令显式报错，不静默生成错码。覆盖率见
-[../LOWERING.zh.md](../LOWERING.zh.md) 与 [../LIMITATIONS.zh.md](../LIMITATIONS.zh.md)。
+遇到未支持的指令时，翻译器会报错。覆盖范围见 [LOWERING.zh.md](../LOWERING.zh.md)
+与 [LIMITATIONS.zh.md](../LIMITATIONS.zh.md)。
 
-核心设计：stage1 的指针是编译期常量（`>N` / `<N` 每次移动一格，`[N` / `]N` 进出
-时指针相同），因此翻译是纯静态的，`>N` / `<N` 不生成任何 BF 代码。32 位值存成
-4 个 8 位 cell，字节运算直接使用 BF cell。布局与成本模型见
-[../LOWERING.zh.md](../LOWERING.zh.md) 和 [../REPRESENTATION.zh.md](../REPRESENTATION.zh.md)。
+翻译器在编译期记录 stage1 指针，指针移动指令本身不生成 BF。每个循环体必须
+恢复三个指针。直接操作把 BF 磁头移到已知的字节位置，间接访问通过循环到达
+目标字并返回。每个字占用四个字节通道。布局与成本模型见
+[LOWERING.zh.md](../LOWERING.zh.md) 和 [REPRESENTATION.zh.md](../REPRESENTATION.zh.md)。
 
-参考解释器同时是测试基准：`tests/test_translation.py` 和 polyfill 测试会在相同
-stage1 程序上运行两种实现，比较磁带内容、输出和步数。
+[翻译测试](../tests/test_translation.py) 在同一份 stage1 程序上对比生成的 BF
+与[参考解释器](ref_s1.py) 的执行结果。
+专项测试覆盖[复制与比较的合并](../tests/test_codegen_s1.py)和
+[间接访问与稀疏初始化](../tests/test_indexed_walk.py)。

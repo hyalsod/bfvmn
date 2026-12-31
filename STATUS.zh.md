@@ -30,6 +30,8 @@ C 的测试依赖 [README.zh.md](README.zh.md) 中所述的 RISC-V GCC 工具链
 | 端到端 C → BF | `test_e2e.py`、`test_array.py`、`test_md5.py`、`test_compiler_entry.py` | 完整链路、数组 / 栈帧、MD5 与 `hashlib` 对比、入口解析与 CLI 错误 |
 | RV32I 汇编器 | `test_rvasm.py` | 镜像和反汇编与真实 GCC/binutils 逐字节对比，伪操作、重定位、错误路径 |
 | RV32I → stage1 | `test_dynamic_memory.py`、`test_rv32m.py`、`test_float.py` | 动态访存服务、跨层 M 扩展、编译期浮点折叠与运行期报错 |
+| RV32I 代码生成 | [test_codegen_rv32.py](tests/test_codegen_rv32.py)、[test_sparse_memory.py](tests/test_sparse_memory.py) | 常量传播、间接跳转目标、大块零初始化区间、权限和存储体边界 |
+| stage1 → BF 代码生成 | [test_codegen_s1.py](tests/test_codegen_s1.py)、[test_indexed_walk.py](tests/test_indexed_walk.py) | 复制与比较融合、流式输出、16 位和 24 位索引、稀疏初始化和临时单元清零 |
 | stage1 参考解释器与 polyfill | `test_translation.py`、`test_polyfill.py`、`test_polyfill_binop.py`、`test_polyfill_bitwise.py`、`test_shifts.py`、`test_word_add.py`、`test_word_bitop.py`、`test_bytebf_core.py`、`test_bytebf_incdec.py` | 每条 stage1 操作与参考解释器对拍 |
 | BF 执行器与格式 | `test_bf_loops.py`、`test_bf_io_flush.py`、`test_bfc.py` | 循环语义、I/O 刷写、`.bfc` 往返、`.bf` 与 `.bfc` 步数一致 |
 | 热力图与报告 | `test_heatmap.py`、`test_asm_heatmap.py`、`test_explain.py` | 折叠无关的热力图、区域映射、HTML 报告 |
@@ -41,6 +43,9 @@ C 的测试依赖 [README.zh.md](README.zh.md) 中所述的 RISC-V GCC 工具链
 - `BFVMN_BEARSSL=/path/to/bearssl-0.6`：启用客体 HTTPS 测试，还需要 Python
   `cryptography`。
 - `RVASM_TOOLCHAIN`：`test_rvasm.py` 使用的 `riscv-none-elf-gcc` 所在目录。
+- `BFR` 为 `test_codegen_s1.py` 和 `test_indexed_walk.py` 指定已有的执行器。
+  两者默认使用 `build/bfr.exe` 并禁用缓存。[代码生成基准](tests/bench_codegen.py)
+  单独通过 `--runner` 指定执行器。4 MiB 测量示例见 [FINDINGS.zh.md](FINDINGS.zh.md)。
 
 ## 3. 复现
 

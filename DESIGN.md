@@ -71,22 +71,20 @@ polyfill stays small) but has the operations RV32I needs:
 - byte-lane operations `pN=j` / `PN=j` (extract / insert byte j);
 - `YN@k:hex` initializes consecutive little-endian 32-bit words.
 
-The absolute-index form is what makes the stage practical. With only adjacent
-operands, an expression such as `acc += counter` cannot be expressed unless the
-two values are next to each other at runtime. The `@k` form lets the compiler
-place registers, accumulators and temporaries at fixed compile-time addresses;
-every operation becomes a static-offset access, which is O(1) for the polyfill
-and turns stage1 into a register machine for the upper layer.
+Absolute operands let the compiler place registers and temporaries at fixed
+addresses. For example, with the pointer on `acc`, `q1@7` adds the counter in
+cell 7 without moving the stage1 pointer. The BF head still has to travel
+between the two words. Keeping frequently used values close reduces the
+number of pointer commands in the generated program.
 
 ### 2.3 stage2: RV32I subset
 
 - 32 general registers `x0..x31` (`x0` is constant zero);
-- byte-addressed little-endian memory; image sections are mapped by attribute;
-  stack and workspace default to 256 bytes and are configurable. Initial `sp` is
-  64 bytes below the workspace top, 16-byte aligned. RAM and mapped image words
-  occupy contiguous stage1 cells, grouped into banks of at most `1 << 24`
-  words for indexed dynamic access; banks above 65536 words use the 24-bit
-  `f`/`F` form;
+- little-endian, byte-addressed memory with per-section permissions.
+  The default workspace is 256 bytes. In the default execution mode,
+  `sp` starts 64 bytes below the top, rounded down to a 16-byte boundary.
+  Linux syscall mode uses a separate argument area. Kernel mode starts
+  with `sp` equal to zero.
 - implemented instructions: `lui auipc jal jalr`, six branches, `lb/lh/lw/lbu/lhu`
   and `sb/sh/sw`, all OP-IMM and OP instructions, `fence` (no-op), `ecall`
   (service 1=exit, 2=putc, 3=getc), `ebreak`, and all RV32M multiply/divide
@@ -96,6 +94,35 @@ and turns stage1 into a register machine for the upper layer.
 The `ecall` services 1–3 are the project's own minimal interface for exit and
 byte I/O. They are not Linux syscalls; Linux syscall mode is a separate
 lowering selected by `--linux-syscalls` (see [SYSCALLS.md](SYSCALLS.md)).
+
+### 2.4 Mapping guest words to stage1 cells
+
+[RV32Compiler](stage2/rv32i_to_s1.py) maps each aligned four-byte word to
+one stage1 cell. RAM larger than 256 KiB and the whole words of writable,
+non-executable `NOBITS` sections larger than 256 KiB are represented by
+ranges. For example, a 4 MiB zero-filled array needs no per-word entries
+for its aligned interior. The compiler derives a cell from the range's
+base and the word offset. It records partial boundary words explicitly
+so adjacent sections can share a word with different byte permissions.
+
+Outside kernel mode the compiler places these ranges after the ordinary
+writable words and ROM. Small globals and literals can then stay close to
+the registers regardless of the size of a zero-filled array. In kernel
+mode with such ranges, ROM comes first and writable memory follows in
+guest address order. This keeps adjacent data, BSS and RAM contiguous.
+The placement changes stage1 cell numbers and preserves guest addresses.
+
+The compiler visits explicitly mapped words in cell order and emits runs
+of up to 1024 consecutive nonzero words as `Y` instructions. Zero-filled
+ranges require no initializers. If two runs are far apart, the BF head
+can cross the gap with a counted loop. [LOWERING.md](LOWERING.md)
+describes how the same scratch cells support indexed access.
+
+The BF tape still grows when the program accesses a high cell. Each guest
+word uses a [64-byte slot](stage1/bytebf.py). For example, a 4 MiB array
+starting at cell 65536 spans 64 MiB of tape after a 4 MiB offset. Reaching
+its last word exceeds the default 64 MiB tape limit. In this example,
+passing `--max-tape 134217728` to `bfr` allows a span of 128 MiB.
 
 ## 3. Why compile RV32I instead of writing an interpreter
 
@@ -138,22 +165,46 @@ forward branch can reach another guard in the same leaf during this pass.
 Other block targets enter on the next iteration. The single-byte `RUN` flag
 controls termination.
 
-Dynamic memory accesses call shared read and write services: the bank selection
-and `f`/`F` expansions are emitted once, keeping uncompressed BF size bounded
-while the block tree routes the service back to the continuation block. The
-32-bit lowering uses direct destination writes when `rd` aliases an operand,
-folds `x0` and immediate edge cases, and uses flag blocks for conditional work
-to reduce temporary copies.
+### 4.1 Constant propagation
+
+At each block entry the code generator knows only `x0 = 0`. It evaluates
+RV32I arithmetic on known operands and can use an immediate when one
+operand is constant. For example, `li t1, 11` followed by `srl a0, a0, t1`
+in the same block needs only a fixed shift of `a0`. The generator still
+writes the value 11 to `t1` so that a successor can read it. A load
+invalidates its destination, and a system instruction clears the local
+register facts. Branches can use known comparisons directly. A `jalr`
+can use a known target only if the block itself establishes the base
+register value and the target is a block start.
+
+Target discovery and code generation use the same RV32I folding rules.
+For example, `andi t1, t1, 0` establishes zero even at an unknown entry.
+If the following `jalr` uses that value to reach an instruction without
+a label, the compiler adds a block there and repeats address analysis.
+It decides which loads and stores need separate continuations after these
+targets are known. Otherwise a premature split at a direct load could
+hide the base of another jump from the analysis.
+
+### 4.2 Choosing a memory access
+
+Address analysis separately tracks `sp` and `s0` across control-flow
+edges, discarding values that disagree at a join. A known address can
+use ROM constants or direct access to writable cells up to and including
+`STATIC_CELL_MAX` (1024). An unaligned access must satisfy this limit for
+both writable words. A distant word or an unknown address routes the
+instruction through a shared read or write service. This shares the bank
+selection and indexed access code across call sites. The dispatcher then
+resumes at the continuation block.
 
 ## 5. Risks and countermeasures
 
 | Risk | Countermeasure |
 | --- | --- |
-| polyfill size blows up BF files | generator reuses macros; runtime folding (`bfr` folds adjacent `+ - > <` into count operations) |
+| long pointer moves enlarge BF files | place small objects near registers and use shared indexed access for distant words |
 | C uses an unimplemented RV32I instruction | `rv32i_to_s1.py` reports an error and lists the instruction instead of emitting wrong code |
 | gcc emits `__mulsi3` or other libgcc calls | `-nostdlib -ffreestanding`; `--arch rv32im` inlines 32-bit multiply/divide as M instructions |
 | execution is too slow | stages are testable separately: stage1 reference interpreter first, then stage0; `--max-steps` bounds execution |
-| stack or heap overflow | RAM size is configurable; statically known invalid accesses fail at compile time; unmapped dynamic reads return zero and writes are ignored |
+| stack or heap overflow | RAM size is configurable. Direct accesses check permissions at compile time. Unmapped dynamic reads return zero and writes are ignored. |
 
 ## 6. Files
 

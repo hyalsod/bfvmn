@@ -320,6 +320,8 @@ def run(src: str, input_bytes: bytes | None = b"", limit: int = 0,
         elif op in "fF":
             if it.form not in ("abs", "abs24") or it.arg < 256:
                 raise S1Error(f"第 {it.pos} 行：间接访存基址至少为 256")
+            if it.form == "abs24" and it.arg < 65536:
+                raise S1Error(f"第 {it.pos} 行：24 位间接访存基址至少为 65536")
             p = cur(t)
             mask = 0xFFFFFF if it.form == "abs24" else 65535
             target = it.arg + (tp[p] & mask)

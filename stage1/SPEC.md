@@ -2,8 +2,10 @@
 
 [简体中文](SPEC.zh.md)
 
-This file is the authoritative specification for stage1. Implementations
-(`ref_s1.py`, `s1_to_bf.py`) must follow it.
+This specification defines the stage1 instructions and their effects on
+the three tapes. The [reference interpreter](ref_s1.py) executes stage1
+directly. The [translator](s1_to_bf.py) lowers the subset described in
+[LOWERING.md](../LOWERING.md) to standard Brainfuck.
 
 ## 1. Base model
 
@@ -32,25 +34,22 @@ This file is the authoritative specification for stage1. Implementations
 A counted move is still one stage1 instruction. Translation to stage0 only
 updates the compile-time head position.
 
-`YN@k:hex` writes consecutive hex bytes as little-endian 32-bit words into tape
-`N` starting at cell `k`. The data length must be a multiple of 4 bytes. The
-head does not move.
-
-A small example:
+`YN@k:hex` writes one or more little-endian 32-bit words to tape `N`,
+starting at decimal cell index `k`. Each word takes eight consecutive hex
+digits in byte order. Only the specified cells are overwritten. Gaps
+between runs keep their contents, and all stage1 pointers stay put.
+The following example outputs the byte `0x78` twice.
 
 ```
-+1+1+1          tape 1 cell 0 = 3
->1+1+1          move to tape 1 cell 1 and increment it twice
-[1  ...  ]1     loop while tape 1 cell 0 is nonzero
-Y2@0:78563412   tape 2 cell 0 = 0x12345678 (little-endian)
+k1#2                       # tape 1, cell 0 is the loop counter
+Y2@0:78563412 Y2@8:01000000
+[1 .2 -1 ]1                # tape 2, cell 0 holds 0x12345678
 ```
 
 ## 2. Operands and three operand forms
 
-Notation: current cell `C = tape_N[P_N]`.
-
-Every operand-taking instruction (binary operations in §3.1, immediate family
-in §4, and the `c`/`w` transfers in §3.3) has three mutually exclusive forms:
+Let `C = tape_N[P_N]` denote the current cell. The binary operations in
+§3.1 accept one of three forms for the second operand `O`.
 
 | Form | Syntax | Operand O |
 | --- | --- | --- |
@@ -58,15 +57,12 @@ in §4, and the `c`/`w` transfers in §3.3) has three mutually exclusive forms:
 | Immediate | `qN#5` | `O` is the compile-time constant 5 |
 | Absolute index | `qN@7` | `O = tape_N[7]` (compile-time constant index) |
 
-Immediate addressing is described in §4. In all forms the tape number anchors
-the syntax: after the tape number only `#`, `@` or end of instruction can follow.
+For these operations `@k` names a fixed cell, so the compiler can place
+registers and temporaries at known addresses. The indirect transfers in
+§3.3 use `@k` or `%k` as a base for a runtime index. Immediate literal
+syntax is defined in §4.
 
-The `@` form is the key to static addressing: it lets the compiler place
-registers, accumulators and temporaries at fixed addresses known at compile
-time. All operations become static-offset accesses, O(1) for the polyfill and
-a register machine for the upper layer.
-
-Side effects differ by form:
+The operand form determines whether a binary operation consumes its source.
 
 | Form | Is O cleared after the operation? |
 | --- | --- |
@@ -139,11 +135,15 @@ All transfers preserve the source unless noted.
 | `fN%k` | `tape[P+1] = tape[k + (C & 0xFFFFFF)]` (`k >= 65536`) |
 | `FN%k` | `tape[k + (C & 0xFFFFFF)] = tape[P+1]` (`k >= 65536`) |
 
-Indirect access preserves the index cell `C` unless the write target is `C`
-itself. The target is computed from the index before the write. The `@` form
-keeps the 16-bit index range used by ordinary memory banks; the `%` form is
-the 24-bit range used for large banks and requires a base cell at least
-65536 so the largest rewind stride stays on the tape.
+For `f` and `F`, `k` is a decimal base cell number. The minimum base is 256
+for `@` and 65536 for `%`. The index width limits only the offset added to
+the base. The addition preserves any carry out of the index bits. For
+example, `k1#0x10001 f1@256` reads cell 257, while `k1#0x10001 f1%65536`
+reads cell 131073.
+
+Both instructions compute the target from the original `C` and leave the
+pointer in place. A store that targets `C` replaces it with `tape[P+1]`.
+If the target equals `P+1`, both load and store leave that word unchanged.
 
 ## 4. Immediate operations
 
@@ -160,8 +160,10 @@ Syntax: operator + tape number + `#` + literal, no spaces. Three literal forms:
 | `#0x1F` / `#0X1f` | hexadecimal | `A1#0xFF00` |
 | `#0b1010` | binary | `A1#0b11110000` |
 
-Literals are truncated to 32 bits (`#0x100000000` is `0`). Bare hexadecimal
-without a prefix is invalid: `a1#FF` is an error; write `a1#0xFF` or `a1#255`.
+Decimal literals must fit in 32 bits. Hexadecimal and binary immediates
+keep their low 32 bits (`#0x100000000` is `0`). Counted moves require a
+32-bit count in every base. A hexadecimal literal needs its prefix, so
+write `a1#0xFF` or `a1#255` for an addition of 255.
 
 Because the tape number comes before `#`, the syntax is unambiguous. For
 example, `a1#0x10` adds 16 to tape 1's current cell, `A1#0b11110000` masks it
@@ -197,12 +199,9 @@ r1#5   ≡   b1#5
 ...
 ```
 
-Both spellings are legal and denote the same operation. The stage2 generator
-(`stage2/rv32i_to_s1.py`) uses the `q/r/&/|/^/...` + `#` spelling so that binary
-operations have one set of mnemonics and three operand forms.
-
-`k / a / b / A / O / X / M / D / E / G / H / I / L / J` are readability aliases;
-an implementation may map them to a single `(op, form)` table.
+The immediate forms of `q r & | ^ * d e s t` correspond to
+`a b A O X M D E J L` respectively. The unsigned high product uses
+`uN#H`. The constant assignment and shifts `k G H I` take only immediates.
 
 ## 5. Byte-lane operations
 
@@ -228,12 +227,15 @@ move an extracted byte into `C`.
 
 ## 7. Relation to stage0
 
-stage0 is standard Brainfuck (8-bit cells, unbounded tape to the right).
-`s1_to_bf.py` translates a stage1 program into an equivalent stage0 program.
+stage0 is standard Brainfuck with 8-bit cells and a tape extending to the
+right. The translator tracks all three stage1 pointers at compile time.
+Programs intended for translation must restore all three pointer positions
+at the end of each loop body so the next iteration uses the same addresses.
 
-Performance requirement: the stage0 code emitted for each stage1 instruction
-must execute in O(1) steps, independent of tape position and runtime values.
-See [../LOWERING.md](../LOWERING.md).
+A single stage1 instruction can require many BF steps. Direct transfers
+depend on the distance between operands, indexed transfers also depend on
+the runtime index, and `Y` depends on the gap and the number of words.
+See [LOWERING.md](../LOWERING.md) for the layout and cost model.
 
 ## 8. Operand position and scope
 

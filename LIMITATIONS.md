@@ -68,31 +68,32 @@ Unimplemented instructions fail compilation with an explicit error.
 
 The guest sees a flat 32-bit address space assembled from the image sections,
 the stack/workspace and the Linux syscall buffers (when enabled). The mapping
-is static: every address that can be resolved at compile time is compiled to a
-direct access, while runtime-computed addresses use the shared memory service.
+is fixed at compile time. Direct accesses use known ROM values or writable
+cells up to cell 1024. A cross-word access must meet the limit for every
+writable word. Other addresses use a shared memory service.
 
 - Stack and workspace default to 256 bytes and start at `0x10000`; use
   `--ram-bytes` to change the size (minimum 64, multiple of 4). If the range
-  overlaps image sections, the workspace moves after the image. Initial `sp` is
-  64 bytes below the top, 16-byte aligned.
+  overlaps image sections, the workspace moves after the image. In the default
+  mode, `sp` starts 64 bytes below the top, aligned to 16 bytes. Linux syscall
+  mode has a separate startup area. Kernel mode starts with `sp` equal to zero.
 - Writable data and BSS sections are mapped at their link addresses; BSS starts
   as zero. Code and read-only data are readable. Dynamic accesses support byte,
   half-word and word widths, little-endian, unaligned and cross-word.
-- Statically determinable invalid accesses fail at compile time. Dynamic
+- Direct accesses check each byte's permissions at compile time. Dynamic
   accesses to unmapped bytes read zero and ignore writes; writes to read-only
   bytes are ignored. There are no runtime out-of-bounds exceptions and no
   `malloc`.
 - Every mapped memory word occupies one stage1 cell. Contiguous runs are split
   into banks of at most `1 << 24` words; banks up to 65536 words use the 16-bit
-  `f`/`F` form (`@`), larger banks use the 24-bit form (`%`) and start at cell
-  65536. Banks are selected dynamically with `f`/`F`; partial-mask boundary
-  words use a small fallback tree. Generated program size therefore grows
-  linearly with the number of mapped words, including RAM and read-only data,
-  and initialization is emitted in chunks of at most 1024 words. The size of
-  an indexed read or write depends on the bank base and the distance to the
-  operand. The 24-bit form adds a 65,536-slot stride. Shared read and write
-  services keep this code in one place. See [LOWERING.md](LOWERING.md) for
-  example command counts.
+  `f`/`F` form (`@`). Larger banks use the 24-bit form (`%`) with a base of
+  at least 65536. Boundary words with partial permissions have separate
+  checks. Only nonzero words need `Y` initializers, in runs of at most 1024
+  words. Large zero-filled regions can therefore have small BF programs.
+  Execution still needs a tape extending to the highest word touched, and
+  a distant indexed access takes more loop iterations. See
+  [DESIGN.md](DESIGN.md) for tape sizing and [LOWERING.md](LOWERING.md)
+  for the cost of indexed access.
 - Dynamic loads and stores end their basic block and call a shared service; the
   service returns to the continuation block through the outer dispatch loop.
   This keeps uncompressed BF and heatmap output bounded, at the cost of a
@@ -125,11 +126,12 @@ reference interpreter implements the full specification.
 | Category | Implemented |
 | --- | --- |
 | Base | `+ - > < [ ] { } . , z ~` plus `>N#k` / `<N#k` |
-| Immediate | `k a b A O X q r & \| ^ L J G H I u d e D E` with `#imm` |
-| Absolute index | `f F c w q r & \| ^ * u d e s t` with `@k` |
+| Immediate | `k a b A O X q r & \| ^ L J s t G H I u d e D E` with `#imm` |
+| Absolute index | `c w q r & \| ^ * u d e s t` with `@k` |
+| Indirect word access | `f F` with `@k` (base ≥ 256) or `%k` (base ≥ 65536) |
 | Adjacent operand | `c w x q r & \| ^ * u d e s t` |
 | Data | `YN@k:hex` |
-| Not implemented | `g h i n` (unary shift / zero test), `M` (immediate multiply), `p P` (byte lanes) |
+| Not implemented | `g h i n` (unary shift / zero test), `MN#v` and `*N#v` (immediate multiply), `p P` (byte lanes) |
 
 Unimplemented instructions raise `LowerError`; they are not silently
 miscompiled. `stage2/rv32i_to_s1.py` does not emit them, so the end-to-end chain
