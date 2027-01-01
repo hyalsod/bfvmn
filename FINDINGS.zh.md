@@ -69,30 +69,67 @@ build/bfr.exe --linux-syscalls --no-cache --max-steps 1 --quiet --stats-json bui
 四次均验证了 localhost 证书链，返回相同的 47 字节，包含 `HTTP/1.0 200 OK` 和正文
 `BF TLS ok`。热缓存执行耗时为 13.210 至 14.823 秒。每次握手使用新的随机值。
 
-### 使用 RSA 证书的 JIT 热缓存测量
+### 使用 RSA 证书的 AOT 和 JIT 测量
 
-这组测量使用另一份大小为 2,077,025 字节的 `build/https_client.bfc` 和配套的本地
-RSA 2048 证书链。构建 Windows x86-64 执行器后，用预编译的客体程序和配套的测试
-证书运行[本地服务器](examples/run_guest_https.py)。
+本组使用 2,077,025 字节的 `build/https_client.bfc` 和配套的 RSA 2048 测试证书链。
+客体程序优化后有 2,344,876 条操作。BFC 的 SHA-256 为
+`14445e8ac10ab61cbd818948893cf17f397643de61ac498544929fe7202e3a1c`。
+上面的 EC 测试使用另一份客体程序。
+
+构建 Windows x86-64 release 运行器，用[本地 TLS 服务器](examples/run_guest_https.py)
+执行测试。为每个后端分别新建工作目录并复制 BFC，进入相应目录运行下面的示例。
+将 `$repo` 设为仓库的绝对路径，测量 JIT 时把 `--aot` 改为 `--jit`。
 
 ```powershell
-cargo build --release --locked --manifest-path stage0/bfr/Cargo.toml
-python examples/run_guest_https.py --program build/https_client.bfc --runner stage0/bfr/target/release/bfr.exe --jit --no-trace-syscalls
+$repo = 'C:\path\to\bfvmn'
+Copy-Item -LiteralPath "$repo\build\https_client.bfc" -Destination guest.bfc
+python "$repo\examples\run_guest_https.py" --program guest.bfc --runner "$repo\build\bfr.exe" --aot --no-trace-syscalls --timeout 360 --log guest.log --output response.bin
 ```
 
-服务器和执行器均绑定到逻辑 CPU 4。每组使用同一份 BFC 的独立副本并隔离缓存。
-先运行一次生成缓存，再连续运行三次，从启动 Python 进程到脚本退出计时。
-检查日志中的 `native_bytes` 和已加载的原生区域数 `cached regions` 均大于零。
-下表按运行顺序列出三次壁钟时间，最后一列为 BFR 日志中 `run` 字段的中位数。
+测试脚本将自身和子进程绑定到逻辑 CPU 4，为每份缓存单独设置 `USERPROFILE`，
+串行发起请求。首次运行要确认 `cache: miss`。接着交替执行各组的 Python 命令，
+每个后端再运行 11 次。每次热运行都要确认命中该组的缓存文件，且 `native_bytes`
+大于零。下表的冷启动总耗时取首次运行的 `total`，热缓存各项耗时取 11 次的中位数。
+`run` 表示 BFR 执行耗时，端到端耗时还包括 Python 进程、服务器启动与响应校验。
 
-| 组别 | 第一次 | 第二次 | 第三次 | BFR 执行时间中位数 |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 11.659 秒 | 12.409 秒 | 12.397 秒 | 12.078 秒 |
-| 2 | 12.704 秒 | 13.391 秒 | 13.378 秒 | 13.005 秒 |
+| 后端 | 冷启动总耗时 | 热缓存总耗时 | 热缓存总耗时范围 | 热缓存执行 | 热缓存端到端 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AOT | 10.666 秒 | 10.468 秒 | 9.304–13.587 秒 | 10.412 秒 | 10.706 秒 |
+| JIT | 11.574 秒 | 10.039 秒 | 9.447–14.545 秒 | 9.996 秒 | 10.322 秒 |
 
-六次运行均完成 TLS 1.2 握手和 localhost 证书链校验，返回与预期逐字节一致的
-47 字节响应，退出码均为零。第二组第一次热运行补编了一个区域。加载缓存耗时
-0.025 至 0.039 秒。最短的 BFR 执行时间为 11.423 秒，已超过端到端 10 秒的目标。
+每次请求都完成 TLS 1.2 握手、校验 localhost 证书链、发送 `GET / HTTP/1.0`，
+并收到符合预期的 47 字节响应，客体退出状态为零。每次握手使用新的随机值，
+BF 步数介于 1,336,301,183,119,967 和 1,339,658,872,263,928 之间。耗时的相对波动大于步数的相对波动，
+两种后端的中位数相差较小时，单凭这组数据难以判断哪一种更快。
+
+| 后端 | 区域数 | 区域内的 IR 位置数 | 含索引的代码字节数 | 磁盘缓存字节数 | 热缓存工作集峰值 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AOT | 1,145 | 2,344,876 | 47,243,640 | 17,701,633 | 154.18 MiB |
+| JIT | 866 | 886,700 | 16,777,365 | 9,668,304 | 96.05 MiB |
+
+区域数和体积取自最后一次热运行后的缓存。工作集峰值取各次运行器进程峰值的中位数。
+AOT 的区域预算包含 795,910 字节的入口索引。完整缓存还包括优化 IR，使用 LZ4
+压缩。[原生后端](stage0/bfr/README.zh.md)可以省去融合操作内部的入口。
+
+独立的插桩构建统计了热缓存请求中每次进入原生代码到返回解释器之间完成的派发数。
+AOT 的 25,487,234,191 次派发中有 25,487,230,095 次在原生代码内完成，
+JIT 的 25,468,248,535 次派发中有 25,449,763,375 次在原生代码内完成。
+这一比例以 IR 派发次数为单位，不能从 `jit_entries` 推算，也不能换算为 CPU 时间占比。
+
+### 禁用缓存的 Mandelbrot 测量
+
+用[独立基准脚本](tests/bench_bfr.py)测量 11,664 字节的 `mandelbrot.bf`，
+文件的 SHA-256 为
+`589de33f0858b799a091bc8957b889394b48a3d916cc66303d170373a5684aa7`。
+
+```powershell
+python tests/bench_bfr.py path/to/mandelbrot.bf --runner build/bfr.exe --repeat 11
+```
+
+解释器和两个原生后端的 6,240 字节输出、10,521,107,970 步 BF 指令、最终磁带和
+访问范围 `0..307` 均一致。每个计时样本启动一个新进程。按执行耗时、BFR 内部
+总耗时、整进程耗时的顺序，AOT 的中位数分别为 76.77、78.16 和 94.79 毫秒，
+JIT 分别为 78.46、79.13 和 95.59 毫秒。
 
 ## 3. 表示与代码体积
 

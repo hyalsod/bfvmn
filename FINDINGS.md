@@ -76,33 +76,79 @@ runs verified the localhost chain and returned the same 47 bytes, including
 `HTTP/1.0 200 OK` and the body `BF TLS ok`. Warm execution ranged from
 13.210 to 14.823 s. The handshake uses fresh random values.
 
-### Warm JIT with an RSA certificate
+### AOT and JIT with an RSA certificate
 
-This measurement uses a separate 2,077,025-byte `build/https_client.bfc`
-and the matching local RSA 2048 certificate chain. Build the Windows x86-64
-runner and use the [local server](examples/run_guest_https.py) with the
-prebuilt guest and its test certificates.
+This run uses the 2,077,025-byte `build/https_client.bfc` and its matching
+RSA 2048 test chain. The guest contains 2,344,876 optimized operations.
+The SHA-256 of the BFC is
+`14445e8ac10ab61cbd818948893cf17f397643de61ac498544929fe7202e3a1c`.
+The EC test above uses a different guest.
+
+Build the Windows x86-64 release runner and use the
+[local TLS server](examples/run_guest_https.py). Run the following example
+in a fresh working directory for each backend with a separate copy of the
+BFC. Substitute the absolute repository path for `$repo` and change `--aot`
+to `--jit` for the JIT series.
 
 ```powershell
-cargo build --release --locked --manifest-path stage0/bfr/Cargo.toml
-python examples/run_guest_https.py --program build/https_client.bfc --runner stage0/bfr/target/release/bfr.exe --jit --no-trace-syscalls
+$repo = 'C:\path\to\bfvmn'
+Copy-Item -LiteralPath "$repo\build\https_client.bfc" -Destination guest.bfc
+python "$repo\examples\run_guest_https.py" --program guest.bfc --runner "$repo\build\bfr.exe" --aot --no-trace-syscalls --timeout 360 --log guest.log --output response.bin
 ```
 
-The server and runner shared logical CPU 4. Each series used a separate
-copy of the same BFC and an isolated cache. Run once to populate the cache,
-then time three consecutive invocations from process launch to script exit.
-Check for nonzero `native_bytes` and a positive count of `cached regions`.
-The table shows the three wall times in order and the median BFR `run` time.
+The driver pinned itself and its children to logical CPU 4, used a private
+`USERPROFILE` for each cache and ran requests serially. Check for `cache: miss`
+on the first invocation. Repeat only the Python command eleven times per
+backend, interleaving the series. Each warm log must show a cache hit on the
+private file with nonzero `native_bytes`. The table uses BFR's `total` time
+for one cold invocation and the median of eleven warm invocations. The
+`run` column measures warm execution. End to end includes the Python process,
+server startup and response checks.
 
-| Series | First | Second | Third | Median BFR execution |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 11.659 s | 12.409 s | 12.397 s | 12.078 s |
-| 2 | 12.704 s | 13.391 s | 13.378 s | 13.005 s |
+| Backend | Cold total | Warm total | Warm range | Warm run | Warm end to end |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AOT | 10.666 s | 10.468 s | 9.304–13.587 s | 10.412 s | 10.706 s |
+| JIT | 11.574 s | 10.039 s | 9.447–14.545 s | 9.996 s | 10.322 s |
 
-All six runs negotiated TLS 1.2, verified the localhost chain, returned the
-expected 47 bytes and exited with status zero. The first run in series 2
-compiled one additional region. Cache loading took 0.025–0.039 s. Even the
-shortest BFR execution took 11.423 s, exceeding the 10 s end-to-end target.
+Every request negotiated TLS 1.2, verified the localhost chain, sent
+`GET / HTTP/1.0` and returned the expected 47 bytes with guest status zero.
+The handshake uses fresh randomness. BF step counts ranged from 1,336,301,183,119,967
+to 1,339,658,872,263,928. Timing varied more than the step counts, so small differences
+between the medians are inconclusive.
+
+| Backend | Regions | IR positions in regions | Code with index (bytes) | Cache on disk (bytes) | Warm peak working set |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AOT | 1,145 | 2,344,876 | 47,243,640 | 17,701,633 | 154.18 MiB |
+| JIT | 866 | 886,700 | 16,777,365 | 9,668,304 | 96.05 MiB |
+
+The region counts and sizes come from the last warm cache. The peak is the
+median of the runner's per-process peak working sets. The AOT region budget
+includes 795,910 bytes of entry metadata. The full cache also includes
+the optimized IR and uses LZ4 compression. The [native backend](stage0/bfr/README.md)
+can leave positions inside a fused operation without an entry.
+
+Separate instrumented runs counted dispatched operations between entry
+into native code and return to the interpreter. On one warm request AOT completed
+25,487,230,095 of 25,487,234,191 dispatches natively. JIT completed
+25,449,763,375 of 25,468,248,535. These fractions measure work in units of
+IR dispatches. They cannot be inferred from `jit_entries` or converted to
+a fraction of CPU time.
+
+### Mandelbrot without a cache
+
+Run the [standalone benchmark](tests/bench_bfr.py) with the 11,664-byte
+`mandelbrot.bf` whose SHA-256 is
+`589de33f0858b799a091bc8957b889394b48a3d916cc66303d170373a5684aa7`.
+
+```powershell
+python tests/bench_bfr.py path/to/mandelbrot.bf --runner build/bfr.exe --repeat 11
+```
+
+The interpreter and both native backends agreed on 6,240 output bytes,
+10,521,107,970 BF steps, the final tape and the range `0..307`. Each timed
+invocation used a new process. Median execution, BFR wall and full process
+times were 76.77, 78.16 and 94.79 ms for AOT and 78.46, 79.13 and 95.59 ms
+for JIT.
 
 ## 3. Representation and code size
 
