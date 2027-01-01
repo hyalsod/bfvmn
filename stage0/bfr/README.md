@@ -183,12 +183,26 @@ Runs shorter than 100 µs show `n/a` for both rates (`-1` in JSON). Raw BF metri
   only the operand needs to be read. Byte loops require two zero scratch
   cells. An entry guard checks them when earlier writes cannot prove this.
 
+  [Local byte data flow](src/jit/values.rs) can keep intermediate results
+  in six scratch registers for runs of 10 to 256 cell operations. In
+  `[->+>+<<]>>[-<<+>>]`, for example, an initially empty temporary carries
+  the same byte as the source. Both transfers contribute their costs even
+  when the source needs no write back. Arithmetic wraps at eight bits.
+  The emitter can sum groups of four or eight adjacent initial values with
+  SSE2 when only their clearing costs remain. If a conditional access could
+  extend the guaranteed address range or the plan runs out of registers,
+  the ordinary cell emitter handles the run.
+
   SSE2 handles groups of four or eight adjacent clears, four conditional
   clears with a common target, and four copies with disjoint source and
   destination words and zeroed destinations and temporaries. The original
   byte values determine the dynamic step count. Short counter loops can
   compute their effect directly. For example, `[->[-]+<]` consumes the
   counter and sets its neighbor to one only if the counter was nonzero.
+  A short cached loop that clears its test cell first and cannot refill
+  it can execute as a single conditional if every address in the cached
+  range is covered by the body on entry. Skipping the loop touches only
+  the test cell.
   If a guard fails or execution enters a fused sequence midway, the
   interpreter executes one instruction and checks for native code again.
 
@@ -363,6 +377,7 @@ code while the tracing backend remains the exact path for heatmaps.
 | [`word_patterns.py`](word_patterns.py) | build-time patterns from the stage1 lowering macros |
 | [`src/word.rs`](src/word.rs), [`src/word/native.rs`](src/word/native.rs) | plan recognition, execution and x86-64 emission |
 | [`src/jit.rs`](src/jit.rs) | x86-64 JIT/AOT code generation and execution |
+| [`src/jit/aot.rs`](src/jit/aot.rs), [`src/jit/values.rs`](src/jit/values.rs) | static region selection and local byte data flow |
 | [`src/jit/`](src/jit/) | counter loop folding, SSE2 operations and register allocation for walks |
 | `src/cache.rs` | `.bfr_cache` serialization and validation |
 | `src/heat.rs` | heatmap statistics, tracing execution, BMP/TSV output |

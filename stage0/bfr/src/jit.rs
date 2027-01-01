@@ -28,6 +28,7 @@ mod packed_if_clear;
 mod packed_walk;
 mod rows;
 mod sweep;
+mod values;
 mod walk_control;
 mod walk_payload;
 
@@ -1596,8 +1597,14 @@ fn emit_clear_pair(e: &mut Emitter, off: i32, delta: i32) {
 
 /// Cached byte values are local to a straight-line run. A collision simply
 /// drops an optimization. Keep the full offset to distinguish distant cells.
-#[derive(Default)]
-struct ZeroCells([Option<(i32, u8)>; 32]);
+/// A prime table size reduces collisions at power-of-two strides.
+struct ZeroCells([Option<(i32, u8)>; 127]);
+
+impl Default for ZeroCells {
+    fn default() -> Self {
+        Self([None; 127])
+    }
+}
 
 impl ZeroCells {
     fn value(&self, off: i32) -> Option<u8> {
@@ -1874,7 +1881,20 @@ fn emit_cell_run(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -
         e.i32((end - pc) as i32);
     }
 
-    emit_cell_body(e, prog, pc, end, base, low, high);
+    // The value allocator needs R9 and R10, which are live across the
+    // separate row sweep emitter. Only try it for ordinary cell runs.
+    let mut tail = end;
+    while tail > pc && matches!(prog.ops[tail - 1].tag, OP_MOVE | OP_JZ | OP_JNZ) {
+        tail -= 1;
+    }
+    let next = if values::emit(e, prog, &prog.ops[pc..tail], base, low, high) {
+        tail
+    } else {
+        pc
+    };
+    if next < end {
+        emit_cell_body(e, prog, next, end, base, low, high);
+    }
     end
 }
 
@@ -2047,13 +2067,7 @@ fn emit_cell_body(
                 zeros.set(dest, false);
             }
         }
-        if iter_weight == 2 {
-            e.emit(&[0x4d, 0x8d, 0x34, 0x46]); // lea r14, [r14 + rax*2]
-        } else {
-            e.emit(&[0x48, 0x69, 0xc0]); // imul rax, rax, iter_weight
-            e.i32(iter_weight);
-            e.emit(&[0x49, 0x01, 0xc6]); // add r14, rax
-        }
+        values::emit_weight(e, 0, iter_weight);
     }
 }
 

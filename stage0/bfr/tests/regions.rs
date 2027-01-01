@@ -193,3 +193,135 @@ fn grow_in_both_directions_and_preserve_the_origin() {
     assert_eq!(&state.out[state.out.len() - 5..], &[69, 1, 69, 2, 69]);
     assert_eq!(&state.stats[1..], &[-35998, 36002]);
 }
+
+#[test]
+fn zero_guard_and_failure_inside_a_run() {
+    let source = hot(",>+>++>+++>++++<<<<[->>>>>>>>>+<<<<<<<<<]>.");
+    for (x, stop) in [(0, "normal"), (2, "tape")] {
+        let case = Case::new(&format!("fault-{x}"), &source, &[0, x]);
+        let state = case.check(&["--no-cache", "--max-tape", "8"], stop);
+        assert_eq!(state.stats[2], 6);
+        assert_eq!(&state.tape[2..], &[x, 1, 2, 3, 4]);
+    }
+}
+
+#[test]
+fn seeded_byte_data_flow() {
+    let mut seed = 123456789u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let mut body = String::new();
+    let mut input = vec![0];
+    // All transfer loops have an odd source delta. No transfer writes
+    // the control cell of a surrounding loop.
+    for _ in 0..10 {
+        body += &",>".repeat(12);
+        body += &"<".repeat(12);
+        input.extend((0..12).map(|_| byte()));
+        let mut pos = 0;
+        for _ in 0..51 {
+            let next = usize::from(byte() % 10);
+            if next > pos {
+                body += &">".repeat(next - pos);
+            } else {
+                body += &"<".repeat(pos - next);
+            }
+            pos = next;
+            body += [
+                "+",
+                "-",
+                "[-]",
+                "[->+<]",
+                "[+++>---<]",
+                "[[-]>[-]<]",
+                "[->+>+<<]>>[-<<+>>]<<",
+                "[->--<]",
+            ][byte() as usize % 8];
+        }
+        body += &"<".repeat(pos);
+        body += &".>".repeat(12);
+        body += &"<".repeat(12);
+    }
+    let case = Case::new("seeded", &hot(&body), &input);
+    case.check(&["--no-cache"], "normal");
+}
+
+#[test]
+fn compare_halve_and_conditional_transfers() {
+    let less = "[->>[-]+<[->[-]]>[[-]<<[-]>>>>[-]+<]<<<]";
+    let half = "[->[-]+<[->>>+<<[-]]>[[-]>>>+<<]<<]";
+    let mut body = String::new();
+    let mut input = vec![0];
+    for x in [0, 1, 2, 127, 254, 255] {
+        input.extend([x, 127, 255, x, 255, 253, x]);
+        body += &format!(",>,>>>,<<[-]>[-]<<<{less}>[-]>+>[-]<[-]<+>+>+>.<.<<<");
+        body += &format!(",>>>,>,<<<[-]>[-]<<{half}>[-]>[-]>[->+<]>++<<<+>+<<.");
+        body += ",[[-]>[-]>[-]>[-]>[->+<]>[-]<<<<<]>.>.<.<";
+    }
+    let case = Case::new("byte", &hot(&body), &input);
+    case.check(&["--no-cache"], "normal");
+}
+
+#[test]
+fn nonzero_byte_scratch_retries_before_any_write() {
+    // Flag (+1) starts dirty. The original loop drains it before using
+    // the flag. Skipping that work would give an incorrect step count.
+    let half = "[->[-]+<[->>>+<<[-]]>[[-]>>>+<<]<<]";
+    let source = hot(&format!(",>,<.{half}>.>.>.>."));
+    let case = Case::new("scratch", &source, &[0, 137, 7]);
+    let state = case.check(&["--no-cache"], "normal");
+    assert_eq!(&state.out[state.out.len() - 5..], &[137, 0, 0, 68, 1]);
+}
+
+#[test]
+fn register_pressure_preserves_every_update() {
+    // Seven updated bytes are live until the second pass. The native
+    // allocator has six registers, so no speculative stores may survive
+    // when it retries the run with the ordinary emitter.
+    let mut body = String::new();
+    for pass in [",>", "+>", "++>", ".>"] {
+        body += &pass.repeat(7);
+        body += &"<".repeat(7);
+    }
+    let source = hot(&body);
+    let case = Case::new("pressure", &source, &[0, 255, 8, 0, 254, 251, 7, 127]);
+    let state = case.check(&["--no-cache"], "normal");
+    assert_eq!(
+        &state.out[state.out.len() - 7..],
+        &[2, 11, 3, 1, 254, 10, 130]
+    );
+}
+
+#[test]
+fn skipped_conditional_does_not_expand_the_dump() {
+    // The body clears its own test cell and always reaches the last
+    // neighbor if entered. On a zero source the dump must end at the
+    // test cell, even when the neighbors fit in the allocated tape.
+    let source = hot(",[[-]>[-]+>[-]++>[-]+++<<<].");
+    for x in [0, 1, 255] {
+        let case = Case::new(&format!("once-{x}"), &source, &[0, x]);
+        let state = case.check(&["--no-cache"], "normal");
+        assert_eq!(state.stats[2], if x == 0 { 2 } else { 5 });
+        assert_eq!(
+            &state.tape[2..],
+            if x == 0 { &[0][..] } else { &[0, 1, 2, 3] }
+        );
+        // On a nonzero input the interpreter checks the entire cache
+        // footprint at the loop header, before clearing the test cell.
+        let reason = if x == 0 { "normal" } else { "tape" };
+        let limited = case.check(&["--no-cache", "--max-tape", "3"], reason);
+        assert_eq!(&limited.tape[2..], &[x]);
+    }
+}
+
+#[test]
+fn transfer_back_into_test_cell_requires_a_second_iteration() {
+    // Although the body starts with a clear, the nested transfer can
+    // repopulate its test cell. A single conditional would leave 255.
+    let source = hot(",>,<[[-]>[-<+>]<].>.");
+    let case = Case::new("refill", &source, &[0, 3, 255]);
+    let state = case.check(&["--no-cache"], "normal");
+    assert_eq!(&state.out[state.out.len() - 2..], &[0, 0]);
+}

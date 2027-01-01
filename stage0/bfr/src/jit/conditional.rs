@@ -234,7 +234,90 @@ fn emit_set(e: &mut Emitter, prog: &Program, pc: usize, ops: &[Op], targets: &[b
     true
 }
 
+/// A loop that clears its own test cell and never writes it again is
+/// an if statement. Only skip the cache lookup if all possible addresses
+/// are already covered by the unconditional source cells on the taken path.
+/// This preserves the same range on a cache hit, a miss, and a zero test.
+fn emit_once(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -> Option<usize> {
+    let open = prog.ops[pc];
+    let end = open.b as usize;
+    if end > e.end || end < pc + 3 || end - pc > 32 {
+        return None;
+    }
+    let close = prog.ops[end - 1];
+    let body = &prog.ops[pc + 1..end - 1];
+    if close.tag != OP_CACHE_JNZ
+        || close.aux != open.aux
+        || close.a != open.a
+        || close.b as usize != pc + 1
+        || body[0].tag != OP_CLEAR
+        || body[0].a != open.a
+        || targets[pc + 2 - e.start..end - e.start].contains(&true)
+    {
+        return None;
+    }
+    let (mut low, mut high) = (open.a, open.a);
+    let mut weight = u64::from(close.w);
+    for op in body {
+        low = low.min(op.a);
+        high = high.max(op.a);
+        weight += u64::from(op.w);
+        match op.tag {
+            OP_CLEAR => {}
+            OP_ADD if op.a != open.a => {}
+            OP_LINEAR => {
+                let info = &prog.linear[op.b as usize];
+                if info.even
+                    || info.iter_weight > i32::MAX as u64
+                    || info.targets.iter().any(|&(d, _)| op.a + d == open.a)
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !covers_cache(prog, open, low, high)
+        || high.checked_sub(low).is_none()
+        || body.iter().filter(|op| op.tag == OP_LINEAR).any(|op| {
+            let info = &prog.linear[op.b as usize];
+            op.a + info.low < low || op.a + info.high > high
+        })
+    {
+        return None;
+    }
+    e.ensure_range(low as i64, high as i64, pc);
+    e.lea_rax_r13(open.a as i64);
+    e.update_min_rax();
+    e.update_max_rax();
+    e.add_r14_imm(open.w as u64);
+    e.inc_r15();
+    e.movzx_eax_r12_rax();
+    e.test_eax();
+    let done = e.new_label();
+    e.jcc(Cc::Je, done);
+    e.lea_rdx_r13(low as i64);
+    if low != open.a {
+        e.lea_rax_r13(low as i64);
+        e.update_min_rax();
+    }
+    if high != open.a {
+        e.lea_rax_r13(high as i64);
+        e.update_max_rax();
+    }
+    e.add_r14_imm(weight);
+    e.emit(&[0x49, 0x83, 0xc7, (end - pc - 1) as u8]);
+    if !values::emit(e, prog, body, low, low, high) {
+        emit_cell_body(e, prog, pc + 1, end - 1, low, low, high);
+    }
+    e.bind(done);
+    Some(end)
+}
+
 pub(super) fn emit(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -> usize {
+    if let Some(end) = emit_once(e, prog, pc, targets) {
+        return end;
+    }
     let mut end = pc;
     let mut run = Vec::new();
     let mut low = i32::MAX;
