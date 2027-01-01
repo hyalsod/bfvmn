@@ -100,7 +100,9 @@ impl Tape {
         let shift = new_base - old_base;
         let mut new_mem = vec![0u8; new_cap];
         if self.allow_negative {
-            let start = new_base as usize;
+            // The old buffer already contains the cells left of its origin.
+            // Align both origins even when max_cap prevents a full doubling.
+            let start = shift as usize;
             new_mem[start..start + self.cap].copy_from_slice(&self.mem[..self.cap]);
         } else {
             new_mem[..self.cap].copy_from_slice(&self.mem[..self.cap]);
