@@ -151,9 +151,8 @@ class LoopTest(unittest.TestCase):
                 self.compare(b.code(), '--max-steps', str(steps - 80))
 
     def test_chunked_aot_matches_interpreter(self):
-        # More than 100,000 folded ops enter the tiered AOT region engine.
-        # Re-enter a hot loop at the first region, then execute a loop spanning
-        # region edges.
+        # A medium-sized program uses the indexed whole-program emitter.
+        # Exercise a long loop body and a tape growth retry after the loop.
         hot = '+' * 255 + '[>[-]<-]'
         filler = '[-]' * 34000
         cross = '[' + '>[-]<' * 1200 + '-]'
@@ -204,10 +203,9 @@ class LoopTest(unittest.TestCase):
             self.assertEqual(results[1], results[0])
 
     def test_jit_late_hot_loop_and_cached_step_limit(self):
-        # The skipped prefix alone exceeds the static AOT selection budget.
-        # The inner loop includes output to keep the transfers out of the
-        # loop-result cache. Its body straddles native window boundaries.
-        prefix = '[' + ',[>[-]<-]' * 100000 + ']'
+        # Place the hot body across a 1,024-op window boundary by padding
+        # only the skipped prefix. Output prevents loop result caching.
+        prefix = '[' + ',[>[-]<-]' * 100000 + '.' * 600 + ']'
         body = '->+[->++<]>.[-]<' + '>+[-]' * 140 + '<' * 141
         hot = '+' * 255 + '[>' + '+' * 255 + '[' + body + ']<-]'
         with tempfile.TemporaryDirectory() as td:
@@ -229,8 +227,10 @@ class LoopTest(unittest.TestCase):
             reference, _ = execute('--interp', '--no-cache')
             self.assertEqual(reference[0], 0)
             self.assertEqual(reference[1], b'\x02' * (255 * 255))
-            for _ in range(2):
-                result, chunks = execute('--jit')
+            # Use the same cache path for both backends. The first AOT run
+            # must replace the JIT image before reusing its own regions.
+            for mode in ('--jit', '--jit', '--aot', '--aot'):
+                result, chunks = execute(mode)
                 self.assertGreaterEqual(chunks, 2)
                 self.assertEqual(result, reference)
             limit = ['--max-steps', '200000']
@@ -292,7 +292,9 @@ class LoopTest(unittest.TestCase):
         # guard must retry in the window that failed, including on cache hits.
         # The odd source delta and negative target exercise byte wrapping.
         body = '->' + '+[+++>---<]>[-]' * 150 + '<' * 151
-        source = '-[>-[' + body + ']<-]' + '>' * 70000 + '++[->+<]>.'
+        # The skipped output puts the body near the end of the first window.
+        prefix = '[' + '.' * 800 + ']'
+        source = prefix + '-[>-[' + body + ']<-]' + '>' * 70000 + '++[->+<]>.'
         with tempfile.TemporaryDirectory() as td:
             program = Path(td) / 'linked.bf'
             program.write_text(source, encoding='ascii')

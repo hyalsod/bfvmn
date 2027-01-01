@@ -61,8 +61,8 @@ C 的测试依赖 [README.zh.md](README.zh.md) 中所述的 RISC-V GCC 工具链
 # 构建 BF 执行器
 python stage0/build.py
 
-# 检查原生遍历循环融合、地址重叠、步数与磁带边界回退
-cargo test --locked --manifest-path stage0/bfr/Cargo.toml
+# 检查原生操作融合、区域预算、缓存切换和磁带边界回退
+cargo test --release --locked --manifest-path stage0/bfr/Cargo.toml
 
 # 运行全部测试
 python tests\run_all.py

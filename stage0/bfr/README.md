@@ -169,7 +169,7 @@ Runs shorter than 100 µs show `n/a` for both rates (`-1` in JSON). Raw BF metri
   dispatch.
 - **JIT** (`--jit` / `--fast`) compiles hot regions to position-independent x86-64
   machine code. The interpreter counts dispatched IR operations in aligned
-  windows of 256 instructions, including entries through branches into the
+  windows of 1,024 instructions, including entries through branches into the
   middle of a window. A window initially needs 65,536 dispatches to trigger
   compilation. Every 16 MiB of resident machine code multiplies the threshold
   by four, reserving room for frequently executed code reached later in large
@@ -224,19 +224,26 @@ Runs shorter than 100 µs show `n/a` for both rates (`-1` in JSON). Raw BF metri
   x86-64 the table uses eight bytes per IR instruction plus one exit slot.
 
   The JIT loads cached regions at startup and saves newly compiled regions on
-  exit. It ignores whole-program AOT images. With a nonzero `--max-steps`,
+  exit. It ignores AOT images. With a nonzero `--max-steps`,
   JIT and AOT use the interpreter to enforce the limit, including on
   cache hits. Use `--stats-json` to inspect `jit_chunks` and `jit_code_bytes`.
 - **AOT** (`--aot`): ahead-of-time compilation reusing JIT code generation.
   When the estimated image fits 32 MiB, AOT compiles the whole program.
-  Programs with recognized row loops use one indexed region so execution
-  can resume at individual instructions after a bounds check fails. Other
-  small programs use a single entry point. For larger images AOT selects
-  static hot regions within a 48 MiB budget, including backward loops,
-  cache loops and nearby instructions.
-  The native image is stored
-  with the optimized IR in `.bfr_cache`; later runs load and execute it
-  directly. Region jumps and helper calls use process-local addresses from
+  Programs with at least 1,024 optimized operations or recognized row loops
+  use one indexed region for fusion and interpreter retries. Other small
+  programs use a single entry point.
+
+  For larger estimates the [static selector](src/jit/aot.rs) ranks aligned
+  windows of 2,048 operations across the entire program. It considers
+  the longest back edge with an endpoint in the window, the number of such
+  endpoints, loop depth at entry and the count of classified walks, scans,
+  byte loops and linear transfers, in that order. Both ends of a large loop
+  compete for space even if its body spans many windows. Only emitted bytes,
+  including the entry index, count against the 48 MiB region budget.
+  If a window does not fit, a smaller one can still use the space. All
+  compilation finishes before execution. Missing entries use the interpreter.
+  BFR stores the native image with the optimized IR in `.bfr_cache`.
+  Later runs load it directly. Region jumps and helper calls use process-local addresses from
   the execution context, so the image can be reused across processes. The stored
   image carries a region table (`start`, `end`, code offset) plus a
   whole-program flag; no separate compile/run-image step is needed.
@@ -245,13 +252,19 @@ Runs shorter than 100 µs show `n/a` for both rates (`-1` in JSON). Raw BF metri
   total), and uncompressed/compressed lengths of IR and native code. Both IR and
   native code are stored with LZ4 block compression. Candidate paths are: next
   to the source, the current directory, and on Windows
-  `%USERPROFILE%\AppData\LocalLow\bfr\cache\<hash[0]>.bfr_cache`. A mismatched
-  or corrupt cache is ignored and rebuilt.
+  `%USERPROFILE%\AppData\LocalLow\bfr\cache\<hash[0]>.bfr_cache`. A cache
+  miss triggers parsing and optimization.
 
 The cache key includes the program content hash and folding and optimization
-flags. The embedded native image uses `BFRN` version 12 and identifies the
-calling convention. If only the native version or calling convention differs,
-the runner can reuse the IR and regenerate machine code.
+flags. The embedded `BFRN` version 13 image records the calling convention
+and the backend. A version, ABI or backend mismatch allows IR reuse and
+requires fresh native code. Each indexed region ends with 32-bit offsets
+for valid entries in instruction order, followed by one bit per IR position.
+An unset bit marks a fused interior. The loader checks the bitmap and
+offsets before publishing any entry in a region. If the check fails,
+the region stays uninstalled. `jit_chunks` and `jit_entries` both
+report installed regions for indexed images. Dynamic native coverage requires
+counting the dispatches completed between entry and return.
 
 ## Measuring native execution
 

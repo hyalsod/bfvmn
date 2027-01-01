@@ -68,8 +68,8 @@ Environment switches:
 # Build the BF runner
 python stage0/build.py
 
-# Check native walk fusion, aliasing, step counts and tape boundary retries
-cargo test --locked --manifest-path stage0/bfr/Cargo.toml
+# Check native fusion, region budgets, cache switching and tape retries
+cargo test --release --locked --manifest-path stage0/bfr/Cargo.toml
 
 # Run all tests
 python tests\run_all.py

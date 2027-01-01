@@ -3,12 +3,12 @@
 //! Compiles optimized IR to position-independent native code (relative jumps and
 //! indirect calls through context function pointers only). The interpreter
 //! installs hot regions at runtime or loads a native image from the cache.
-//! Each region ends with an array of code offsets, one per IR instruction.
+//! Each region ends with code offsets for live entries and a bitmap of PCs.
 //! Installation resolves those offsets into a process-local dispatch table.
 //! Cross-region branches use that table without leaving the native frame.
 //! A missing entry or a failed guard returns control to the interpreter.
-//! Small AOT images normally use a single entry point. Guarded row loops
-//! use an indexed region so a failed check can resume in the interpreter.
+//! Small AOT images normally use a single entry point. Larger programs and
+//! guarded row loops use indexed regions so failed checks can resume in IR.
 
 use crate::cli::{Backend, Config};
 use crate::interp::{run_raw_body, CacheEntry, CACHE_BITS, CACHE_SIZE};
@@ -20,6 +20,7 @@ use crate::syscall::LinuxIo;
 use crate::tape::Tape;
 use std::time::Instant;
 
+mod aot;
 mod conditional;
 mod packed_clear;
 mod packed_copy;
@@ -775,7 +776,12 @@ impl Emitter {
             }
         }
         let entries = if self.region_mode { self.end - self.start } else { 0 };
-        let mut out = Vec::with_capacity(offs[n] + entries * 4);
+        let bitmap_len = entries.div_ceil(8);
+        // Budget for the live offsets too. Otherwise the first appended
+        // offset can force a second allocation for the entire code body.
+        let labels = &self.labels[..entries];
+        let live = labels.iter().flatten().count();
+        let mut out = Vec::with_capacity(offs[n] + live * 4 + bitmap_len);
         for (i, it) in self.items.iter().enumerate() {
             match it {
                 Item::Bytes(range) => out.extend_from_slice(&self.bytes[range.clone()]),
@@ -812,12 +818,16 @@ impl Emitter {
                 }
             }
         }
-        // Offset zero is the prologue. Reserve it for PCs inside fused runs,
-        // which must be interpreted if execution resumes partway through.
-        for label in &self.labels[..entries] {
-            let offset = label.map_or(0, |i| offs[i]);
-            out.extend_from_slice(&u32::try_from(offset).ok()?.to_le_bytes());
+        // Fused interiors have no entry. Store only bound labels, in PC
+        // order, followed by a bitmap whose length is known from the IR span.
+        let mut bitmap = vec![0u8; bitmap_len];
+        for (pc, &label) in labels.iter().enumerate() {
+            if let Some(i) = label {
+                bitmap[pc / 8] |= 1 << (pc % 8);
+                out.extend_from_slice(&u32::try_from(offs[i]).ok()?.to_le_bytes());
+            }
         }
+        out.extend_from_slice(&bitmap);
         Some(out)
     }
 
@@ -2652,13 +2662,9 @@ fn compile_range(
 }
 
 const FULL_NATIVE_BYTES: u64 = 32 * 1024 * 1024;
-const REGION_BUDGET_BYTES: u64 = 48 * 1024 * 1024;
-const REGION_MAX_OPS: usize = 2048;
-const REGION_MAX_BYTES: u64 = 512 * 1024;
-const REGION_GAP_OPS: usize = 32;
 // Count work anywhere in the program without enumerating loop candidates
 // or spending the code budget on cold prefixes.
-const JIT_WINDOW_OPS: usize = 256;
+const JIT_WINDOW_OPS: usize = 1024;
 const JIT_HOT_OPS: u32 = 65_536;
 const JIT_CODE_LIMIT: usize = 96 * 1024 * 1024;
 
@@ -2683,14 +2689,15 @@ pub struct NativeImage<'a> {
 
 const IMAGE_MAGIC: &[u8; 4] = b"BFRN";
 // The calling convention and entry table format must match the emitter.
-const IMAGE_VERSION: u32 = 12;
+const IMAGE_VERSION: u32 = 13;
 const IMAGE_ABI: u8 = if cfg!(windows) { 2 } else { 0 };
+const IMAGE_JIT: u8 = 4;
 
-fn image_header(code_len: usize, regions: &[NativeRegion], whole: bool) -> Vec<u8> {
+fn image_header(code_len: usize, regions: &[NativeRegion], flags: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(13 + regions.len() * 24 + code_len);
     out.extend_from_slice(IMAGE_MAGIC);
     out.extend_from_slice(&IMAGE_VERSION.to_le_bytes());
-    out.push(IMAGE_ABI | u8::from(whole));
+    out.push(IMAGE_ABI | flags);
     out.extend_from_slice(&(regions.len() as u32).to_le_bytes());
     for r in regions {
         out.extend_from_slice(&(r.start as u64).to_le_bytes());
@@ -2701,20 +2708,24 @@ fn image_header(code_len: usize, regions: &[NativeRegion], whole: bool) -> Vec<u
 }
 
 fn encode_image(code: &[u8], regions: &[NativeRegion], whole: bool) -> Vec<u8> {
-    let mut out = image_header(code.len(), regions, whole);
+    let mut out = image_header(code.len(), regions, u8::from(whole));
     out.extend_from_slice(code);
     out
 }
 
-pub fn decode_image(blob: &[u8]) -> Option<NativeImage<'_>> {
+pub fn decode_image(blob: &[u8], backend: Backend) -> Option<NativeImage<'_>> {
     if blob.len() < 13 || &blob[..4] != IMAGE_MAGIC {
         return None;
     }
     let ver = u32::from_le_bytes(blob[4..8].try_into().ok()?);
-    if ver != IMAGE_VERSION || blob[8] & !1 != IMAGE_ABI {
+    let flags = IMAGE_ABI | if backend == Backend::Jit { IMAGE_JIT } else { 0 };
+    if ver != IMAGE_VERSION || blob[8] & !1 != flags {
         return None;
     }
     let whole = blob[8] & 1 != 0;
+    if whole && backend == Backend::Jit {
+        return None;
+    }
     let n = u32::from_le_bytes(blob[9..13].try_into().ok()?) as usize;
     let mut pos = 13usize;
     let mut regions = Vec::with_capacity(n.min(4096));
@@ -2729,7 +2740,10 @@ pub fn decode_image(blob: &[u8]) -> Option<NativeImage<'_>> {
         regions.push(NativeRegion { start, end, offset });
     }
     let code = &blob[pos..];
-    if code.is_empty() || regions.is_empty() {
+    if code.is_empty() || regions.is_empty() || regions[0].offset != 0
+        || (whole && (regions.len() != 1 || regions[0].start != 0))
+        || regions.windows(2).any(|pair| pair[0].offset >= pair[1].offset)
+    {
         return None;
     }
     for r in &regions {
@@ -2742,91 +2756,6 @@ pub fn decode_image(blob: &[u8]) -> Option<NativeImage<'_>> {
         regions,
         whole,
     })
-}
-
-fn is_loop_op(tag: u8) -> bool {
-    // Only multi-op loops and cache-loop headers are hot spots on their own.
-    // Classified single-op loops (Clear/Linear/Byte/...) are cheap in the
-    // interpreter and become profitable only when an enclosing region is
-    // compiled.
-    matches!(tag, OP_CACHE_JZ | OP_CACHE_JNZ)
-}
-
-/// Pick non-overlapping hot regions (classified loops and small explicit
-/// backward-branch loops, with short stretches of neighboring ops) within a
-/// code budget. Returns half-open op ranges `[start, end)`.
-fn select_regions(prog: &Program, budget: u64) -> Vec<(usize, usize)> {
-    let ops = &prog.ops;
-    let n = ops.len();
-    let mut hot = vec![false; n];
-    for i in 0..n {
-        let op = ops[i];
-        if is_loop_op(op.tag) {
-            hot[i] = true;
-        }
-        if (op.tag == OP_JZ || op.tag == OP_JNZ) && op.b >= 0 && (op.b as usize) <= i {
-            let target = op.b as usize;
-            if i - target <= REGION_MAX_OPS {
-                for j in target..=i {
-                    hot[j] = true;
-                }
-            }
-        }
-    }
-    let mut regions = Vec::new();
-    let mut i = 0usize;
-    let mut total_est = 0u64;
-    while i < n {
-        if !hot[i] {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut last_hot = i;
-        let mut est = estimate_op(&ops[i]);
-        let mut j = i + 1;
-        while j < n && (j - start) < REGION_MAX_OPS {
-            let e = estimate_op(&ops[j]);
-            if hot[j] {
-                if est + e > REGION_MAX_BYTES {
-                    break;
-                }
-                last_hot = j;
-                est += e;
-                j += 1;
-            } else if j - last_hot <= REGION_GAP_OPS && est + e <= REGION_MAX_BYTES {
-                est += e;
-                j += 1;
-            } else {
-                break;
-            }
-        }
-        let mut end = last_hot + 1;
-        // Include a few fall-through ops after the last hot op so short
-        // straight-line glue runs natively as well.
-        let mut tail = 0u64;
-        while end < n && end < last_hot + 9 && !hot[end] {
-            let e = estimate_op(&ops[end]);
-            if tail + e > 512 {
-                break;
-            }
-            tail += e;
-            end += 1;
-        }
-        // Advance past unsupported ranges too, so selection never rescans
-        // overlapping windows after exhausting the AOT budget.
-        if let Some(e) = estimate_range(prog, start, end, n) {
-            if total_est + e > budget {
-                break;
-            }
-            if e <= REGION_MAX_BYTES * 2 {
-                regions.push((start, end));
-                total_est += e;
-            }
-        }
-        i = end;
-    }
-    regions
 }
 
 pub fn compile_program(prog: &Program, cfg: &Config) -> Option<Vec<u8>> {
@@ -2855,9 +2784,10 @@ pub fn compile_program(prog: &Program, cfg: &Config) -> Option<Vec<u8>> {
             if verbose {
                 eprintln!("[bfr] native: whole estimated_code_bytes={est}");
             }
-            // Row kernels benefit from the region emitter's fused cell
-            // runs and inline walks, including retries at tape boundaries.
-            let indexed = (0..nops).any(|pc| RowLoop::recognize(prog, pc, nops).is_some());
+            // A full window can use the same fusion and guard retries as
+            // JIT. Small row kernels also require the indexed entry path.
+            let indexed = nops >= JIT_WINDOW_OPS
+                || (0..nops).any(|pc| RowLoop::recognize(prog, pc, nops).is_some());
             if let Some(code) = compile_range(prog, 0, nops, indexed, verbose) {
                 if verbose {
                     eprintln!(
@@ -2881,36 +2811,7 @@ pub fn compile_program(prog: &Program, cfg: &Config) -> Option<Vec<u8>> {
     } else if verbose {
         eprintln!("[bfr] native: program has unsupported ops; compiling hot regions");
     }
-    let ranges = select_regions(prog, REGION_BUDGET_BYTES);
-    let mut blob: Vec<u8> = Vec::new();
-    let mut regions: Vec<NativeRegion> = Vec::new();
-    let mut covered_ops = 0usize;
-    for (start, end) in ranges {
-        let est = match estimate_range(prog, start, end, nops) {
-            Some(e) => e,
-            None => continue,
-        };
-        if blob.len() as u64 + est > REGION_BUDGET_BYTES + 1024 * 1024 {
-            break;
-        }
-        let code = match compile_range(prog, start, end, true, false) {
-            Some(c) => c,
-            None => continue,
-        };
-        let offset = blob.len();
-        blob.extend_from_slice(&code);
-        regions.push(NativeRegion { start, end, offset });
-        covered_ops += end - start;
-        if verbose {
-            eprintln!(
-                "[bfr] native: region {}..{} ops={} code_bytes={}",
-                start,
-                end,
-                end - start,
-                code.len()
-            );
-        }
-    }
+    let (blob, regions, covered_ops) = aot::compile_regions(prog, aot::BUDGET, verbose);
     if regions.is_empty() {
         if verbose {
             eprintln!("[bfr] native: no hot regions compiled; falling back to interpreter");
@@ -2941,18 +2842,86 @@ struct RegionEntry {
 /// Resolve the relocation-free trailing offset table only after checking all
 /// offsets. A malformed region must never leave a partially populated table.
 fn install_entries(entries: &mut [*const u8], code: &[u8], base: *const u8) -> bool {
-    let Some(table) = code.len().checked_sub(entries.len() * 4) else {
+    let Some(end) = code.len().checked_sub(entries.len().div_ceil(8)) else {
         return false;
     };
-    let offsets = code[table..].chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()) as usize);
-    if offsets.clone().any(|offset| offset >= table) {
+    let bitmap = &code[end..];
+    if bitmap.first().is_none_or(|bits| bits & 1 == 0)
+        || (!entries.len().is_multiple_of(8) && bitmap[bitmap.len() - 1] >> (entries.len() % 8) != 0)
+    {
         return false;
     }
-    for (slot, offset) in entries.iter_mut().zip(offsets) {
-        *slot = if offset == 0 { std::ptr::null() } else { base.wrapping_add(offset) };
+    let count: usize = bitmap.iter().map(|b| b.count_ones() as usize).sum();
+    let Some(table) = end.checked_sub(count * 4) else {
+        return false;
+    };
+    let mut offsets = code[table..end]
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()) as usize);
+    if offsets.clone().any(|offset| offset == 0 || offset >= table) {
+        return false;
+    }
+    for (pc, slot) in entries.iter_mut().enumerate() {
+        *slot = if bitmap[pc / 8] & (1 << (pc % 8)) != 0 {
+            base.wrapping_add(offsets.next().unwrap())
+        } else {
+            std::ptr::null()
+        };
     }
     true
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    #[test]
+    fn mismatched_abi_or_backend_cannot_install_native_code() {
+        let region = NativeRegion { start: 0, end: 1, offset: 0 };
+        let mut blob = encode_image(&[0xc3], &[region], true);
+        assert!(decode_image(&blob, Backend::Aot).unwrap().whole);
+        assert!(decode_image(&blob, Backend::Jit).is_none());
+        blob[8] ^= 2; // Other x86-64 calling convention.
+        assert!(decode_image(&blob, Backend::Aot).is_none());
+        blob[8] = IMAGE_ABI | IMAGE_JIT | 1;
+        assert!(decode_image(&blob, Backend::Jit).is_none());
+    }
+
+    #[test]
+    fn fused_interior_has_no_entry_but_branch_destinations_do() {
+        let mut prog = crate::optimizer::build_program(Vec::new(), ParseInfo::default(), true, false);
+        prog.ops = vec![
+            Op::new(OP_JZ, 0, 3, 1),
+            Op::new(OP_ADD, 0, 1, 1),
+            Op::new(OP_CLEAR, 1, 0, 1),
+            Op::new(OP_CLEAR, 2, 0, 1),
+            Op::new(OP_ADD, 3, 1, 1),
+        ];
+        let code = compile_range(&prog, 0, 5, true, false).unwrap();
+        let mut entries = [std::ptr::null(); 5];
+        assert!(install_entries(&mut entries, &code, code.as_ptr()));
+        assert_eq!(entries.map(|entry| !entry.is_null()), [true, true, false, true, false]);
+
+        // A branch from a different window is unknown when compiling
+        // this one. Its unbound target must resume through the interpreter.
+        let code = compile_range(&prog, 1, 5, true, false).unwrap();
+        assert!(install_entries(&mut entries[1..], &code, code.as_ptr()));
+        assert!(entries[3].is_null());
+    }
+
+    #[test]
+    fn invalid_bitmap_or_offset_cannot_publish_partial_entries() {
+        let mut entries = [std::ptr::null(); 3];
+        for code in [
+            &[0x05][..], // missing offsets
+            &[0, 0, 1, 0, 0, 0, 0x02], // missing region start
+            &[0, 0, 1, 0, 0, 0, 0x81], // bit past the last PC
+            &[0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0x05], // second offset in table
+        ] {
+            assert!(!install_entries(&mut entries, code, code.as_ptr()));
+            assert!(entries.iter().all(|entry| entry.is_null()));
+        }
+    }
 }
 
 /// Executable native regions plus per-region entry map for interpreter
@@ -3149,7 +3118,7 @@ impl RegionEngine {
     fn compile_candidate(&mut self, window: usize) {
         let start = window * JIT_WINDOW_OPS;
         let end = (start + JIT_WINDOW_OPS).min(self.entries.len() - 1);
-        // A tiered AOT image can contain regions with different boundaries.
+        // An installed window can still have holes inside fused runs.
         if self.total_code >= JIT_CODE_LIMIT
             || self.entries[start..end].iter().any(|entry| !entry.is_null())
         {
@@ -3228,7 +3197,7 @@ impl RegionEngine {
         }
         // Copy each region straight into the final image. A second code
         // buffer could otherwise add the entire JIT budget to peak memory.
-        let mut blob = image_header(offset, &regs, false);
+        let mut blob = image_header(offset, &regs, IMAGE_JIT);
         for r in &self.regions {
             let (base, _) = self.allocs[r.alloc];
             let slice = unsafe { std::slice::from_raw_parts(base.add(r.offset), r.code_len) };

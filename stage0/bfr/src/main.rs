@@ -286,8 +286,8 @@ fn main() {
         Backend::Jit => {
             // True runtime JIT: load previously compiled hot regions from the
             // cache, compile new hot regions on demand, then write the updated
-            // region image back. Whole-program AOT images are ignored here.
-            let cached = jit::decode_image(&native_from_cache).filter(|img| !img.whole);
+            // region image back. AOT images are ignored here.
+            let cached = jit::decode_image(&native_from_cache, cfg.backend);
             let mut s = run_interp(&prog, &cfg, &mut tape, &mut out, &mut input, &mut sys, cached);
             if let Some(blob) = s.jit_image.take() {
                 if let Some(h) = cache_hash {
@@ -302,7 +302,7 @@ fn main() {
             let compiled;
             let image = if !use_native {
                 None
-            } else if let Some(img) = jit::decode_image(&native_from_cache) {
+            } else if let Some(img) = jit::decode_image(&native_from_cache, cfg.backend) {
                 Some(img)
             } else {
                 compiled = jit::compile_program(&prog, &cfg);
@@ -310,7 +310,7 @@ fn main() {
                     if let Some(h) = cache_hash {
                         write_cache_paths(&cfg, &cache_paths, h, &prog, Some(code));
                     }
-                    jit::decode_image(code)
+                    jit::decode_image(code, cfg.backend)
                 })
             };
             match image {
