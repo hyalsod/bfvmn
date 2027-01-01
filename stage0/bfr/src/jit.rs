@@ -7,7 +7,8 @@
 //! Installation resolves those offsets into a process-local dispatch table.
 //! Cross-region branches use that table without leaving the native frame.
 //! A missing entry or a failed guard returns control to the interpreter.
-//! Whole-program AOT uses the same emitter with a single entry point.
+//! Small AOT images normally use a single entry point. Guarded row loops
+//! use an indexed region so a failed check can resume in the interpreter.
 
 use crate::cli::{Backend, Config};
 use crate::interp::{run_raw_body, CacheEntry, CACHE_BITS, CACHE_SIZE};
@@ -24,6 +25,8 @@ mod packed_clear;
 mod packed_copy;
 mod packed_if_clear;
 mod packed_walk;
+mod rows;
+mod sweep;
 mod walk_control;
 mod walk_payload;
 
@@ -72,6 +75,8 @@ pub struct JitCtx {
     pub pending_start: u64,
     pub prog: *const Program,
     pub entries: *const *const u8,
+    fn_rows: extern "C" fn(*mut JitCtx, i32) -> i32,
+    row_plans: rows::Plans,
 }
 
 extern "C" fn jit_ensure_range(ctx: *mut JitCtx, lo: i64, hi: i64) -> i32 {
@@ -216,17 +221,15 @@ unsafe fn run_raw_addr(
 
 extern "C" fn jit_scan(ctx: *mut JitCtx, pc: i32) -> i32 {
     unsafe {
-        let c = &mut *ctx;
-        let prog = &(*c.prog);
+        let prog = &*(*ctx).prog;
         let op = prog.ops[pc as usize];
         let dir = op.b;
-        let mut addr = c.a + op.a as i64;
+        let mut addr = (*ctx).a + op.a as i64;
         if !ctx_ensure_addr(ctx, addr) {
             return 1;
         }
-        let start = addr;
-        ctx_touch(ctx, start);
-        let mut steps = c.steps.saturating_add(op.w as u64);
+        let mut steps = (*ctx).steps.saturating_add(op.w as u64);
+        ctx_touch(ctx, addr);
         let iter_w = op.aux as u64;
         loop {
             if *ctx_cell(ctx, addr) == 0 || dir == 0 {
@@ -235,7 +238,9 @@ extern "C" fn jit_scan(ctx: *mut JitCtx, pc: i32) -> i32 {
             steps = steps.saturating_add(iter_w);
             let next = addr + dir as i64;
             if !ctx_ensure_addr(ctx, next) {
-                return 1;
+                // The interpreter charges the attempted move and stops
+                // on the last valid marker. Flush that prefix on failure.
+                break;
             }
             addr = next;
         }
@@ -244,7 +249,7 @@ extern "C" fn jit_scan(ctx: *mut JitCtx, pc: i32) -> i32 {
         c.a = addr;
         c.steps = steps;
         c.dispatched = c.dispatched.wrapping_add(1);
-        0
+        c.stop
     }
 }
 
@@ -587,6 +592,7 @@ const OFF_PEND_SHAPE: i32 = std::mem::offset_of!(JitCtx, pending_shape) as i32;
 const OFF_PEND_INPUT: i32 = std::mem::offset_of!(JitCtx, pending_input) as i32;
 const OFF_PEND_START: i32 = std::mem::offset_of!(JitCtx, pending_start) as i32;
 const OFF_ENTRIES: i32 = std::mem::offset_of!(JitCtx, entries) as i32;
+const OFF_FROWS: i32 = std::mem::offset_of!(JitCtx, fn_rows) as i32;
 
 const _: () = {
     assert!(std::mem::offset_of!(CacheEntry, shape) == 0);
@@ -921,8 +927,13 @@ impl Emitter {
             self.i32(v);
         }
     }
-    /// Flush hot registers, call a slow-path helper(ctx, pc), then reload them.
+    /// Nonzero status from a slow path stops native execution.
     fn call_helper(&mut self, off: i32, pc: usize) {
+        self.invoke_helper(off, pc);
+        self.jcc(Cc::Jne, self.bail);
+    }
+    /// Flush hot registers, call helper(ctx, pc), reload and test its result.
+    fn invoke_helper(&mut self, off: i32, pc: usize) {
         self.mov_ctx_r13(OFF_A);
         self.mov_ctx_r14(OFF_STEPS);
         self.mov_ctx_r15(OFF_DISP);
@@ -940,7 +951,6 @@ impl Emitter {
         self.mov_rbx_ctx(OFF_MIN);
         self.mov_rsi_ctx(OFF_MAX);
         self.test_eax();
-        self.jcc(Cc::Jne, self.bail);
     }
     fn mov_ctx_r14(&mut self, off: i32) {
         self.emit(&[0x4c, 0x89, 0xb5]);
@@ -1666,7 +1676,10 @@ fn emit_walk(e: &mut Emitter, info: &WalkInfo, pc: usize, weight: u32) {
     e.mov_r10_ctx_field(bound);
     e.emit(&[0x49, 0x81, 0xea]); // sub r10, far
     e.i32(far);
-    e.lea_rdx_r13(0);
+    // Empty walks are scans. Only payload accesses need a second index.
+    if count != 0 {
+        e.lea_rdx_r13(0);
+    }
     if let Some(control) = &control {
         control.emit_start(e);
     }
@@ -1702,7 +1715,9 @@ fn emit_walk(e: &mut Emitter, info: &WalkInfo, pc: usize, weight: u32) {
     }
     e.emit(&[0x49, 0x81, 0xc5]); // add r13, stride
     e.i32(info.stride);
-    e.emit(&[0x4c, 0x89, 0xea]); // mov rdx, r13 (next sources, including on exit)
+    if count != 0 {
+        e.emit(&[0x4c, 0x89, 0xea]); // mov rdx, r13 (next sources, including on exit)
+    }
     if let Some(control) = &control {
         control.emit_next(e);
     } else {
@@ -1849,6 +1864,15 @@ fn emit_cell_run(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -
         e.i32((end - pc) as i32);
     }
 
+    emit_cell_body(e, prog, pc, end, base, low, high);
+    end
+}
+
+/// RDX points at the guarded base. The caller accounts for fixed costs
+/// and the guaranteed address span, including any loop control cells.
+fn emit_cell_body(
+    e: &mut Emitter, prog: &Program, pc: usize, end: usize, base: i32, low: i32, high: i32,
+) {
     let mut zeros = ZeroCells::default();
     let mut current = pc;
     while current < end {
@@ -2021,7 +2045,6 @@ fn emit_cell_run(e: &mut Emitter, prog: &Program, pc: usize, targets: &[bool]) -
             e.emit(&[0x49, 0x01, 0xc6]); // add r14, rax
         }
     }
-    end
 }
 
 fn validate_op(prog: &Program, op: &Op, nops: usize) -> bool {
@@ -2122,6 +2145,29 @@ fn estimate_range(prog: &Program, start: usize, end: usize, nops: usize) -> Opti
     Some(total)
 }
 
+/// A helper can span hot windows because it uses the program's IR. An
+/// inline sweep emits only validated operations from the current region.
+enum RowLoop {
+    Helper(usize),
+    Sweep(sweep::Sweep),
+}
+
+impl RowLoop {
+    fn recognize(prog: &Program, pc: usize, end: usize) -> Option<Self> {
+        if let Some(len) = rows::match_len(prog, pc) {
+            return Some(Self::Helper(pc + len));
+        }
+        sweep::Sweep::recognize(prog, pc, end).map(Self::Sweep)
+    }
+
+    fn end(&self) -> usize {
+        match self {
+            Self::Helper(end) => *end,
+            Self::Sweep(sweep) => sweep.end,
+        }
+    }
+}
+
 fn compile_range(
     prog: &Program,
     start: usize,
@@ -2163,8 +2209,18 @@ fn compile_range(
 
     let count = end - start;
     let mut targets = vec![false; count];
+    let mut row_loops = Vec::new();
     if region_mode {
-        for op in &prog.ops[start..end] {
+        for pc in start..end {
+            if let Some(plan) = RowLoop::recognize(prog, pc, end) {
+                // A fused cell run may not hide either branch destination.
+                targets[pc - start] = true;
+                if plan.end() < end {
+                    targets[plan.end() - start] = true;
+                }
+                row_loops.push((pc, plan));
+            }
+            let op = prog.ops[pc];
             if matches!(op.tag, OP_JZ | OP_JNZ | OP_CACHE_JZ | OP_CACHE_JNZ)
                 && (start..end).contains(&(op.b as usize))
             {
@@ -2172,6 +2228,7 @@ fn compile_range(
             }
         }
     }
+    let mut row_loops = row_loops.into_iter().peekable();
     let mut fused_end = start;
     let mut next_progress = if count >= 100_000 { count / 10 } else { usize::MAX };
     for pc in start..end {
@@ -2190,6 +2247,15 @@ fn compile_range(
         }
         e.bind(rel_pc);
         let op = prog.ops[pc];
+        if let Some((_, plan)) = row_loops.next_if(|(start, _)| *start == pc) {
+            match plan {
+                RowLoop::Helper(next) => {
+                    e.invoke_helper(OFF_FROWS, pc);
+                    e.jcc_pc(Cc::Jne, next);
+                }
+                RowLoop::Sweep(sweep) => sweep.emit(&mut e, prog, pc),
+            }
+        }
         if e.region_mode && op.tag == OP_CACHE_JZ {
             fused_end = conditional::emit(&mut e, prog, pc, &targets);
             if fused_end > pc {
@@ -2248,6 +2314,19 @@ fn compile_range(
                 e.store_zero_r12_rax();
                 e.bind(done);
                 e.emit(&[0x49, 0xff, 0xc7]);
+            }
+            OP_SCAN if region_mode && op.a == 0 && op.b != 0 => {
+                // A scan is a walk without payload. On a boundary retry,
+                // only completed strides have been charged. The interpreter
+                // handles growth or the cost of the first failing stride.
+                let scan = WalkInfo {
+                    stride: op.b,
+                    low: op.b.min(0),
+                    high: op.b.max(0),
+                    base_steps: u64::from(op.aux),
+                    ..WalkInfo::default()
+                };
+                emit_walk(&mut e, &scan, pc, op.w);
             }
             OP_SCAN => {
                 e.call_helper(OFF_FSCAN, pc);
@@ -2604,7 +2683,7 @@ pub struct NativeImage<'a> {
 
 const IMAGE_MAGIC: &[u8; 4] = b"BFRN";
 // The calling convention and entry table format must match the emitter.
-const IMAGE_VERSION: u32 = 11;
+const IMAGE_VERSION: u32 = 12;
 const IMAGE_ABI: u8 = if cfg!(windows) { 2 } else { 0 };
 
 fn image_header(code_len: usize, regions: &[NativeRegion], whole: bool) -> Vec<u8> {
@@ -2776,7 +2855,10 @@ pub fn compile_program(prog: &Program, cfg: &Config) -> Option<Vec<u8>> {
             if verbose {
                 eprintln!("[bfr] native: whole estimated_code_bytes={est}");
             }
-            if let Some(code) = compile_range(prog, 0, nops, false, verbose) {
+            // Row kernels benefit from the region emitter's fused cell
+            // runs and inline walks, including retries at tape boundaries.
+            let indexed = (0..nops).any(|pc| RowLoop::recognize(prog, pc, nops).is_some());
+            if let Some(code) = compile_range(prog, 0, nops, indexed, verbose) {
                 if verbose {
                     eprintln!(
                         "[bfr] native: compiled whole code_bytes={} in {:.3}s",
@@ -2787,7 +2869,7 @@ pub fn compile_program(prog: &Program, cfg: &Config) -> Option<Vec<u8>> {
                 return Some(encode_image(
                     &code,
                     &[NativeRegion { start: 0, end: nops, offset: 0 }],
-                    true,
+                    !indexed,
                 ));
             }
         } else if verbose {
@@ -2962,6 +3044,8 @@ impl RegionEngine {
             pending_start: 0,
             prog,
             entries: std::ptr::null(),
+            fn_rows: rows::execute,
+            row_plans: rows::Plans::default(),
         };
         (ctx, tape_mem, base_off, tape_cap)
     }
@@ -3355,6 +3439,8 @@ pub fn run_native(
         pending_start: 0,
         prog: prog as *const Program,
         entries: std::ptr::null(),
+        fn_rows: rows::execute,
+        row_plans: rows::Plans::default(),
     };
     if !cfg.quiet {
         eprintln!(

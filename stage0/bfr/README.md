@@ -204,8 +204,19 @@ Runs shorter than 100 µs show `n/a` for both rates (`-1` in JSON). Raw BF metri
   the original instruction order for interpreter retries.
   On exit or retry the emitter writes pending values to the tape and
   charges completed iterations. A retry resumes at the current cell. The
-  opening bracket and dispatch count once per walk. Scans, even-step linear
-  loops and walks with transfer weights above `i32::MAX` use Rust helpers.
+  opening bracket and dispatch count once per walk. Regions inline nonzero
+  stride scans starting at the pointer, such as `[>>>>>>]`. Other scans,
+  even-step linear loops and walks with transfer weights above `i32::MAX`
+  use Rust helpers.
+
+  For fixed-stride rows, the first byte of each row can serve as a marker.
+  For example, `[>>[-]>[-]>>>]<<<<<<[<<<<<<]` clears two columns per
+  six-byte row. If the preceding marker is zero, the emitter can return
+  straight to it and count the rewind without scanning the rows again.
+  The [row helpers](src/jit/rows.rs) also recognize row growth and removal,
+  comparison, addition, carry propagation and binary multiplication over
+  2 to 32 rows. They check the required markers, operands and tape bounds
+  before writing. A failed check leaves the original loop to run.
 
   A jump or fall-through to another native entry keeps the tape pointer,
   counters and address range in registers. The runtime resolves region-relative
@@ -217,10 +228,12 @@ Runs shorter than 100 µs show `n/a` for both rates (`-1` in JSON). Raw BF metri
   JIT and AOT use the interpreter to enforce the limit, including on
   cache hits. Use `--stats-json` to inspect `jit_chunks` and `jit_code_bytes`.
 - **AOT** (`--aot`): ahead-of-time compilation reusing JIT code generation.
-  Before execution it compiles either the whole program as one function when
-  the estimated image fits 32 MiB, or static hot regions (explicit backward
-  loops, cache loops and nearby glue within a 48 MiB budget) that the
-  interpreter enters at instruction boundaries outside fused sequences.
+  When the estimated image fits 32 MiB, AOT compiles the whole program.
+  Programs with recognized row loops use one indexed region so execution
+  can resume at individual instructions after a bounds check fails. Other
+  small programs use a single entry point. For larger images AOT selects
+  static hot regions within a 48 MiB budget, including backward loops,
+  cache loops and nearby instructions.
   The native image is stored
   with the optimized IR in `.bfr_cache`; later runs load and execute it
   directly. Region jumps and helper calls use process-local addresses from
@@ -236,9 +249,25 @@ Runs shorter than 100 µs show `n/a` for both rates (`-1` in JSON). Raw BF metri
   or corrupt cache is ignored and rebuilt.
 
 The cache key includes the program content hash and folding and optimization
-flags. The embedded native image uses `BFRN` version 11 and identifies the
+flags. The embedded native image uses `BFRN` version 12 and identifies the
 calling convention. If only the native version or calling convention differs,
 the runner can reuse the IR and regenerate machine code.
+
+## Measuring native execution
+
+After building with `python stage0/build.py`, run the
+[benchmark](../../tests/bench_bfr.py) from the repository root with a local
+BF file that runs long enough to trigger JIT compilation.
+
+```sh
+python tests/bench_bfr.py path/to/mandelbrot.bf --repeat 11
+```
+
+The script supplies EOF and disables the cache. It checks output, BF steps,
+address range and the final tape against the interpreter before timing.
+Each sample starts a fresh process. The medians distinguish execution time
+(`run`), the runner's wall time (`wall`) and elapsed time including process
+launch and output collection (`process`).
 
 ## Heatmaps
 
